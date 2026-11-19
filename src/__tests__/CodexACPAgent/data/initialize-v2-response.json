@@ -13,12 +13,14 @@
       },
       "mcp": {
         "stdio": {},
-        "http": {}
+        "http": {},
+        "acp": {}
       },
       "delete": {},
       "additionalDirectories": {},
       "systemPrompt": {},
-      "fork": {}
+      "fork": {},
+      "title": {}
     },
     "auth": {
       "_meta": {

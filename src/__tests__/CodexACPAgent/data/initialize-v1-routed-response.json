@@ -21,12 +21,12 @@
       "close": {},
       "delete": {},
       "fork": {},
+      "title": {},
       "additionalDirectories": {},
-      "subagents": {},
       "systemPrompt": {}
     },
     "mcpCapabilities": {
-      "acp": false,
+      "acp": true,
       "http": true,
       "sse": false
     },

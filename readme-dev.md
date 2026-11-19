@@ -9,12 +9,12 @@ Set `CODEX_PATH` to run a different Codex binary; versions other than the one sp
 - `CODEX_CONFIG` - JSON object merged into the Codex session config. `hooks` move to App Server startup (`-c hooks=...`) for AIR review; Codex rejects malformed hooks at startup and `initialize` reports its error.
 - `MODEL_PROVIDER` - model provider to pass to Codex for new sessions.
 - `DEFAULT_AUTH_REQUEST` - ACP auth request JSON used when Codex requires authentication.
-- `INITIAL_AGENT_MODE` - initial mode id: `read-only`, `workspace-write`, `agent`, or `agent-full-access`.
+- `INITIAL_AGENT_MODE` - initial mode id: `read-only`, `workspace-write`, `agent`, `agent-full-access`, or `permission-profile:<profile-id>`. See [permission profile selection](docs/permission-profiles.md).
 - `NO_BROWSER` - hide browser-based ChatGPT auth when set.
 - `APP_SERVER_LOGS` - directory for adapter logs.
 - `CODEX_ACP_APP_SERVER_CRASH_LIMIT` - how many crashes of the Codex app-server in the crash window stop its automatic restart (default `5`).
 - `CODEX_ACP_APP_SERVER_CRASH_WINDOW_MS` - the crash window in milliseconds (default `300000`, 5 minutes).
-- `CODEX_ACP_PROMPT_SUGGESTIONS` - set to `false` to turn off the predicted follow-up prompt for AIR. It costs one extra model call per turn.
+- `CODEX_ACP_PROMPT_SUGGESTIONS` - set to `false` to turn off the predicted follow-up prompt for AIR. It costs one extra model call per turn on the session's model, mostly from cached context.
 
 ### Quick start
 
@@ -101,7 +101,7 @@ npm run package:all
 ### Session notices
 
 The adapter implements [Session Notices](https://agentclientprotocol.com/rfds/session-notices)
-for Codex warnings, configuration warnings, deprecation notices, model rerouting, and the legacy
+for Codex warnings, configuration warnings, deprecation notices, model rerouting, hooks that block or stop Codex, and the legacy
 `thread/compacted` advisory when the client advertises `clientCapabilities.session.notices: {}`.
 These are live `session/update` notifications with
 `sessionUpdate: "notice"`, a severity, a plain-text title, and optional description.
@@ -111,6 +111,10 @@ Without that capability (including absent or null capability objects), the adapt
 the existing assistant/thought text or AIR `sessionFailure` advisory records. When notices are
 enabled, they take precedence over AIR advisory records. Clients control their presentation;
 the adapter does not rely on notices being displayed.
+
+A hook notice is a warning titled with the hook event and what it did (for example `UserPromptSubmit hook blocked
+the prompt` or `PreToolUse hook blocked the tool call`); its description holds the hook's `stop`, `feedback`, `error` and `warning` output. Hooks that complete
+or fail without blocking send nothing, because Codex carries on as usual.
 
 Command replies, review results, and terminal/retrying errors retain their existing response or
 failure channels. Clients advertising session compaction support continue to receive the dedicated
@@ -157,6 +161,16 @@ The adapter restarts the Codex app-server when it dies (for example, killed for 
 - Codex writes a thread to disk only with its first message, so a session without messages cannot be resumed in a new
   app-server, after a crash or a provider restart. Its next use fails with "had no messages yet and was lost"; the
   client starts a new session. A provider restart still completes for the agent and the other sessions.
+  A `providers/set` with the routing (base URL, API type, headers) that the last `providers/set` applied does not
+  restart the app-server: it waits for a provider update in flight and succeeds. After a failed provider update it
+  restarts again.
+- The app-server starts with the provider of the routing as `-c model_provider=…` and `-c model_providers.<id>=…`
+  overrides, for that process only; the user's `config.toml` is not changed. The provider is the gateway of
+  `providers/set` or of the `gateway` auth method, else `MODEL_PROVIDER`, else `model_provider` of `CODEX_CONFIG`.
+  Header values go in `CODEX_ACP_PROVIDER_HEADER_<n>` environment variables through `env_http_headers`, so that they
+  are not in the process arguments. Codex 0.166 and later refuse input for a thread whose provider is not the one of
+  its app-server, so a `providers/set`, `providers/disable` or `authenticate` that changes the provider restarts the
+  app-server even when no session is open.
 - After `CODEX_ACP_APP_SERVER_CRASH_LIMIT` crashes in the crash window the adapter stops restarting it and says so,
   with the stderr of the last crash.
   A session that the app-server died opening twice in 30 minutes is not opened again for the rest of that time, so
@@ -182,6 +196,8 @@ to v2; it reuses the runtime environment variables above.
 
 Both ACP versions advertise `systemPrompt: {}`: text-only `append` mode. Override and non-text
 content are rejected with `-32602` before a session is created or a fork is made.
+An empty `content` array is also rejected before any lifecycle change; it does not clear
+existing client or AIR instructions.
 Text blocks are joined with a blank line and appended to the existing developer-instruction
 baseline: AIR `customInstructions` when supplied, otherwise configured Codex developer instructions.
 Codex's base instructions and workspace context remain intact. Requests without `systemPrompt`
@@ -263,7 +279,10 @@ schema alone:
 
 Non-AIR v1 clients opt in with `clientCapabilities.subagents: {}`. Non-AIR v2 clients use
 standard `subagent_update` associations automatically. AIR keeps its existing opt-in, updates,
-and generation-based identities; clients do not receive both contracts.
+and generation-based identities; clients do not receive both contracts. Only AIR gets the
+Agent-side `sessionCapabilities.subagents` in the `initialize` response.
+See [docs/subagent-sessions.md](docs/subagent-sessions.md) for delegated task messages and session
+references on collaboration tool calls.
 
 A standard child keeps one opaque conversation ID across assignments and parent handler changes.
 Its ancestors are announced before its output, tool updates, or interactions. Permissions and
@@ -298,8 +317,8 @@ including nested children, using legacy or paginated history. Announcements and 
 precede the response. Completed snapshots reconcile tool and rendering state before duplicate live
 payloads are suppressed; live bookkeeping still runs. In-progress commands retain classification without
 resetting streamed output. Incomplete text has no safe delta cursor; it and other records without a safe
-partial representation are omitted rather than replayed over newer content. Agent-owned input is not
-rendered as human input. Missing, omitted, or incomplete child history produces a parent advisory;
+partial representation are omitted rather than replayed over newer content. Agent-owned input is replayed as
+`session_message`, not as human input. Missing, omitted, or incomplete child history produces a parent advisory;
 an empty transcript alone does not invent a gap.
 
 Replay reports the latest recorded child turn's known success, cancellation, or failure as historical
@@ -316,7 +335,7 @@ JSON-RPC batches. Parent setup operations serialize without waiting on each othe
 
 `providers/set` lists the models of the gateway (`GET {baseUrl}/models`, with the headers Codex sends to it)
 before it responds. The models reported to the client are then only the Codex models whose `model` or `id` the
-gateway lists, matched without case and date suffix. A session whose thread model the gateway does not list uses
+gateway lists, matched without case, vendor prefix (`openai/gpt-5.4`, as OpenRouter lists it) and date suffix. A session whose thread model the gateway does not list uses
 the default of these models; a thread model that the gateway lists but Codex does not know is kept. A gateway that
 lists none of the Codex models leaves no model option at all, and the session keeps the thread's model as current.
 Sessions already open get the models of the new routing when the provider restart resumes them, after

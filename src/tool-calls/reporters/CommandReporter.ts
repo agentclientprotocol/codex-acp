@@ -36,6 +36,12 @@ export class CommandReporter {
     /** Commands that already sent output or stdin chunks to a client that is not AIR. */
     private readonly standardStreamedCommands = new Set<string>();
 
+    /** Resume may reannounce a live terminal without replaying its original command start. */
+    observeTerminal(itemId: string): void {
+        this.nonTerminalCommands.delete(itemId);
+        this.terminalCommands.add(itemId);
+    }
+
     started(item: CommandItem): ToolFacts {
         if (commandUsesTerminal(item)) {
             this.nonTerminalCommands.delete(item.id);
@@ -140,7 +146,10 @@ export class CommandReporter {
             standard: {
                 kind: "execute",
                 status: "pending",
-                title: network ? `${network.protocol} network access to ${network.host}` : permissionTitle(actions),
+                // Zed uses the title as the command label, including when merging an approval into a started call.
+                title: network
+                    ? `${network.protocol} network access to ${network.host}`
+                    : started ? startedCommandTitle(params, actions) : input.command ?? permissionTitle(actions),
                 locations: [...new Set([
                     ...actionPaths(actions),
                     ...permissionProfilePaths(params.additionalPermissions),
