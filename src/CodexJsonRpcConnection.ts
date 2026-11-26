@@ -37,18 +37,7 @@ export function startCodexConnection(
     appServerStartupArgs: string[] = ["app-server"],
     options: StartCodexConnectionOptions = {},
 ): CodexConnection {
-    const spawnEnv = env ?? process.env;
-
-    let codex: ChildProcessWithoutNullStreams;
-    if (codexPath) {
-        // cross-spawn runs `.cmd` shims through cmd.exe with correct escaping for the TOML hook override.
-        codex = process.platform === "win32"
-            ? crossSpawn(codexPath, appServerStartupArgs, {env: spawnEnv}) as ChildProcessWithoutNullStreams
-            : spawn(codexPath, appServerStartupArgs, {env: spawnEnv});
-    } else {
-        const bundledCodexPath = require.resolve("@openai/codex/bin/codex.js");
-        codex = spawn(process.execPath, [bundledCodexPath, ...appServerStartupArgs], {env: spawnEnv});
-    }
+    const codex = spawnCodexProcess(codexPath, appServerStartupArgs, env ?? process.env);
 
     attachLogs(codex);
     // A write to a process that is dying fails with EPIPE. Without a listener that error would end the adapter.
@@ -77,6 +66,22 @@ export function startCodexConnection(
     }
 
     return {connection: connection, process: codex, drained};
+}
+
+/** Runs the Codex binary at `codexPath` with `args`, else the bundled `@openai/codex`. */
+export function spawnCodexProcess(
+    codexPath: string | undefined,
+    args: string[],
+    env: NodeJS.ProcessEnv,
+): ChildProcessWithoutNullStreams {
+    if (codexPath) {
+        // cross-spawn runs `.cmd` shims through cmd.exe with correct escaping for the TOML hook override.
+        return process.platform === "win32"
+            ? crossSpawn(codexPath, args, {env}) as ChildProcessWithoutNullStreams
+            : spawn(codexPath, args, {env});
+    }
+    const bundledCodexPath = require.resolve("@openai/codex/bin/codex.js");
+    return spawn(process.execPath, [bundledCodexPath, ...args], {env});
 }
 
 /**

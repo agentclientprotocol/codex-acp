@@ -25,6 +25,8 @@ The adapter reads workspace configuration, the model catalog, and available thre
 
 Codex exposes collaboration mode, permission profile, and service tier on live threads. For a detached thread, its read-only API omits those fields, so the adapter reads them from the local rollout and reuses the result while the file is unchanged. Codex resolves the model and reasoning effort again for the requested workspace on a cold resume.
 
+A session whose reasoning effort its model does not offer takes the default effort of the model. This covers a restored thread whose saved effort the model lacks, and a session whose model offers other efforts after a `providers/set`, for example for a new [model list](model-list.md) revision.
+
 If Codex can identify the thread but its saved settings are missing, unreadable, or unrecognized, the preview uses workspace defaults for the affected settings. A later preview picks up the saved settings when they become available again. If Codex itself cannot read the thread metadata, workspace configuration, or model catalog, the preview returns an error. The client can retry the preview or attempt setup directly. Sending only choices the user changed preserves the other values Codex restores. The setup response contains the actual values.
 
 An invalid path returns `-32602` (Invalid params). An unknown session returns `-32002` (Resource not found). An archived session also returns `-32002` unless the client negotiated the AIR session index. With that capability, an archived session returns `-32600` (Invalid request) with `data.reason` set to `archived`.

@@ -80,6 +80,10 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
 
     it("retains a live model with its effective effort while the catalog offers it", async () => {
         await connect();
+        const efforts = models[1]!.supportedReasoningEfforts;
+        h.setCodexResponse("model/list", async () => ({
+            data: [{...models[0]!, supportedReasoningEfforts: efforts}, models[1]], nextCursor: null,
+        }));
         h.setCodexResponse("thread/start", async () => ({
             ...codexResponse("thread/start") as object, model: "default", reasoningEffort: "high",
         }));
