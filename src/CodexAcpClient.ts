@@ -1787,7 +1787,10 @@ export class CodexAcpClient {
         return this.filterAvailableModels(await this.fetchCodexModels());
     }
 
-    private async fetchCodexModels(): Promise<Model[]> {
+    /**
+     * Every model of the app-server `model/list`, in its order. The list is not narrowed to a gateway listing.
+     */
+    async fetchCodexModels(): Promise<Model[]> {
         const models: Model[] = [];
         let cursor: string | null = null;
 

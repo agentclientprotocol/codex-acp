@@ -143,7 +143,8 @@ The `initialize` response carries the agent side of the extension only when the 
           "recommendedValue",
           "rawInputRendering",
           "planContentDelta",
-          "codexHooks"
+          "codexHooks",
+          "knownModels"
         ]
       }
     }
@@ -184,6 +185,12 @@ Five agent capabilities come with `sessionIndex` and are listed exactly when it 
 | `sessionRename` | The agent serves `_session/rename`. | [Requests](#requests) |
 | `sessionListSubscribe` | The agent serves `_session/list/subscribe` and `_session/list/unsubscribe` and sends `_session/list/changes`. | [Session list subscription](#session-list-subscription) |
 | `sessionWorktrees` | A list row of a thread in a linked Git worktree that Codex made carries `agentWorktree: true`. | [Agent worktrees](#agent-worktrees) |
+
+One agent capability needs no client declaration and is listed for every AIR client:
+
+| Agent capability | What it tells the client | Section |
+| --- | --- | --- |
+| `knownModels` | The agent serves `_providers/models` without a session. The answer gives the Codex models, and the candidates that match one, each with the `knownId` of its Codex model. | [Known models](known-models.md) |
 
 The goal extension has no client capability.
 The agent advertises the `goal` object, and the client uses the control method when it wants to.

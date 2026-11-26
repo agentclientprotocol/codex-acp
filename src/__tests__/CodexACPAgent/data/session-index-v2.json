@@ -4,6 +4,7 @@
     "agentFileChangeReport",
     "customInstructions",
     "recommendedValue",
+    "knownModels",
     "sessionIndex",
     "sessionBatchGet",
     "sessionArchive",

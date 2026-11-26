@@ -150,6 +150,7 @@ import {
     type SessionSteeringResponse,
     type SessionSteerRequest,
 } from "./AcpExtensions";
+import {type KnownModelsRequest, type KnownModelsResponse, knownModelsResponse} from "./KnownModels";
 import {AcpToolCallRenderer} from "./tool-calls/AcpToolCallRenderer";
 import {ClientCapabilities} from "./tool-calls/ClientCapabilities";
 import {CommandReporter} from "./tool-calls/reporters/CommandReporter";
@@ -261,6 +262,7 @@ import {
     AIR_GOAL_KEY,
     AIR_EXTENSION_VERSION_KEY,
     AIR_META_KEY,
+    AIR_KNOWN_MODELS_KEY,
     AIR_SESSION_FAILURE_KEY,
     AIR_SESSION_REWIND_KEY,
     clientSupportsAirCapability,
@@ -1062,6 +1064,7 @@ export class CodexAcpServer {
                 AIR_PLAN_CONTENT_DELTA_KEY,
                 AIR_CODEX_HOOKS_KEY,
                 ...(this.supportsSessionRewind() ? [AIR_SESSION_REWIND_KEY] : []),
+                AIR_KNOWN_MODELS_KEY,
                 ...this.sessionIndex.agentCapabilities(),
             ]
             : [
@@ -1069,6 +1072,7 @@ export class CodexAcpServer {
                 AIR_AGENT_FILE_CHANGE_REPORT_KEY,
                 AIR_CUSTOM_INSTRUCTIONS_KEY,
                 AIR_RECOMMENDED_CONFIG_VALUE_KEY,
+                AIR_KNOWN_MODELS_KEY,
                 ...this.sessionIndex.agentCapabilities(),
             ];
         return {
@@ -1097,6 +1101,15 @@ export class CodexAcpServer {
         const appServer = this.ensureAppServer();
         if (appServer) await appServer;
         return await this.runWithProcessCheck(() => listCodexHooks(this.codexAcpClient.appServerClient, cwd));
+    }
+
+    /** Answers `_providers/models` from the running app-server; see `docs/known-models.md`. */
+    async listKnownModels(params: KnownModelsRequest): Promise<KnownModelsResponse> {
+        if (this.providerUpdate !== null) await this.waitForProviderUpdate();
+        const appServer = this.ensureAppServer();
+        if (appServer) await appServer;
+        return await this.runWithProcessCheck(async () =>
+            knownModelsResponse(await this.codexAcpClient.fetchCodexModels(), params.candidateModels ?? []));
     }
 
     async trustHooks(cwd: string, hooks: CodexHookIdentity[]): Promise<{trusted: boolean}> {

@@ -177,7 +177,8 @@ The v2 chain registers: `initialize`, `session/new|list|close|delete|resume` (v2
 into `session/resume` with `replayFrom`), `session/set_config_option`, `session/set_title`, `session/cancel`,
 `auth/login|logout|status`, `session/prompt` (plus `$/cancel_request`), `session/fork`, `terminal/cancel`, and
 `providers/list|set|disable`. Unstable extension methods on top of that: `_session/steering`,
-`_session/goal` (set/pause/resume/clear), `_session/async_task/stop`, and the AIR session index
+`_session/goal` (set/pause/resume/clear), `_session/async_task/stop`, `_providers/models` (see
+[Known models](docs/known-models.md)), and the AIR session index
 requests (`_session/rename`, `_session/archive|unarchive`, `_session/list/subscribe|unsubscribe`).
 `session/fork` drops the
 v1 `modes` field (v2 removed the modes API in favor of config options), and forked sessions do not

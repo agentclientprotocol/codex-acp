@@ -203,6 +203,45 @@ describe("app-server recovery", () => {
         expect(requestsOf(fixture.current(), "hooks/list")).toHaveLength(2);
     });
 
+    it("starts the app-server again to list the known models, and fails with 1001 when it dies during model/list", async () => {
+        const fixture = createRecoveryFixture();
+        await initialize(fixture);
+
+        await fixture.kill();
+        await expect(fixture.agent.listKnownModels({candidateModels: ["openai/gpt-test"]})).resolves.toEqual({
+            knownModels: [{id: "gpt-test", name: "GPT Test"}],
+            knownCandidates: [{id: "openai/gpt-test", name: "GPT Test", knownId: "gpt-test"}],
+        });
+        expect(fixture.servers).toHaveLength(2);
+
+        fixture.answers.set("model/list", (_params, server) => {
+            setImmediate(() => server.child.die(null, "SIGKILL"));
+            return undefined;
+        });
+        await expect(fixture.agent.listKnownModels({})).rejects.toMatchObject({code: 1001, message: expect.stringContaining("SIGKILL")});
+    });
+
+    it("lists the known models only after the provider update in flight", async () => {
+        const fixture = createRecoveryFixture();
+        const sessionId = await openSession(fixture);
+        fixture.answers.set("thread/resume", () => undefined);
+        const update = fixture.agent.setProvider({providerId: "openai", apiType: "openai", baseUrl: "https://gateway.example/v1"});
+        await vi.waitFor(() => expect(fixture.servers.length === 2 && fixture.current().rpc.hasPending("thread/resume")).toBe(true));
+
+        let listed = false;
+        const known = fixture.agent.listKnownModels({}).then(response => {
+            listed = true;
+            return response;
+        });
+        await new Promise(resolve => setTimeout(resolve, 10));
+        expect(listed).toBe(false);
+
+        fixture.current().rpc.resolve("thread/resume", resumed(sessionId));
+        await update;
+        await expect(known).resolves.toEqual({knownModels: [{id: "gpt-test", name: "GPT Test"}], knownCandidates: []});
+        expect(fixture.servers).toHaveLength(2);
+    });
+
     it("starts one app-server for concurrent requests", async () => {
         const fixture = createRecoveryFixture();
         await openSession(fixture);

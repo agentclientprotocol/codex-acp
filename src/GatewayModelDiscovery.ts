@@ -91,7 +91,7 @@ function readModelIds(body: unknown): string[] | null {
  * Lower case, without a vendor prefix or a date suffix: `GPT-5-2025-08-07`, `gpt-5-20250807` and `openai/gpt-5`
  * are all `gpt-5`. Aggregators such as OpenRouter list models as `vendor/model`.
  */
-function normalizeModelId(id: string): string {
+export function normalizeModelId(id: string): string {
     return id
         .toLowerCase()
         .replace(/^.*\//, "") // remove vendor prefix
