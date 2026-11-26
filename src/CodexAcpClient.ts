@@ -92,15 +92,15 @@ import {
     sessionNotFoundRequestError,
     threadActiveWriterRequestError,
 } from "./CodexThreadErrors";
-import {airCustomInstructions} from "./AirExtension";
+import {airCustomInstructions, airModelListRevision} from "./AirExtension";
 import {changesSystemPrompt, clientSystemPromptText, type SessionInstructions} from "./ClientSystemPrompt";
 import {
     GatewayListingError,
     type GatewayModelIds,
     isListedModelId,
-    listGatewayModels,
     narrowToListedModels,
 } from "./GatewayModelDiscovery";
+import {listGatewayModelsOfRevision, type ModelList, modelListModels, readModelList} from "./ModelList";
 import {findSupportedEffort} from "./ModelConfigOption";
 import {type ProviderStartupConfig, configOverride, expandConfigTables, NO_PROVIDER_STARTUP_CONFIG, workspaceOptionReader} from "./CodexConfigOverride";
 import {recordOrNull} from "./permissions/json";
@@ -491,7 +491,10 @@ export class CodexAcpClient {
      *
      * Lists the models of the gateway, which narrow the models reported to the client;
      * see {@link fetchAvailableModels}. A failed listing fails the call with `internal_error`.
-     * The same configuration again reuses the previous listing.
+     * The same configuration and model list revision again reuse the previous listing.
+     *
+     * A listing with a valid `x_air` gives the model list of AIR, also to a client that is not AIR. A new
+     * `_meta.jetbrains.air.modelList.revision` only lists again; see `docs/model-list.md`.
      */
     async prepareProvider(request: acp.SetProviderRequest): Promise<GatewayConfig> {
         if (request.providerId !== OPENAI_PROVIDER_ID) {
@@ -508,12 +511,22 @@ export class CodexAcpClient {
         if (!URL.canParse(request.baseUrl) || !["http:", "https:"].includes(new URL(request.baseUrl).protocol)) {
             throw RequestError.invalidParams({baseUrl: request.baseUrl}, "baseUrl must be an http(s) URL");
         }
+        gatewayConfig.modelListRevision = airModelListRevision(request._meta);
         // Reuse needs the very same headers, so a rotated token lists again, and a failed listing then fails that
         // `providers/set`. Deliberate: AIR keeps its proxy key for the IDE's lifetime and does not rotate it.
-        const previousListing = this.hasProviderRouting(gatewayConfig) ? this.gatewayConfig?.listedModels ?? null : null;
+        const previous = this.hasProviderRouting(gatewayConfig) && this.hasModelListRevision(gatewayConfig)
+            ? this.gatewayConfig
+            : null;
         try {
-            gatewayConfig.listedModels = previousListing
-                ?? await listGatewayModels(gatewayConfig.config.base_url, gatewayConfig.config.http_headers);
+            if (previous?.listedModels) {
+                gatewayConfig.listedModels = previous.listedModels;
+                gatewayConfig.modelList = previous.modelList;
+            } else {
+                const listing = await listGatewayModelsOfRevision(
+                    gatewayConfig.config.base_url, gatewayConfig.config.http_headers, gatewayConfig.modelListRevision);
+                gatewayConfig.listedModels = listing?.ids ?? null;
+                gatewayConfig.modelList = listing !== null ? readModelList(listing) : null;
+            }
         } catch (error) {
             if (error instanceof GatewayListingError) {
                 throw RequestError.internalError(
@@ -531,6 +544,22 @@ export class CodexAcpClient {
         return this.gatewayConfigSource === "acpProviders"
             && this.gatewayConfig !== null
             && sameProviderConfig(this.gatewayConfig, gatewayConfig);
+    }
+
+    /**
+     * Whether `providers/set` already applied the model list revision of `gatewayConfig`. A new revision with the
+     * same routing is not a new route: it lists the same route again.
+     */
+    hasModelListRevision(gatewayConfig: GatewayConfig): boolean {
+        return this.gatewayConfig?.modelListRevision === gatewayConfig.modelListRevision;
+    }
+
+    /**
+     * Whether the app-server already has the model catalog file of `gatewayConfig`. The file name holds a hash of the
+     * content, so the same path is the same catalog, and the app-server needs no restart for it.
+     */
+    hasModelCatalog(gatewayConfig: GatewayConfig): boolean {
+        return this.gatewayConfig?.modelCatalog === gatewayConfig.modelCatalog;
     }
 
     /** `providers/set`: replaces the routing with a configuration from {@link prepareProvider}. */
@@ -1036,7 +1065,15 @@ export class CodexAcpClient {
         if (codexModels.length === 0 && !this.isNarrowedByGateway()) {
             throw new Error("Codex did not return any models");
         }
-        const currentModelId = this.createModelId(codexModels, response.model, response.reasoningEffort).toString();
+        // With a model list, a new session starts on the default of the model list, not on the model of the thread.
+        const modelListDefault = this.getGatewayModelList() !== null
+            ? codexModels.find(model => model.isDefault) ?? codexModels[0] ?? null
+            : null;
+        const currentModelId = (modelListDefault === null
+            ? this.createModelId(codexModels, response.model, response.reasoningEffort)
+            : ModelId.create(modelListDefault.id, findSupportedEffort(
+                modelListDefault.supportedReasoningEfforts, response.reasoningEffort ?? undefined,
+            ) ?? modelListDefault.defaultReasoningEffort)).toString();
         return {
             sessionId: response.thread.id,
             currentModelId: currentModelId,
@@ -1462,7 +1499,9 @@ export class CodexAcpClient {
         // the gateway then refuses the requests.
         const narrowedDefault = availableModels.find(m => m.isDefault) ?? availableModels[0];
         const listed = this.getGatewayListedModels();
-        if (modelId && narrowedDefault && listed !== null && !isListedModelId(modelId, listed)) {
+        // With a model list, the gateway serves only the upstream ids of the model list, so this model is not listed.
+        const modelList = this.getGatewayModelList();
+        if (modelId && narrowedDefault && listed !== null && (modelList !== null || !isListedModelId(modelId, listed))) {
             const defaultModel = narrowedDefault;
             logger.log("The gateway does not list the model of the thread; using the default model", {
                 model: modelId,
@@ -1782,7 +1821,10 @@ export class CodexAcpClient {
         });
     }
 
-    /** The Codex models, narrowed to the ones that the `providers/set` gateway lists. */
+    /**
+     * The Codex models, narrowed to the ones that the `providers/set` gateway lists.
+     * With a model list, the models of the model list instead; see {@link modelListModels}.
+     */
     async fetchAvailableModels(): Promise<Model[]> {
         return this.filterAvailableModels(await this.fetchCodexModels());
     }
@@ -1805,11 +1847,17 @@ export class CodexAcpClient {
 
     private filterAvailableModels(models: Model[]): Model[] {
         const listed = this.getGatewayListedModels();
+        const modelList = this.getGatewayModelList();
+        if (modelList !== null) return modelListModels(modelList, models);
         return listed === null ? models : narrowToListedModels(models, listed);
     }
 
     private getGatewayListedModels(): GatewayModelIds | null {
         return this.gatewayConfigSource === "acpProviders" ? this.gatewayConfig?.listedModels ?? null : null;
+    }
+
+    private getGatewayModelList(): ModelList | null {
+        return this.getGatewayListedModels() !== null ? this.gatewayConfig?.modelList ?? null : null;
     }
 
     /** Whether {@link fetchAvailableModels} narrows the models to a `providers/set` gateway's listing. */
@@ -1918,6 +1966,18 @@ export interface GatewayConfig {
     };
     /** The models a `providers/set` gateway lists; `null` when it was not listed or the listing failed. */
     listedModels: GatewayModelIds | null;
+    /**
+     * The model list revision of `providers/set`, `_meta.jetbrains.air.modelList.revision`. It is not a part
+     * of the routing: a new revision lists the same route again.
+     */
+    modelListRevision: number | null;
+    /** The model list of the listing (`x_air`); `null` without one. See `docs/model-list.md`. */
+    modelList: ModelList | null;
+    /**
+     * The path of the model catalog that the app-server starts with, for the model list; see `modelListCatalog`.
+     * `null` when the model list changes no catalog entry.
+     */
+    modelCatalog: string | null;
 }
 
 type GatewayRoutingParams = {
@@ -1956,6 +2016,9 @@ function buildGatewayConfig(params: GatewayRoutingParams): GatewayConfig {
             wire_api: wireApi,
         },
         listedModels: null,
+        modelListRevision: null,
+        modelList: null,
+        modelCatalog: null,
     };
 }
 
@@ -2095,6 +2158,8 @@ function mergeGatewayConfig(config: JsonObject, gatewayConfig: GatewayConfig | n
  * app-server overrides. Codex accepts input only for threads of the provider that its app-server started with, and the
  * `-c` overrides set it for that process alone, without a write to the user's `config.toml`. Header values go in
  * environment variables, through `env_http_headers`, so that a gateway key is not in the process arguments.
+ * The model catalog of the model list goes in `model_catalog_json`, see {@link GatewayConfig.modelCatalog}. Codex
+ * reads it only at startup, so a new catalog restarts the app-server.
  */
 export function providerStartupConfig(
     modelProvider: string | null,
@@ -2105,7 +2170,10 @@ export function providerStartupConfig(
     const effectiveProvider = gatewayConfig?.modelProvider ?? modelProvider ?? configuredProvider;
     if (effectiveProvider === null) return NO_PROVIDER_STARTUP_CONFIG;
 
-    const args = configOverride("model_provider", effectiveProvider);
+    const args = [
+        ...configOverride("model_provider", effectiveProvider),
+        ...(gatewayConfig?.modelCatalog ? configOverride("model_catalog_json", gatewayConfig.modelCatalog) : []),
+    ];
     const providers = mergeGatewayConfig(config, gatewayConfig)["model_providers"];
     const providerDefinition = isJsonObject(providers) ? providers[effectiveProvider] : undefined;
     // Without a definition here, the provider is a built-in one or comes from the user's Codex config.

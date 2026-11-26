@@ -7,6 +7,19 @@ const MAX_REPORTED_BODY_CHARS = 500;
 /** The ids of the models a gateway lists, normalized by {@link normalizeModelId}. */
 export type GatewayModelIds = ReadonlySet<string>;
 
+/** The answer of a gateway model listing. */
+export interface GatewayListing {
+    ids: GatewayModelIds;
+    /** The entries of the `data` array, as the gateway sent them. */
+    entries: readonly unknown[];
+    /** The `x_air` field of the body, as the gateway sent it; see `ModelList.ts`. */
+    xAir: unknown;
+    /** The `X-Air-Model-List-Revision` header, or `null` when the answer has no valid one; see `ModelList.ts`. */
+    modelListRevision: number | null;
+}
+
+const MODEL_LIST_REVISION_HEADER = "X-Air-Model-List-Revision";
+
 /**
  * A gateway model listing that failed: a network error, a status other than 2xx or 4xx, a malformed body, or the timeout.
  * The message names the listing path and the reason, never a header value.
@@ -23,7 +36,7 @@ export class GatewayListingError extends Error {
 export async function listGatewayModels(
     baseUrl: string,
     headers: Record<string, string>,
-): Promise<GatewayModelIds | null> {
+): Promise<GatewayListing | null> {
     const url = `${baseUrl.replace(/\/+$/, "")}/models`;
     const parsedUrl = URL.canParse(url) ? new URL(url) : null;
     const path = parsedUrl?.pathname ?? url;
@@ -64,27 +77,75 @@ export async function listGatewayModels(
     if (!response.ok) {
         throw failure(`returned ${response.status}: ${body.slice(0, MAX_REPORTED_BODY_CHARS)}`, {status: response.status});
     }
-    let ids: string[] | null;
+    let listed: {ids: string[], entries: unknown[], xAir: unknown} | null;
     try {
-        ids = readModelIds(JSON.parse(body));
+        listed = readListingBody(JSON.parse(body));
     } catch {
-        ids = null;
+        listed = null;
     }
-    if (ids === null) {
+    if (listed === null) {
         throw failure("returned a malformed body", {});
     }
-    logger.log("The gateway listed its models", {url, models: ids});
-    return new Set(ids.map(normalizeModelId));
+    const modelListRevision = readRevision(response.headers.get(MODEL_LIST_REVISION_HEADER));
+    logger.log("The gateway listed its models", {url, models: listed.ids, ...(modelListRevision !== null ? {modelListRevision} : {})});
+    return {ids: new Set(listed.ids.map(normalizeModelId)), entries: listed.entries, xAir: listed.xAir, modelListRevision};
 }
 
-function readModelIds(body: unknown): string[] | null {
+function readListingBody(body: unknown): {ids: string[], entries: unknown[], xAir: unknown} | null {
     if (typeof body !== "object" || body === null) return null;
-    const data = (body as {data?: unknown}).data;
+    const {data, x_air: xAir} = body as {data?: unknown, x_air?: unknown};
     if (!Array.isArray(data)) return null;
     const ids = data
         .map(entry => typeof entry === "object" && entry !== null ? (entry as {id?: unknown}).id : undefined)
         .filter((id): id is string => typeof id === "string" && id.length > 0);
-    return ids.length === data.length ? ids : null;
+    return ids.length === data.length ? {ids, entries: data, xAir} : null;
+}
+
+function readRevision(header: string | null): number | null {
+    if (header === null || !/^\d+$/.test(header.trim())) return null;
+    const revision = Number(header.trim());
+    return Number.isSafeInteger(revision) ? revision : null;
+}
+
+/** The details of a listing entry, from the fields of the OpenRouter model listing; see {@link readListedModelDetails}. */
+export interface ListedModelDetails {
+    /** The `name` of the entry, such as `Google: Gemini 2.5 Pro`. */
+    label: string | null;
+    /** The context window in tokens: `context_length`, else `top_provider.context_length`. */
+    contextWindow: number | null;
+    /** `reasoning.supported_efforts`, without duplicates; `null` when it lists none. */
+    efforts: readonly string[] | null;
+    /** `reasoning.default_effort`. */
+    defaultEffort: string | null;
+}
+
+/**
+ * Reads the fields `name`, `context_length`, `top_provider.context_length` and `reasoning` of the OpenRouter model
+ * listing from a listing entry. A field that is absent or of a wrong type gives `null`, so the listing stays usable.
+ * A window of `null` or `0` is unknown.
+ */
+export function readListedModelDetails(entry: unknown): ListedModelDetails {
+    const {name, context_length: contextLength, top_provider: topProvider, reasoning} = asRecord(entry);
+    const {supported_efforts: supportedEfforts, default_effort: defaultEffort} = asRecord(reasoning);
+    const efforts = Array.isArray(supportedEfforts)
+        ? [...new Set(supportedEfforts.filter((effort): effort is string => typeof effort === "string" && effort.length > 0))]
+        : [];
+    return {
+        label: typeof name === "string" && name.trim().length > 0 ? name.trim() : null,
+        contextWindow: tokenCount(contextLength) ?? tokenCount(asRecord(topProvider)["context_length"]),
+        efforts: efforts.length > 0 ? efforts : null,
+        defaultEffort: typeof defaultEffort === "string" && defaultEffort.length > 0 ? defaultEffort : null,
+    };
+}
+
+function tokenCount(value: unknown): number | null {
+    return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+        ? value as Record<string, unknown>
+        : {};
 }
 
 /**
@@ -120,8 +181,13 @@ export function narrowToListedModels(models: Model[], listed: GatewayModelIds): 
         });
         return [];
     }
-    const defaultIndex = Math.max(0, narrowed.findIndex(model => model.isDefault));
-    return narrowed.map((model, index) => model.isDefault === (index === defaultIndex)
+    return withOneDefault(narrowed);
+}
+
+/** Keeps exactly one default: the first model with `isDefault`, else the first model. */
+function withOneDefault(models: Model[]): Model[] {
+    const defaultIndex = Math.max(0, models.findIndex(model => model.isDefault));
+    return models.map((model, index) => model.isDefault === (index === defaultIndex)
         ? model
         : {...model, isDefault: index === defaultIndex});
 }

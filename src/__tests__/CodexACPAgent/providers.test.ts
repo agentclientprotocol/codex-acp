@@ -3,6 +3,22 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import {createCodexMockTestFixture, createTestSessionState, stubGatewayModelListing} from "../acp-test-utils";
 import {CodexAcpClient, CUSTOM_GATEWAY_PROVIDER_ID, OPENAI_PROVIDER_ID} from "../../CodexAcpClient";
 
+vi.mock("../../ModelCatalog", async (importOriginal) => ({
+    ...await importOriginal<typeof import("../../ModelCatalog")>(),
+    readBundledModelCatalog: vi.fn(async () => ({
+        models: [{slug: "model-id", visibility: "list", priority: 1, base_instructions: "instructions", context_window: 272_000}],
+    })),
+}));
+
+/** A client for a provider restart that resumes each session with no models. */
+function replacementClient(): CodexAcpClient {
+    const replacement = createCodexMockTestFixture().getCodexAcpClient();
+    vi.spyOn(replacement, "initialize").mockResolvedValue();
+    vi.spyOn(replacement, "resumeSession").mockResolvedValue({models: []} as never);
+    vi.spyOn(replacement, "fetchAvailableModels").mockResolvedValue([]);
+    return replacement;
+}
+
 async function expectInvalidParams(fn: () => unknown): Promise<void> {
     const caught = await Promise.resolve().then(fn).catch((err: unknown) => err);
     expect(caught).toBeInstanceOf(acp.RequestError);
@@ -263,6 +279,109 @@ describe("Configurable LLM providers (providers/*)", () => {
             apiType: "openai",
             baseUrl: "https://api.openai.com/v1",
         });
+    });
+
+    it("lists the same routing again for a new model list revision, and restarts the app-server only for a new catalog", async () => {
+        const replacement = replacementClient();
+        const restart = vi.fn().mockResolvedValue(replacement);
+        const fixture = createCodexMockTestFixture(restart);
+        const agent = fixture.getCodexAcpAgent();
+        await agent.initialize({
+            protocolVersion: acp.PROTOCOL_VERSION,
+            clientCapabilities: {_meta: {jetbrains: {air: {version: 1, capabilities: []}}}},
+        });
+        const sessions = (agent as unknown as {sessions: Map<string, ReturnType<typeof createTestSessionState>>}).sessions;
+        sessions.set("thread-1", createTestSessionState({sessionId: "thread-1"}));
+        const fetchMock = vi.fn(async (_url: string) => Response.json({object: "list", data: [
+            {id: "vendor/model-id", x_air: {v: 1, key: "model", behavesAs: "model-id"}},
+        ], x_air: {v: 1}}, {headers: {"X-Air-Model-List-Revision": String(fetchMock.mock.calls.length)}}));
+        vi.stubGlobal("fetch", fetchMock);
+        const gateway = (revision?: number) => ({
+            providerId: OPENAI_PROVIDER_ID,
+            apiType: "openai",
+            baseUrl: "https://proxy.example/v1",
+            headers: {Authorization: "Bearer proxy"},
+            ...(revision === undefined ? {} : {_meta: {jetbrains: {air: {modelList: {revision}}}}}),
+        });
+        const catalogOf = (client: CodexAcpClient) => client.providerStartupConfig().args
+            .find(arg => arg.startsWith("model_catalog_json="));
+
+        await agent.setProvider(gateway(1));
+        await agent.setProvider(gateway(1));
+
+        expect(fetchMock).toHaveBeenCalledOnce();
+        expect(restart).toHaveBeenCalledOnce();
+        const catalog = catalogOf(replacement);
+        expect(catalog).toMatch(/[\\/][0-9a-f]{16}\.json"$/);
+
+        await agent.setProvider(gateway(2));
+
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(restart).toHaveBeenCalledOnce();
+        expect(catalogOf(replacement)).toBe(catalog);
+        expect(agent.listProviders({}).providers[0]!.current).toEqual({apiType: "openai", baseUrl: "https://proxy.example/v1"});
+
+        // A negative revision is ignored, as an absent one: the next providers/set without a revision is unchanged.
+        await agent.setProvider(gateway(-1));
+        await agent.setProvider(gateway());
+
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+        expect(restart).toHaveBeenCalledOnce();
+    });
+
+    it("restarts the app-server for the same revision again when the sessions failed to take its models in place", async () => {
+        const replacement = replacementClient();
+        const restart = vi.fn().mockResolvedValue(replacement);
+        const fixture = createCodexMockTestFixture(restart);
+        const agent = fixture.getCodexAcpAgent();
+        await agent.initialize({protocolVersion: acp.PROTOCOL_VERSION});
+        const sessions = (agent as unknown as {sessions: Map<string, ReturnType<typeof createTestSessionState>>}).sessions;
+        sessions.set("thread-1", createTestSessionState({sessionId: "thread-1"}));
+        vi.stubGlobal("fetch", vi.fn(async () => Response.json({object: "list", data: [
+            {id: "vendor/model-id", x_air: {v: 1, key: "model", behavesAs: "model-id"}},
+        ], x_air: {v: 1}})));
+        const gateway = (revision: number) => ({
+            providerId: OPENAI_PROVIDER_ID,
+            apiType: "openai",
+            baseUrl: "https://proxy.example/v1",
+            headers: {Authorization: "Bearer proxy"},
+            _meta: {jetbrains: {air: {modelList: {revision}}}},
+        });
+        await agent.setProvider(gateway(1));
+        expect(restart).toHaveBeenCalledOnce();
+        vi.mocked(replacement.fetchAvailableModels).mockRejectedValueOnce(new Error("model/list failed"));
+
+        await expect(agent.setProvider(gateway(2))).rejects.toThrow("model/list failed");
+        expect(restart).toHaveBeenCalledOnce();
+
+        await agent.setProvider(gateway(2));
+
+        expect(restart).toHaveBeenCalledTimes(2);
+        expect(replacement.resumeSession).toHaveBeenCalledTimes(2);
+    });
+
+    it("gives the model list of an x_air listing of version 1 to a client that is not AIR", async () => {
+        const replacement = replacementClient();
+        const restart = vi.fn().mockResolvedValue(replacement);
+        const fixture = createCodexMockTestFixture(restart);
+        const agent = fixture.getCodexAcpAgent();
+        await agent.initialize({protocolVersion: acp.PROTOCOL_VERSION});
+        const sessions = (agent as unknown as {sessions: Map<string, ReturnType<typeof createTestSessionState>>}).sessions;
+        sessions.set("thread-1", createTestSessionState({sessionId: "thread-1"}));
+        vi.stubGlobal("fetch", vi.fn(async () => Response.json({object: "list", data: [
+            {id: "vendor/model-id", x_air: {v: 1, key: "model", behavesAs: "model-id"}},
+        ], x_air: {v: 1}})));
+
+        await agent.setProvider({
+            providerId: OPENAI_PROVIDER_ID,
+            apiType: "openai",
+            baseUrl: "https://proxy.example/v1",
+            headers: {Authorization: "Bearer proxy"},
+        });
+
+        expect(restart).toHaveBeenCalledOnce();
+        expect(replacement.providerStartupConfig().args.find(arg => arg.startsWith("model_catalog_json=")))
+            .toMatch(/[\\/][0-9a-f]{16}\.json"$/);
     });
 
     it("attempts every session resume and allows a later provider update after one fails", async () => {

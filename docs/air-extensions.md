@@ -144,6 +144,7 @@ The `initialize` response carries the agent side of the extension only when the 
           "rawInputRendering",
           "planContentDelta",
           "codexHooks",
+          "modelList",
           "knownModels"
         ]
       }
@@ -186,10 +187,11 @@ Five agent capabilities come with `sessionIndex` and are listed exactly when it 
 | `sessionListSubscribe` | The agent serves `_session/list/subscribe` and `_session/list/unsubscribe` and sends `_session/list/changes`. | [Session list subscription](#session-list-subscription) |
 | `sessionWorktrees` | A list row of a thread in a linked Git worktree that Codex made carries `agentWorktree: true`. | [Agent worktrees](#agent-worktrees) |
 
-One agent capability needs no client declaration and is listed for every AIR client:
+Two agent capabilities need no client declaration and are listed for every AIR client:
 
 | Agent capability | What it tells the client | Section |
 | --- | --- | --- |
+| `modelList` | The agent reads the `x_air` model list of version 1 of a `providers/set` gateway listing, and finds the Codex model of each entry with its own match. It lists again for a new `modelList.revision`. | [Model list](model-list.md) |
 | `knownModels` | The agent serves `_providers/models` without a session. The answer gives the Codex models, and the candidates that match one, each with the `knownId` of its Codex model. | [Known models](known-models.md) |
 
 The goal extension has no client capability.
@@ -240,6 +242,7 @@ The adapter sends these keys only to AIR. "AIR" in the gate column means that th
 | `sessionFailure` | `session_info_update._meta.jetbrains.air` or `PromptResponse._meta.jetbrains.air` | failure record | `sessionFailure` |
 | `subagent` | `tool_call._meta.jetbrains.air` of a `spawnAgent` collaboration item or a subagent activity item | `true` | AIR |
 | `contextCompaction` | `tool_call` and `tool_call_update` `_meta.jetbrains.air` of the synthetic compaction tool call | `{version: 1}` | AIR, when the client has no ACP compaction |
+| `modelList` | `providers/set` request `_meta.jetbrains.air` (client to agent) | `{revision}` | none. The agent reads it only from AIR. |
 | `fork` | `session/fork` request `_meta.jetbrains.air` (client to agent) | `{version: 1, messageId, messageFingerprint?, messageOccurrence?}` | none |
 | `phase` | `agent_message_chunk._meta.jetbrains.air` | Codex message phase string | AIR |
 | `kind` | session mode `_meta.jetbrains.air` and `mode` config option value `_meta.jetbrains.air` | `standard`, `auto_review`, or `full_access` | AIR |
