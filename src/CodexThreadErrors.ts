@@ -28,6 +28,20 @@ export function isMissingRolloutError(err: unknown): boolean {
     return errorText(err).includes("no rollout found for thread id");
 }
 
+/**
+ * Codex has no rollout of `threadId` yet: a thread with no first user message, or one that it
+ * does not have. Codex gives these as `invalid_request` with no reason, so the match names the
+ * thread in the texts of codex-rs `thread_processor.rs`.
+ */
+export function isNoRolloutOfThreadError(err: unknown, threadId: string): boolean {
+    const code = err !== null && typeof err === "object" && "code" in err ? (err as {code: unknown}).code : undefined;
+    if (code !== undefined && code !== -32600) return false;
+    const text = errorText(err);
+    return text.includes(`thread ${threadId} is not materialized yet`)
+        || text.includes(`no rollout found for thread id ${threadId}`)
+        || text.includes(`thread not found: ${threadId}`);
+}
+
 /** History paging rejects a live thread whose rollout has not been written yet. */
 export function isThreadNotMaterializedError(err: unknown): boolean {
     return errorText(err).includes("not materialized");
@@ -117,10 +131,14 @@ export function isThreadActiveWriterError(err: unknown): boolean {
  * The ACP error for a thread that another Codex client has loaded. The
  * `reason` field is stable, so a client can recognise the case without
  * parsing the message.
+ *
+ * `held` has the form of the `held` object of the Claude adapter, so a client
+ * can follow the session read-only with `_session/history_tail`. Codex does
+ * not tell which process holds the thread, so the object is empty.
  */
 export function threadActiveWriterRequestError(threadId: string, err: unknown): RequestError {
     return RequestError.invalidRequest(
-        {reason: "thread_active_writer", threadId, details: errorText(err)},
+        {reason: "thread_active_writer", threadId, held: {}, details: errorText(err)},
         "This Codex session is in use by another Codex client (the Codex app, the CLI or an IDE extension). Close the session there or quit that client, then try again.",
     );
 }

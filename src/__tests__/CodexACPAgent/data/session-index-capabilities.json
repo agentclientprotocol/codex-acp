@@ -10,6 +10,7 @@
     "rawInputRendering",
     "planContentDelta",
     "codexHooks",
+    "historyTail",
     "sessionIndex",
     "sessionBatchGet",
     "sessionArchive",
@@ -27,7 +28,8 @@
     "recommendedValue",
     "rawInputRendering",
     "planContentDelta",
-    "codexHooks"
+    "codexHooks",
+    "historyTail"
   ],
   "plain": null
 }

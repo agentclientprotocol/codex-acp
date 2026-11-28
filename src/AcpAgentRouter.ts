@@ -17,6 +17,7 @@ import {
 } from "./AcpExtensions";
 import {ASYNC_TASK_STOP_METHOD} from "./async-tasks/AsyncTaskExtension";
 import {SESSION_REWIND_METHOD} from "./SessionRewind";
+import {HISTORY_TAIL_METHOD, historyTailParamsParser} from "./HistoryTail";
 import {CODEX_HOOKS_LIST_METHOD, CODEX_HOOKS_TRUST_METHOD} from "./CodexHookTrust";
 import {
     SESSION_ARCHIVE_METHOD,
@@ -194,6 +195,7 @@ function createRouter(
             setups.clear();
             stopSetupPublication();
             agent.sessionIndex.dispose();
+            agent.disposeHistoryTails();
             if (codexAcpServer === agent) {
                 codexAcpServer = null;
             }
@@ -236,6 +238,7 @@ function createRouter(
         .onRequest(SESSION_STEERING_METHOD, sessionSteerParamsParser, (ctx) => getAgent(ctx.params).extMethod(SESSION_STEERING_METHOD, ctx.params))
         .onRequest(ASYNC_TASK_STOP_METHOD, asyncTaskStopParamsParser, (ctx) => getAgent(ctx.params).extMethod(ASYNC_TASK_STOP_METHOD, ctx.params))
         .onRequest(SESSION_REWIND_METHOD, sessionRewindParamsParser, (ctx) => getAgent(ctx.params).extMethod(SESSION_REWIND_METHOD, ctx.params))
+        .onRequest(HISTORY_TAIL_METHOD, historyTailParamsParser, (ctx) => getAgentForPaths(ctx.params).historyTail(ctx.params, ctx.signal))
         .onRequest(CODEX_HOOKS_LIST_METHOD, hooksListParamsParser, (ctx) => getAgent().listHooks(ctx.params.cwd))
         .onRequest(CODEX_HOOKS_TRUST_METHOD, hooksTrustParamsParser, (ctx) => getAgent().trustHooks(ctx.params.cwd, ctx.params.hooks))
         .onRequest(GOAL_CONTROL_METHOD, goalControlParamsParser, (ctx) => getAgent(ctx.params).extMethod(GOAL_CONTROL_METHOD, ctx.params))

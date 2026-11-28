@@ -1578,7 +1578,7 @@ async function* historyPages<T>(
 }
 
 /** The page, or an error when Codex does not answer within {@link HISTORY_PAGE_TIMEOUT_MS}. */
-async function withHistoryTimeout<T>(page: Promise<T>, method: string, threadId: string): Promise<T> {
+export async function withHistoryTimeout<T>(page: Promise<T>, method: string, threadId: string): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error(

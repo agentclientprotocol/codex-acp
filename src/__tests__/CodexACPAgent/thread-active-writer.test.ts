@@ -16,6 +16,7 @@ const expectedError = {
     data: {
         reason: "thread_active_writer",
         threadId,
+        held: {},
         details: `thread ${threadId} already has an active writer`,
     },
 };
