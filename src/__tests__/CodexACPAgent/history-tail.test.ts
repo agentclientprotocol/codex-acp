@@ -111,11 +111,13 @@ class ThreadStore {
         return {data: entries.slice(start, end), nextCursor: end < entries.length ? `asc:${end}` : null, backwardsCursor: null};
     };
 
-    turnsList = async ({limit, sortDirection, itemsView}: ThreadTurnsListParams) => {
+    turnsList = async ({cursor, limit, sortDirection, itemsView}: ThreadTurnsListParams) => {
         const full = itemsView === "full";
         if (sortDirection === "desc") {
-            const data = this.turns.slice(-(limit ?? 1)).reverse().map(turn => this.turn(turn, full));
-            return {data, nextCursor: null, backwardsCursor: null};
+            const start = typeof cursor === "string" ? Number(cursor.slice("desc:".length)) : 0;
+            const end = start + (limit ?? 1);
+            const data = [...this.turns].reverse().slice(start, end).map(turn => this.turn(turn, full));
+            return {data, nextCursor: end < this.turns.length ? `desc:${end}` : null, backwardsCursor: null};
         }
         return {data: this.turns.map(turn => this.turn(turn, full)), nextCursor: null, backwardsCursor: null};
     };
@@ -718,6 +720,40 @@ describe("_session/history_tail", () => {
         expect(await setup.tail(whole.cursor)).toMatchObject({status: "unchanged", turnOpen: false, cursor: {turnOpen: false}});
         // A load cursor has no signature, so the answer comes from the kept replay.
         expect(await setup.tail(load.cursor)).toMatchObject({status: "ok", turnOpen: false, cursor: {turnOpen: false}});
+    });
+
+    it("answers unchanged for a legacy thread whose newest turn has no item yet", async () => {
+        const store = new ThreadStore([messageTurn("first"), {id: "second", completedAt: null, items: []}], "legacy");
+        const setup = await initialized(setUp(store));
+        const whole = await setup.tail();
+        if (whole.status !== "ok") throw new Error(`unexpected ${whole.status}`);
+        expect(whole.cursor.end).toMatch(/^first-answer:/);
+        expect(await setup.tail(whole.cursor)).toMatchObject({status: "unchanged", turnOpen: true});
+    });
+
+    it("answers rewritten when a legacy subagent runs again after a rollback and ends with the same item", async () => {
+        const store = new ThreadStore([{id: "rollout-1", completedAt: null, items: [
+            userMessage("item-1", "Delegate"), subagentActivity("item-2", "started", "child-a"),
+        ]}], "legacy");
+        const childA = new ThreadStore([{id: "rollout-1", completedAt: null, items: [
+            userMessage("item-1", "Look at the tests"), agentMessage("item-2", "Done"),
+        ]}], "legacy", "child-a");
+        const setup = await initialized(setUp(store, childA), subagentCapabilities);
+        const whole = await setup.tail();
+        if (whole.status !== "ok") throw new Error(`unexpected ${whole.status}`);
+        expect(await setup.tail(whole.cursor)).toMatchObject({status: "unchanged"});
+
+        // The rollback and the new run keep the turn and the last item, but not the items before it.
+        childA.turns = [{id: "rollout-1", completedAt: null, items: [userMessage("item-1", "Look at the docs"), agentMessage("item-2", "Done")]}];
+        expect(await setup.tail(whole.cursor)).toEqual({status: "rewritten", updates: []});
+    });
+
+    it("fails with the retryable error when the Codex process exits during a read", async () => {
+        const store = new ThreadStore([messageTurn("first")]);
+        const setup = await initialized(setUp(store));
+        (setup.agent as any).getExitCode = () => 1;
+        setup.read.mockRejectedValueOnce(new Error("connection closed"));
+        await expect(setup.tail()).rejects.toMatchObject({code: -32603, data: {reason: "history_read_failed", retryable: true, sessionId: threadId}});
     });
 
     it("tells an open turn by its status and its end time", async () => {

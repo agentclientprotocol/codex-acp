@@ -1612,8 +1612,10 @@ The cursor is opaque to the client:
   A rollback that leaves an item with the same id and content then gives another name, and the answer is `rewritten`.
 - `end`, `turn` and `c` are the signature of a read of the whole history. A load replay end has no signature, so the first tail after a load reads the whole history.
   `c` holds each subagent that had not ended, and each ended subagent with a queued interaction that started no turn yet.
-  On a legacy thread, `end` and `c` name an item by its id and a hash of its content: Codex appends to the last reasoning item in place.
-  Such an append makes the next tail `rewritten`.
+  On a legacy thread, `end` names an item by its id and a hash of its content: Codex appends to the last reasoning item in place.
+  Such an append makes the next tail `rewritten`. A newest turn with no item yet takes the newest item of an earlier turn.
+  On a legacy thread, `c` names the last item of the subagent and a rolling hash of all the items of its newest turn.
+  So a rollback and a new run of the subagent that end with the same item still change `c`.
 - `p` names the kept replay of a page with `more`. `q` holds where the page ended in that replay and the positions of the first page.
   So the next page goes on in the same replay, and the pages together give what one answer with no `limit` gives.
   A page goes on only in the replay that `p` names. When the agent no longer keeps that replay, the page answers `rewritten`, and the client reads the whole history again.

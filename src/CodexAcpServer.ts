@@ -2187,7 +2187,7 @@ export class CodexAcpServer {
                     if (thread.id !== sessionId) throw sessionNotFoundRequestError(sessionId);
                     return thread.historyMode === "legacy";
                 },
-                head: (threadId, legacy) => client.readSessionHead(threadId, legacy),
+                head: (threadId, legacy, child) => client.readSessionHead(threadId, legacy, child),
                 replay: recorder => this.replayDetachedHistory(sessionId, cwd, recorder),
             }, signal));
             logger.log("History tail read", {
@@ -2200,8 +2200,9 @@ export class CodexAcpServer {
             return answer;
         } catch (error) {
             const refused = storedSessionError(sessionId, error, this.sessionIndex.enabled);
-            // A thread that Codex does not have is -32002. Each other failed read can pass on a later try.
-            if (refused instanceof RequestError) throw refused;
+            // A thread that Codex does not have is -32002. Each other failed read can pass on a later try, also one
+            // that the exit of the Codex process failed.
+            if (refused instanceof RequestError && refused.code !== CODEX_PROCESS_EXITED_ERROR_CODE) throw refused;
             logger.error(`Failed to read the history tail of ${sessionId}`, error);
             throw historyReadFailedError(sessionId, {});
         }

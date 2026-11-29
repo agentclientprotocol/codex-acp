@@ -17,7 +17,7 @@ import type {
     ExperimentalTurnStartParams,
 } from "./CodexAppServerClient";
 import {withHistoryTimeout} from "./CodexAppServerClient";
-import {itemIdentity} from "./HistoryTail";
+import {itemIdentity, turnItemsIdentity} from "./HistoryTail";
 import type {McpServerStartupWaitOptions, McpStartupResult} from "./mcp/McpStartupTracker";
 import open from "open";
 import type {Disposable} from "vscode-jsonrpc";
@@ -906,21 +906,23 @@ export class CodexAcpClient {
      * tells that the newest turn can still run, see {@link isTurnOpen}.
      *
      * A legacy thread has no `thread/items/list`, so its newest item comes from the newest
-     * turn with its items. Each request fails when Codex does not answer in time.
+     * turn with its items, or from an earlier turn when the newest turn has none. With `child`,
+     * the item of a legacy subagent is the `turnItemsIdentity` of its newest turn. Each request
+     * fails when Codex does not answer in time.
      *
      * A thread that Codex cannot read, such as a subagent thread with no rollout yet, has no
      * item and no turn, as {@link readSessionHistory} and the replay of a subagent give none.
      */
-    async readSessionHead(threadId: string, legacy: boolean): Promise<{item: string; turn: string; turnOpen: boolean}> {
+    async readSessionHead(threadId: string, legacy: boolean, child = false): Promise<{item: string; turn: string; turnOpen: boolean}> {
         try {
-            return await this.readSessionHeadOnce(threadId, legacy);
+            return await this.readSessionHeadOnce(threadId, legacy, child);
         } catch (error) {
             if (!isNoRolloutOfThreadError(error, threadId)) throw error;
             return {item: "", turn: "", turnOpen: false};
         }
     }
 
-    private async readSessionHeadOnce(threadId: string, legacy: boolean): Promise<{item: string; turn: string; turnOpen: boolean}> {
+    private async readSessionHeadOnce(threadId: string, legacy: boolean, child: boolean): Promise<{item: string; turn: string; turnOpen: boolean}> {
         const turns = await withHistoryTimeout(this.codexClient.threadTurnsList({
             threadId,
             cursor: null,
@@ -930,9 +932,11 @@ export class CodexAcpClient {
         }), "thread/turns/list", threadId);
         const turn = turns.data[0];
         let item = "";
-        if (legacy) {
-            const last = turn?.items.at(-1);
-            item = last ? itemIdentity(last, true) : "";
+        if (legacy && child) {
+            // The session of a subagent is one turn, so its signature names all the items of the newest turn.
+            item = turnItemsIdentity(turn?.items ?? [], true);
+        } else if (legacy) {
+            item = await this.newestLegacyItem(threadId, turn?.items.at(-1), turns.nextCursor);
         } else {
             const items = await withHistoryTimeout(
                 this.codexClient.threadItemsList({threadId, cursor: null, limit: 1, sortDirection: "desc"}),
@@ -946,6 +950,21 @@ export class CodexAcpClient {
             turn: turn ? `${turn.id}@${turn.completedAt ?? ""}` : "",
             turnOpen: turn !== undefined && isTurnOpen(turn),
         };
+    }
+
+    /**
+     * The {@link itemIdentity} of the newest item of a legacy thread: `last`, the newest item of the newest turn, or else
+     * the newest item of an earlier turn. A turn that just started has no item yet.
+     */
+    private async newestLegacyItem(threadId: string, last: ThreadItem | undefined, cursor: string | null): Promise<string> {
+        while (!last && cursor !== null) {
+            const page: {data: Turn[]; nextCursor: string | null} = await withHistoryTimeout(this.codexClient.threadTurnsList({
+                threadId, cursor, limit: 10, sortDirection: "desc", itemsView: "full",
+            }), "thread/turns/list", threadId);
+            last = page.data.find(turn => turn.items.length > 0)?.items.at(-1);
+            cursor = page.nextCursor;
+        }
+        return last ? itemIdentity(last, true) : "";
     }
 
     /**

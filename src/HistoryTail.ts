@@ -189,6 +189,25 @@ export function itemIdentity(item: {id: string}, legacy: boolean): string {
 }
 
 /**
+ * The name of the items of one turn of a subagent in the signature of a cursor: the id of the
+ * last item. A legacy thread adds a rolling hash of all the items, because a rollback and a
+ * new run can end with the same last item after other items.
+ */
+export function turnItemsIdentity(items: readonly {id: string}[], legacy: boolean): string {
+    const last = items.at(-1);
+    if (!last) return "";
+    if (!legacy) return last.id;
+    let chain = "";
+    for (const item of items) chain = nextChain(chain, item);
+    return `${last.id}:${chain}`;
+}
+
+/** The rolling hash of the items of a session after `item`. */
+function nextChain(chain: string, item: {id: string}): string {
+    return contentHash(`${chain}\n${JSON.stringify(item)}`);
+}
+
+/**
  * A {@link ReplaySink} that counts the updates of each session by item. A load uses it to
  * make the cursor of its load replay end. With `keep`, it also keeps each update and what
  * the delivery made of it, for a tail.
@@ -227,7 +246,7 @@ export class HistoryRecorder implements ReplaySink {
     beginItem(sessionId: string, item: {id: string}): void {
         let name = item.id;
         if (this.legacy) {
-            const chain = contentHash(`${this.chains.get(sessionId) ?? ""}\n${JSON.stringify(item)}`);
+            const chain = nextChain(this.chains.get(sessionId) ?? "", item);
             this.chains.set(sessionId, chain);
             name = `${item.id}:${chain}`;
         }
@@ -336,7 +355,10 @@ export class HistoryRecorder implements ReplaySink {
             record.itemEnd = ends.get(key)!;
         }
         const children: Record<string, string> = {};
-        for (const [threadId, sessionId] of this.watchedChildren) children[threadId] = this.lastItems.get(sessionId) ?? "";
+        // The session of a subagent is one turn of its thread, see turnItemsIdentity.
+        for (const [threadId, sessionId] of this.watchedChildren) {
+            children[threadId] = (this.legacy ? this.currentItems.get(sessionId) : this.lastItems.get(sessionId)) ?? "";
+        }
         return {
             body: this.body,
             sessions: this.sessions,
@@ -510,7 +532,7 @@ export type HistorySource = {
     /** Reads the metadata of the thread: whether it has a legacy history. Fails for an unknown thread. */
     legacy(): Promise<boolean>;
     /** The newest item and turn of `threadId`. */
-    head(threadId: string, legacy: boolean): Promise<ThreadHead>;
+    head(threadId: string, legacy: boolean, child: boolean): Promise<ThreadHead>;
     /** Runs the replay of a `session/load` of the thread into `recorder`, with no session. */
     replay(recorder: HistoryRecorder): Promise<void>;
 };
@@ -552,7 +574,7 @@ export class HistoryTails {
         const head = (threadId: string): Promise<ThreadHead> => {
             let read = heads.get(threadId);
             if (!read) {
-                read = source.head(threadId, legacy);
+                read = source.head(threadId, legacy, threadId !== params.sessionId);
                 // A failed read of a subagent gives the head of no thread: a changed head replays, and the replay reports the failure.
                 if (threadId !== params.sessionId) {
                     read = read.catch(error => {
@@ -581,7 +603,7 @@ export class HistoryTails {
             return {status: "unchanged", cursor: {...cursor as HistoryCursor, turnOpen}, turnOpen, updates: []};
         }
         const key = JSON.stringify([params.sessionId, params.cwd]);
-        const fresh = () => this.sharedReplay(key, params.sessionId, () => source.head(params.sessionId, legacy), source, signal, startedAt);
+        const fresh = () => this.sharedReplay(key, params.sessionId, () => source.head(params.sessionId, legacy, false), source, signal, startedAt);
         const limit = params.limit ?? DEFAULT_HISTORY_TAIL_LIMIT;
         const kept = this.kept.get(key);
         // A page goes on in the replay of its read. A read after a cursor uses the kept replay while its signature holds.
