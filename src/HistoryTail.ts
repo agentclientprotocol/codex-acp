@@ -484,11 +484,18 @@ export function historyTailAnswer(
 
 /**
  * The error of a tail whose replay failed to read a subagent thread or the models: `-32603`
- * with `data.retryable` `true`. The client keeps its cursor and asks again later.
+ * with `data.retryable` `true`. The client keeps its cursor and asks again later. `cause`
+ * holds the code, the message and the data of an exit of the Codex process.
  */
-export function historyReadFailedError(sessionId: string, failed: {threadIds?: string[]; models?: true}): acp.RequestError {
+export function historyReadFailedError(
+    sessionId: string,
+    failed: {threadIds?: string[]; models?: true; cause?: {code: number; message: string; data?: unknown}},
+): acp.RequestError {
     return acp.RequestError.internalError(
-        {reason: "history_read_failed", retryable: true, sessionId, threadIds: failed.threadIds ?? [], ...(failed.models ? {models: true} : {})},
+        {
+            reason: "history_read_failed", retryable: true, sessionId, threadIds: failed.threadIds ?? [],
+            ...(failed.models ? {models: true} : {}), ...(failed.cause ? {cause: failed.cause} : {}),
+        },
         "The history tail failed to read the history. Ask again later.",
     );
 }

@@ -1589,6 +1589,8 @@ Answer:
 - A failed read fails the whole tail with `-32603` and `data` `{"reason": "history_read_failed", "retryable": true, "sessionId": "…", "threadIds": ["…"]}`.
   This covers each read of the root thread, of a subagent thread, and of `model/list`. `threadIds` names the subagent threads whose read failed.
   A failed `model/list` adds `"models": true`: the model reports of the subagents need the models.
+  An exit of the Codex process adds `cause`: the code, the message and the data of the exit error, such as `restartable` and `retryAfterMs`.
+  A `cause` with `restartable` `false` tells the client that a later try does not help.
   A root thread that Codex does not have is not such a failure: the tail answers `-32002`.
   The error has no updates and no cursor. The client keeps its cursor and asks again later. The agent keeps no replay of a failed read.
   A load does not fail: it leaves out the history of such a subagent and logs the failure.

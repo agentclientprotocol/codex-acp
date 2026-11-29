@@ -954,10 +954,14 @@ export class CodexAcpClient {
 
     /**
      * The {@link itemIdentity} of the newest item of a legacy thread: `last`, the newest item of the newest turn, or else
-     * the newest item of an earlier turn. A turn that just started has no item yet.
+     * the newest item of an earlier turn. A turn that just started has no item yet. The read fails when Codex returns a
+     * cursor a second time.
      */
     private async newestLegacyItem(threadId: string, last: ThreadItem | undefined, cursor: string | null): Promise<string> {
+        const seenCursors = new Set<string>();
         while (!last && cursor !== null) {
+            if (seenCursors.has(cursor)) throw new Error("Codex returned a repeated thread history cursor");
+            seenCursors.add(cursor);
             const page: {data: Turn[]; nextCursor: string | null} = await withHistoryTimeout(this.codexClient.threadTurnsList({
                 threadId, cursor, limit: 10, sortDirection: "desc", itemsView: "full",
             }), "thread/turns/list", threadId);

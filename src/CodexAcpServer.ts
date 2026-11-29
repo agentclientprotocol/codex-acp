@@ -2204,7 +2204,11 @@ export class CodexAcpServer {
             // that the exit of the Codex process failed.
             if (refused instanceof RequestError && refused.code !== CODEX_PROCESS_EXITED_ERROR_CODE) throw refused;
             logger.error(`Failed to read the history tail of ${sessionId}`, error);
-            throw historyReadFailedError(sessionId, {});
+            // The cause of an exit of the Codex process tells whether a restart can help.
+            const cause = refused instanceof RequestError
+                ? {code: refused.code, message: refused.message, ...(refused.data !== undefined ? {data: refused.data} : {})}
+                : undefined;
+            throw historyReadFailedError(sessionId, cause ? {cause} : {});
         }
     }
 

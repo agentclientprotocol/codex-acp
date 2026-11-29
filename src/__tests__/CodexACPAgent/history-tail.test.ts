@@ -753,7 +753,33 @@ describe("_session/history_tail", () => {
         const setup = await initialized(setUp(store));
         (setup.agent as any).getExitCode = () => 1;
         setup.read.mockRejectedValueOnce(new Error("connection closed"));
-        await expect(setup.tail()).rejects.toMatchObject({code: -32603, data: {reason: "history_read_failed", retryable: true, sessionId: threadId}});
+        await expect(setup.tail()).rejects.toMatchObject({code: -32603, data: {
+            reason: "history_read_failed", retryable: true, sessionId: threadId,
+            cause: {code: 1001, message: expect.stringContaining("Codex process has exited")},
+        }});
+    });
+
+    it("keeps the data of a process exit in the cause of the retryable error", async () => {
+        const store = new ThreadStore([messageTurn("first")]);
+        const setup = await initialized(setUp(store));
+        const exit = new acp.RequestError(1001, "Codex process has exited", {restartable: false, retryAfterMs: 5000});
+        setup.read.mockRejectedValueOnce(exit);
+        await expect(setup.tail()).rejects.toMatchObject({code: -32603, data: {
+            reason: "history_read_failed", retryable: true,
+            cause: {code: 1001, message: "Codex process has exited", data: {restartable: false, retryAfterMs: 5000}},
+        }});
+    });
+
+    it("fails with the retryable error when Codex repeats a cursor of the turns of a legacy thread", async () => {
+        const store = new ThreadStore([messageTurn("first"), {id: "second", completedAt: null, items: []}], "legacy");
+        const setup = await initialized(setUp(store));
+        const whole = await setup.tail();
+        if (whole.status !== "ok") throw new Error(`unexpected ${whole.status}`);
+        const empty = {id: "second", items: [], status: "inProgress", error: null, startedAt: null, completedAt: null, durationMs: null};
+        setup.turns.mockImplementation(async params => params.sortDirection === "desc"
+            ? {data: [empty], nextCursor: "desc:1", backwardsCursor: null} as any
+            : store.turnsList(params));
+        await expect(setup.tail(whole.cursor)).rejects.toMatchObject({code: -32603, data: {reason: "history_read_failed", retryable: true}});
     });
 
     it("tells an open turn by its status and its end time", async () => {
