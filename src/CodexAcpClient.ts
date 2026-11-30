@@ -891,6 +891,7 @@ export class CodexAcpClient {
     }
 
     /**
+
      * The models and the current model id of a stored thread, as a load of the thread gives
      * them, for the subagent model reports of a read-only replay.
      */
