@@ -517,7 +517,12 @@ export class CodexEventHandler {
                 toolCallTitle(updateEvent),
             );
         }
-        if (handledBySubagents) return;
+        if (handledBySubagents) {
+            if (notification.method === "item/completed") {
+                await this.sessionState.asyncTasks.handleNotification(notification, this.subagents.notificationSessionId(notification));
+            }
+            return;
+        }
         if (ignoredBySubagents) return;
         if (updateEvent === undefined) updateEvent = await this.createUpdateEvent(notification);
         if (updateEvent) {
@@ -638,8 +643,8 @@ export class CodexEventHandler {
             case "turn/plan/updated": {
                 this.completeRetryIncidentOnTurnProgress(notification.params.threadId);
                 const update = this.updatePlan(notification.params);
-                if (this.session.protocolVersion !== 2 || notification.params.plan.length !== 0 || update.sessionUpdate !== "plan_update") return update;
-                // Baseline v2 clients can clear the checklist even if they don't act on plan_removed.
+                if (notification.params.plan.length !== 0 || update.sessionUpdate !== "plan_update") return update;
+                // Older clients clear the checklist even if they don't act on plan_removed.
                 await this.publishUpdate(update, this.subagents.notificationSessionId(notification));
                 return {sessionUpdate: "plan_removed", planId: update.plan.planId};
             }
@@ -675,16 +680,15 @@ export class CodexEventHandler {
                 this.latestRootTurnId = this.sessionState.currentTurnId ?? this.latestRootTurnId;
                 this.sessionState.currentTurnId = null;
                 this.sessionState.interruptTurnId = null;
-                if (this.session.protocolVersion === 2 && notification.params.turn.status === "failed") {
-                    for (const update of this.sessionState.openToolCalls.finishOutstanding(undefined,
+                if (this.session.protocolVersion === 2) {
+                    for (const update of this.sessionState.openToolCalls.finishOutstanding(notification.params.turn.id,
                         id => this.session.hasBackgroundItem({type: "terminal", terminalId: id}))) {
                         await this.session.update(update, this.subagents.notificationSessionId(notification));
                     }
+                } else {
+                    this.sessionState.openToolCalls.clear();
                 }
                 this.sessionState.toolCallReports.releaseOpen(this.subagents.notificationSessionId(notification));
-                // An item that missed its item/completed (e.g. dropped by a provider restart
-                // mid-turn) must not linger past its own turn and get failed by a later restart.
-                this.sessionState.openToolCalls.clear();
                 return null;
             case "thread/tokenUsage/updated":
                 return this.createUsageUpdate(notification.params);
@@ -703,6 +707,8 @@ export class CodexEventHandler {
                     title: this.sessionState.sessionTitle,
                 };
             case "thread/status/changed":
+                // `thread/revert` reloads the thread: it reports `notLoaded`, then `idle`, as before the rewind.
+                if (this.sessionState.rewinding && notification.params.threadId === this.sessionState.sessionId) return null;
                 return this.createCodexSessionInfoUpdate({
                     threadStatus: notification.params.status,
                 });
@@ -780,11 +786,14 @@ export class CodexEventHandler {
                 return this.createThreadGoalUpdatedEvent(notification.params);
             case "thread/goal/cleared":
                 return this.createThreadGoalClearedEvent(notification.params);
-            case "item/commandExecution/terminalInteraction":
-                return this.renderer.render(this.streamsFor(notification.params.threadId).commands.terminalInput(
-                    notification.params.itemId,
-                    notification.params.stdin,
-                ));
+            case "item/commandExecution/terminalInteraction": {
+                const commands = this.streamsFor(notification.params.threadId).commands;
+                if (this.session.forSession(this.subagents.notificationSessionId(notification))
+                    .hasBackgroundItem({type: "terminal", terminalId: notification.params.itemId})) {
+                    commands.observeTerminal(notification.params.itemId);
+                }
+                return this.renderer.render(commands.terminalInput(notification.params.itemId, notification.params.stdin));
+            }
             case "thread/section/changed":
                 // Thread sections have no ACP session update counterpart.
                 return null;

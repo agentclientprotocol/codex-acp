@@ -1,4 +1,5 @@
 import {describe, expect, it, vi} from "vitest";
+import type {RequestPermissionRequest} from "@agentclientprotocol/sdk/unstable";
 import type {SessionState} from "../CodexAcpServer";
 import {CodexElicitationHandler} from "../CodexElicitationHandler";
 import type {AcpClientConnection} from "../ACPSessionConnection";
@@ -217,16 +218,17 @@ describe("PermissionLifecycleContext", () => {
         expect(prompt.nextStandaloneMcpToolCallId("server")).toBe("elicitation:session:server:1");
     });
 
-    it("does not allocate a synthetic ID for a correlated permission fallback", async () => {
+    it("identifies a correlated MCP tool in the permission request alone", async () => {
         const state = sessionState();
         const prompt = new PermissionLifecycleContext(state).beginPrompt();
-        const requests: Array<{toolCall: {toolCallId: string}}> = [];
+        const requests: RequestPermissionRequest[] = [];
+        const notify = vi.fn();
         const connection = {
             request: vi.fn().mockImplementation((_method, request) => {
                 requests.push(request);
                 return Promise.resolve({outcome: {outcome: "selected", optionId: "cancel"}});
             }),
-            notify: vi.fn(),
+            notify,
         } as unknown as AcpClientConnection;
         const handler = new CodexElicitationHandler(
             connection,
@@ -248,6 +250,12 @@ describe("PermissionLifecycleContext", () => {
 
         prompt.handleNotification(mcpStarted("correlated-call", "turn-1"));
         await handler.handleElicitation(approval);
+        expect(notify).not.toHaveBeenCalled();
+        expect(requests[0]?.toolCall).toMatchObject({
+            toolCallId: "correlated-call",
+            name: "mcp_tool_call",
+            rawInput: {server: "server", tool: "tool", arguments: {}},
+        });
         await handler.handleElicitation(approval);
 
         expect(requests.map(request => request.toolCall.toolCallId)).toEqual([
