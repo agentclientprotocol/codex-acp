@@ -617,7 +617,7 @@ export class CodexAcpServer {
     private readonly closingSessions: Map<string, {count: number; closedSessions: Set<string>}>;
     private readonly sessionGenerations: Map<string, number>;
     private readonly sessionOpenGenerations: Map<string, {generation: number; existing: boolean}>;
-    private readonly existingSessionOpens = new Map<string, number>();
+    private readonly existingSessionOpens = new Map<string, {count: number; unsubscribeGeneration?: number}>();
     /** Counts the opens of a session id, so a rewind sees an open that began after it. */
     private readonly sessionOpenCounts: Map<string, number>;
     private readonly permissionLifecycleContexts: WeakMap<SessionState, PermissionLifecycleContext>;
@@ -1290,35 +1290,31 @@ export class CodexAcpServer {
 
     /** A failed load or resume releases its reservation only after other opens have settled. */
     private async trackExistingSessionOpen<T>(sessionId: string, open: () => Promise<T>): Promise<T> {
-        this.existingSessionOpens.set(sessionId, (this.existingSessionOpens.get(sessionId) ?? 0) + 1);
+        const pending = this.existingSessionOpens.get(sessionId) ?? {count: 0};
+        pending.count++;
+        this.existingSessionOpens.set(sessionId, pending);
         try {
             return await open();
         } finally {
-            const remaining = this.existingSessionOpens.get(sessionId)! - 1;
-            if (remaining > 0) {
-                this.existingSessionOpens.set(sessionId, remaining);
-            } else {
+            if (--pending.count === 0) {
                 this.existingSessionOpens.delete(sessionId);
                 if (this.sessionOpenGenerations.get(sessionId)?.existing) this.sessionOpenGenerations.delete(sessionId);
+                if (pending.unsubscribeGeneration === this.getSessionGeneration(sessionId) && !this.sessionIsClosing(sessionId)) {
+                    await this.releaseFailedFork(sessionId);
+                }
             }
         }
     }
 
-    /**
-     * Whether a fork that failed before its session was installed may unsubscribe its thread. A client can find
-     * the new thread in the session list and load it meanwhile; that open owns the subscription then.
-     */
-    private canReleaseFailedFork(threadId: string): boolean {
-        return !this.sessionOpenGenerations.has(threadId) && !this.sessions.has(threadId);
-    }
-
-    /**
-     * Unsubscribes the thread of a fork that failed before its session was installed, see
-     * {@link canReleaseFailedFork}. The close fence keeps a new open of the thread out until the unsubscribe and
-     * the handler cleanup are done, as for {@link cleanupStaleSessionOpen}.
-     */
+    /** A concurrent load or resume can take over the fork subscription. Retry cleanup when those opens settle. */
     private async releaseFailedFork(threadId: string): Promise<void> {
-        if (!this.canReleaseFailedFork(threadId)) return;
+        if (this.sessions.has(threadId)) return;
+        const open = this.sessionOpenGenerations.get(threadId);
+        if (open) {
+            const pending = this.existingSessionOpens.get(threadId);
+            if (pending) pending.unsubscribeGeneration = open.generation;
+            return;
+        }
         this.beginSessionCloseFence(threadId);
         try {
             // A dead app-server holds nothing to close.
