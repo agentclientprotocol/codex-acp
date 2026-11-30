@@ -69,8 +69,7 @@
       "supported": true
     },
     "sessionRead": {
-      "supported": true,
-      "replayFromCursor": {}
+      "supported": true
     }
   }
 }

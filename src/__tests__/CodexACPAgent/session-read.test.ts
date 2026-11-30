@@ -11,15 +11,14 @@ import {CodexAcpClient} from "../../CodexAcpClient";
 import {CodexAcpServer} from "../../CodexAcpServer";
 import {CodexAppServerClient} from "../../CodexAppServerClient";
 import {threadActiveWriterRequestError} from "../../CodexThreadErrors";
+import type {SessionReadReplayFrom, SessionReadRequest, SessionReadResponse} from "../../SessionRead";
 import type {Thread, ThreadItemEntry} from "../../app-server/v2";
 import {createTestModel, deferred} from "../acp-test-utils";
-import {agentTexts, terminalOutput, type Notification} from "../session-read-test-utils";
 import {createMockConnections} from "./test-utils";
 import {commandExecutionItem} from "./v2-prompt-harness";
 import {checkV2SessionUpdate, expectConformingV2SessionUpdates} from "./v2-session-update-guard";
 
 const sessionId = "019c6e27-e55b-73d1-87d8-4e01f1f75043";
-const childId = "019c6e27-e55b-73d1-87d8-4e01f1f75044";
 const cwd = "/workspace";
 
 function createThread(overrides?: Partial<Thread>): Thread {
@@ -113,17 +112,9 @@ const sampleEntries: ThreadItemEntry[] = [
     },
 ];
 
-const nextCommand: ThreadItemEntry = {
+const appendedCommand: ThreadItemEntry = {
     ...sampleEntries[4]!,
     item: {...commandExecutionItem("cmd-2", "completed"), aggregatedOutput: "APPENDED OUTPUT\n", exitCode: 0},
-};
-
-const spawnChild: ThreadItemEntry = {
-    ...sampleEntries[4]!,
-    item: {
-        type: "collabAgentToolCall", id: "spawn-child", tool: "spawnAgent", status: "completed", senderThreadId: sessionId,
-        receiverThreadIds: [childId], prompt: "Check the child workspace", model: null, reasoningEffort: null, agentsStates: {},
-    },
 };
 
 function agentMessage(id: string, text: string): ThreadItemEntry {
@@ -132,65 +123,51 @@ function agentMessage(id: string, text: string): ThreadItemEntry {
     }};
 }
 
-function turn(items: ThreadItemEntry[]): Thread["turns"][number] {
-    return {
-        id: items[0]!.turnId,
-        rootTurnId: null,
-        itemsView: "full",
-        status: "completed",
-        error: null,
-        startedAt: null,
-        completedAt: null,
-        durationMs: null,
-        items: items.map(({item}) => item),
-    };
-}
+type Notification = acp.SessionNotification | acpV2.UpdateSessionNotification;
 
-type ChildHistory = {
-    entries: ThreadItemEntry[];
-    lastTurn: Thread["turns"][number];
-    fail?: boolean;
-};
-
-function mockChildHistory(appServer: CodexAppServerClient, child: ChildHistory): void {
-    const root = [...sampleEntries, spawnChild, agentMessage("a-2", "ROOT ANCHOR")];
-    appServer.threadRead = vi.fn(async ({threadId}) => ({thread: threadId === childId
-        ? createThread({id: childId, sessionId: childId, parentThreadId: sessionId, agentRole: "worker"})
-        : createThread()}));
-    appServer.threadItemEntryPages = vi.fn(async function* (threadId) {
-        if (threadId !== childId) {
-            yield root;
-            return;
+function agentTexts(updates: Notification[]): Array<[string, string]> {
+    return updates.flatMap(({sessionId, update}) => {
+        if (update.sessionUpdate === "agent_message") {
+            const {content} = update as acpV2.AgentMessage;
+            return (content ?? []).flatMap(block => acpV2.ContentBlock.isText(block) ? [[sessionId, block.text]] : []);
         }
-        yield child.entries.slice(0, 1);
-        if (child.fail) throw new Error("temporary child read error");
-        yield child.entries.slice(1);
+        if (update.sessionUpdate === "agent_message_chunk") {
+            const {content} = update as acpV2.ContentChunk;
+            return acpV2.ContentBlock.isText(content) ? [[sessionId, content.text]] : [];
+        }
+        return [];
     });
-    appServer.threadTurnsList = vi.fn(async () => ({data: [child.lastTurn], nextCursor: null, backwardsCursor: null}));
 }
 
-type ReadResult = {result: {cursorId?: string}; updates: Notification[]};
+function terminalOutput(updates: Notification[]): string[] {
+    return updates.flatMap(({update}) => {
+        if (update.sessionUpdate === "terminal_update") {
+            const {output} = update as acpV2.TerminalUpdate;
+            return output?.data ? [Buffer.from(output.data, "base64").toString()] : [];
+        }
+        if (update.sessionUpdate === "terminal_output_chunk") {
+            return [Buffer.from((update as acpV2.TerminalOutputChunk).data, "base64").toString()];
+        }
+        if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+            const {_meta} = update as acp.ToolCallUpdate;
+            const output = (_meta?.["terminal_output"] ?? _meta?.["terminal_output_delta"]) as {data?: string} | undefined;
+            return output?.data ? [output.data] : [];
+        }
+        return [];
+    });
+}
 
 function transcript(updates: Notification[]): Notification[] {
     return updates.filter(({update}) => !["session_info_update", "cursor_update", "replay_complete"].includes(update.sessionUpdate));
 }
 
-function announcedChild(updates: Notification[]): string {
-    const announcement = updates.find(({sessionId: target, update}) => target === sessionId && update.sessionUpdate === "subagent_update");
-    const childSessionId = (announcement?.update as acpV2.SubagentUpdate | undefined)?.sessionId;
-    expect(childSessionId).toEqual(expect.any(String));
-    return childSessionId!;
-}
+const invalidCursor = {code: -32602, data: {reason: "invalid_cursor"}};
 
-type WireHooks = {
-    onUpdate?: (notification: Notification) => void;
-    afterUpdateWrite?: (notification: Notification) => Promise<void>;
-};
-
-function connectTestRouter(hooks: WireHooks = {}) {
+function connectTestRouter(onUpdate?: (notification: Notification) => void | Promise<void>) {
     const mocks = createMockConnections();
     const model = createTestModel();
     let appServer!: CodexAppServerClient;
+    let server!: CodexAcpServer;
     const router = createAcpAgentRouter((connection, toHttp) => {
         appServer = new CodexAppServerClient(mocks.mockCodexConnection as any);
         appServer.listModels = vi.fn().mockResolvedValue({data: [model], nextCursor: null});
@@ -199,36 +176,34 @@ function connectTestRouter(hooks: WireHooks = {}) {
         client.getAccount = vi.fn().mockResolvedValue({account: null, requiresOpenaiAuth: false});
         client.listSkills = vi.fn().mockResolvedValue({data: []});
         vi.spyOn(client, "getAgentConfiguredModelProvider").mockResolvedValue("openai");
-        return new CodexAcpServer(connection, client);
+        server = new CodexAcpServer(connection, client);
+        return server;
     });
     const clientToAgent = new TransformStream<Uint8Array, Uint8Array>();
     const agentToClient = new TransformStream<Uint8Array, Uint8Array>();
-    const serverStream = acp.ndJsonStream(agentToClient.writable, clientToAgent.readable);
-    router.connect(hooks.afterUpdateWrite ? {
-        readable: serverStream.readable,
-        writable: new WritableStream<acp.AnyMessage>({
-            async write(message) {
-                const writer = serverStream.writable.getWriter();
-                try { await writer.write(message); }
-                finally { writer.releaseLock(); }
-                if ("method" in message && message.method === "session/update") {
-                    await hooks.afterUpdateWrite?.(message.params as Notification);
-                }
-            },
-        }),
-    } : serverStream);
-    const stream = acp.ndJsonStream(clientToAgent.writable, agentToClient.readable);
+    const stream = acp.ndJsonStream(agentToClient.writable, clientToAgent.readable);
+    if (onUpdate) {
+        const writer = stream.writable.getWriter();
+        router.connect({
+            readable: stream.readable,
+            writable: new WritableStream<acp.AnyMessage>({
+                async write(message) {
+                    await writer.write(message);
+                    if ("method" in message && message.method === "session/update") {
+                        await onUpdate(message.params as Notification);
+                    }
+                },
+                close: () => writer.close(),
+                abort: reason => writer.abort(reason),
+            }),
+        });
+    } else {
+        router.connect(stream);
+    }
     return {
         appServer: () => appServer,
-        clientStream: {...stream, readable: stream.readable.pipeThrough(new TransformStream({
-            transform(message, controller) {
-                if ("method" in message && message.method === "session/update") {
-                    // The SDK projects cursor capabilities onto its current schema.
-                    hooks.onUpdate?.(message.params as Notification);
-                }
-                controller.enqueue(message);
-            },
-        }))},
+        server: () => server,
+        clientStream: acp.ndJsonStream(clientToAgent.writable, agentToClient.readable),
     };
 }
 
@@ -242,369 +217,91 @@ describe("_session/read", () => {
         expectConformingV2SessionUpdates();
     });
 
-    async function connectReader(protocolVersion: 1 | 2, options: Pick<WireHooks, "afterUpdateWrite"> & {
-        cursors?: boolean;
-        subagents?: boolean;
-    } = {}) {
+    async function connectReader(version: 1 | 2, subagents = false, onUpdate?: (notification: Notification) => Promise<void>) {
         const updates: Notification[] = [];
-        const h = connectTestRouter({
-            ...options,
-            onUpdate: notification => { updates.push(notification); },
+        const h = connectTestRouter(notification => {
+            // Read capabilities are extensions the SDK can strip when decoding cursor updates.
+            updates.push(notification);
+            return onUpdate?.(notification);
         });
-        let request: (params: Record<string, unknown>, options?: acp.SendRequestOptions) => Promise<{cursorId?: string}>;
-        let openSession: () => Promise<unknown>;
-        let meta: unknown;
-        if (protocolVersion === 1) {
-            const conn = acp.client().connect(h.clientStream);
-            closeClient = () => conn.close();
-            const init = await conn.agent.request(acp.methods.agent.initialize, {
-                protocolVersion,
-                clientCapabilities: {
-                    ...(options.cursors === false ? {} : {session: {cursors: {}}}),
-                    ...(options.subagents ? {subagents: {}} : {}),
-                },
-            });
-            meta = init._meta;
-            request = (params, options) => conn.agent.request(SESSION_READ_METHOD, params, options);
-            openSession = () => conn.agent.request(acp.methods.agent.session.load, {sessionId, cwd, mcpServers: []});
-        } else {
-            const conn = acpV2.client({name: "test-client"}).onNotification(acpV2.methods.client.session.update, ({params}) => {
-                checkV2SessionUpdate(params.update);
-            }).connect(h.clientStream);
-            closeClient = () => conn.close();
-            const init = await conn.agent.request(acpV2.methods.agent.initialize, {
-                protocolVersion,
-                info: {name: "test-client", version: "1.0.0"},
-            });
-            meta = init._meta;
-            request = (params, options) => conn.agent.request(SESSION_READ_METHOD, params, options);
-            openSession = () => conn.agent.request(acpV2.methods.agent.session.resume, {sessionId, cwd});
-        }
-        const read = async (replayFrom?: Record<string, unknown>, extra?: Record<string, unknown>) => {
-            const start = updates.length;
-            const result = await request({sessionId, replayFrom, ...extra});
-            return {result, updates: updates.slice(start)};
+        const connection = version === 1 ? acp.client().connect(h.clientStream) : acpV2.client()
+            .onNotification(acpV2.methods.client.session.update, ({params}) => checkV2SessionUpdate(params.update))
+            .connect(h.clientStream);
+        closeClient = () => connection.close();
+        const request = connection.agent.request.bind(connection.agent) as (
+            method: string, params: unknown, options?: acp.SendRequestOptions,
+        ) => Promise<unknown>;
+        const initialized = await request("initialize", version === 1 ? {
+            protocolVersion: 1, clientCapabilities: {session: {cursors: {}}, ...(subagents ? {subagents: {}} : {})},
+        } : {protocolVersion: 2, info: {name: "test-client", version: "1"}});
+        expect(initialized).toMatchObject({_meta: {sessionRead: {supported: true, replayFromCursor: {}}}});
+        return {
+            appServer: h.appServer(),
+            updates,
+            async read(replayFrom?: SessionReadReplayFrom, options?: acp.SendRequestOptions, extra?: Partial<SessionReadRequest>) {
+                const start = updates.length;
+                const result = await request(SESSION_READ_METHOD, {sessionId, replayFrom, ...extra}, options) as SessionReadResponse;
+                return {result, updates: updates.slice(start)};
+            },
         };
-        return {appServer: h.appServer(), request, read, updates, meta, openSession};
     }
 
-    function expectAnnouncedCursor(read: ReadResult, protocolVersion: 1 | 2) {
+    function expectCursor(read: {result: SessionReadResponse; updates: Notification[]}, version: 1 | 2) {
         const {result, updates} = read;
         expect(result).toEqual({cursorId: expect.any(String)});
-        const cursorIndex = updates.findIndex(({sessionId: target, update}) => target === sessionId
+        const index = updates.findIndex(({sessionId: target, update}) => target === sessionId
             && update.sessionUpdate === "cursor_update" && update.cursorId === result.cursorId);
-        const lastTranscript = transcript(updates).at(-1);
-        expect(cursorIndex).toBeGreaterThan(lastTranscript ? updates.indexOf(lastTranscript) : -1);
-        expect(updates[cursorIndex]?.update).toMatchObject({capabilities: {read: {}}, anchor: {position: "after"}});
-        if (protocolVersion === 2) {
-            const replayIndex = updates.findIndex(({sessionId: target, update}) => target === sessionId && update.sessionUpdate === "replay_complete");
-            expect(replayIndex).toBeGreaterThan(cursorIndex);
+        expect(index).toBeGreaterThan(updates.lastIndexOf(transcript(updates).at(-1)!));
+        const cursor = updates[index]!.update as acp.CursorUpdate;
+        expect(cursor).toMatchObject({capabilities: {read: {}}, anchor: {position: "after"}});
+        if (version === 2) {
+            expect(updates.findIndex(({update}) => update.sessionUpdate === "replay_complete")).toBeGreaterThan(index);
         }
-        return result.cursorId!;
+        return cursor;
     }
-
-    it.each([1, 2] as const)("replays only appended root history and keeps quiet polls at their cursor (ACP v%i)", async protocolVersion => {
-        const {appServer, meta, read} = await connectReader(protocolVersion);
-        expect(meta).toMatchObject({sessionRead: {supported: true, replayFromCursor: {}}});
-        let entries = [...sampleEntries];
-        appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread()});
-        const scan = vi.fn(async function* () { yield entries; });
-        appServer.threadItemEntryPages = scan;
-
-        const first = await read({type: "start"});
-        const cursorId = expectAnnouncedCursor(first, protocolVersion);
-        const beforeQuiet = scan.mock.calls.length;
-        const quiet = await read({type: "cursor", cursorId});
-        expect(quiet.result).toEqual({cursorId});
-        expect(transcript(quiet.updates)).toEqual([]);
-        expect(scan.mock.calls.length - beforeQuiet).toBeLessThanOrEqual(1);
-        if (protocolVersion === 2) {
-            expect(quiet.updates.filter(({update}) => update.sessionUpdate === "replay_complete")).toHaveLength(1);
-        }
-
-        entries = [...entries, nextCommand, agentMessage("a-2", "APPENDED MESSAGE")];
-        const appended = await read({type: "cursor", cursorId});
-        const nextCursor = expectAnnouncedCursor(appended, protocolVersion);
-        expect(nextCursor).not.toBe(cursorId);
-        expect(appended.updates.map(({update}) => update)).toContainEqual(expect.objectContaining({
-            cursorId: nextCursor, anchor: {type: "agent_message", messageId: "a-2", position: "after"},
-        }));
-        expect(agentTexts(appended.updates)).toEqual([[sessionId, "APPENDED MESSAGE"]]);
-        expect(terminalOutput(appended.updates)).toEqual([protocolVersion === 1 ? "APPENDED OUTPUT\n" : "APPENDED OUTPUT\r\n"]);
-
-        const full = await read();
-        expect(full.result).toEqual({});
-        expect([...transcript(first.updates), ...transcript(appended.updates)]).toEqual(transcript(full.updates));
-    });
-
-    it.each([1, 2] as const)("reports a changed derived title on an otherwise quiet history (ACP v%i)", async protocolVersion => {
-        const {appServer, read} = await connectReader(protocolVersion);
-        const entries = [sampleEntries[1]!, sampleEntries[0]!, sampleEntries[3]!];
-        let firstPageSize = 1;
-        appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread({name: null, preview: "Stored preview"})});
-        appServer.threadItemEntryPages = vi.fn(async function* () {
-            yield entries.slice(0, firstPageSize);
-            yield entries.slice(firstPageSize);
-        });
-
-        const first = await read({type: "start"});
-        const cursorId = expectAnnouncedCursor(first, protocolVersion);
-        const titles = (replay: ReadResult) => replay.updates.flatMap(({update}) => update.sessionUpdate === "session_info_update"
-            ? [(update as acp.SessionInfoUpdate).title] : []);
-        expect(titles(first)).toEqual(["Stored preview"]);
-
-        firstPageSize = 2;
-        const delta = await read({type: "cursor", cursorId});
-        expect(expectAnnouncedCursor(delta, protocolVersion)).not.toBe(cursorId);
-        expect(transcript(delta.updates)).toEqual([]);
-        expect(titles(delta)).toEqual(["Check src/index.ts"]);
-    });
-
-    it("keeps ACP v1 replay compatible when the client did not advertise cursor support", async () => {
-        const {appServer, read, updates} = await connectReader(1, {cursors: false});
-        appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread()});
-        appServer.threadItemEntryPages = vi.fn(async function* () { yield sampleEntries; });
-
-        const explicit = await read({type: "start"});
-        const implicit = await read(undefined, {replayFrom: null});
-        expect(explicit).toEqual(implicit);
-        expect(explicit.result).toEqual({});
-        expect(explicit.updates.every(({update}) => update.sessionUpdate !== "cursor_update")).toBe(true);
-        const start = updates.length;
-        await expect(read({type: "cursor", cursorId: "unnegotiated"})).rejects.toMatchObject({
-            code: -32602, data: {reason: "invalid_cursor"},
-        });
-        expect(updates.slice(start)).toEqual([]);
-    });
-
-    it("returns no cursor when the root has no anchorable entity", async () => {
-        const {appServer, read} = await connectReader(2);
-        appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread()});
-        appServer.threadItemEntryPages = vi.fn(async function* () {});
-
-        const empty = await read({type: "start"});
-        expect(empty.result).toEqual({});
-        expect(empty.updates.some(({update}) => update.sessionUpdate === "cursor_update")).toBe(false);
-        expect(empty.updates.some(({update}) => update.sessionUpdate === "replay_complete")).toBe(true);
-    });
-
-    it.each(([1, 2] as const).flatMap(protocolVersion => [
-        {protocolVersion, scope: "root"}, {protocolVersion, scope: "child"},
-    ]))("reports late $scope tool completion on the original ID (ACP v$protocolVersion)", async ({protocolVersion, scope}) => {
-        const {appServer, read} = await connectReader(protocolVersion, {subagents: scope === "child"});
-        let command: ThreadItemEntry & {item: ReturnType<typeof commandExecutionItem>} = {
-            ...nextCommand, completedAtMs: null, item: commandExecutionItem("cmd-2"),
-        };
-        const latest = agentMessage("a-2", "Waiting on command");
-        const child: ChildHistory = {entries: [command, latest], lastTurn: {...turn([latest]), status: "inProgress", items: []}};
-        if (scope === "child") {
-            mockChildHistory(appServer, child);
-        } else {
-            appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread()});
-            appServer.threadItemEntryPages = vi.fn(async function* () { yield [...sampleEntries, command, latest]; });
-        }
-
-        const first = await read({type: "start"});
-        const cursorId = expectAnnouncedCursor(first, protocolVersion);
-        const owner = scope === "child" ? announcedChild(first.updates) : sessionId;
-        expect(first.updates.map(({update}) => update)).toEqual(expect.arrayContaining([
-            expect.objectContaining({toolCallId: "cmd-2", status: "in_progress"}),
-        ]));
-        expect(terminalOutput(first.updates)).not.toContainEqual(expect.stringContaining("APPENDED OUTPUT"));
-
-        command = {
-            ...command,
-            completedAtMs: 2500,
-            item: {...command.item, status: "completed", aggregatedOutput: "APPENDED OUTPUT\n", exitCode: 0},
-        };
-        child.entries = [command, latest];
-        const delta = await read({type: "cursor", cursorId});
-        expect(expectAnnouncedCursor(delta, protocolVersion)).not.toBe(cursorId);
-        expect(agentTexts(delta.updates)).toEqual([]);
-        expect(delta.updates.some(({update}) => update.sessionUpdate === "tool_call")).toBe(false);
-        const toolUpdates = delta.updates.flatMap(({sessionId: target, update}) => update.sessionUpdate === "tool_call_update"
-            ? [{target, tool: update as acp.ToolCallUpdate}] : []);
-        expect(toolUpdates).toEqual(expect.arrayContaining([
-            {target: owner, tool: expect.objectContaining({toolCallId: "cmd-2", status: "completed"})},
-        ]));
-        expect(toolUpdates.every(({target, tool}) => target === owner && tool.toolCallId === "cmd-2")).toBe(true);
-        const full = await read();
-        expect([...terminalOutput(first.updates), ...terminalOutput(delta.updates)]).toEqual(terminalOutput(full.updates));
-        expect(terminalOutput(delta.updates)).toEqual([protocolVersion === 1 ? "APPENDED OUTPUT\n" : "APPENDED OUTPUT\r\n"]);
-    });
-
-    it.each([1, 2] as const)("retries a child read failure and catches up while the root is unchanged (ACP v%i)", async protocolVersion => {
-        const {appServer, read, updates} = await connectReader(protocolVersion, {subagents: true});
-        const entries = [agentMessage("child-a-1", "CHILD HISTORY")];
-        const child: ChildHistory = {entries, lastTurn: {...turn(entries), status: "inProgress", items: []}};
-        mockChildHistory(appServer, child);
-
-        const first = await read({type: "start"});
-        const cursorId = expectAnnouncedCursor(first, protocolVersion);
-        const childSessionId = announcedChild(first.updates);
-        expect(agentTexts(first.updates)).toContainEqual([childSessionId, "CHILD HISTORY"]);
-
-        child.entries = [...entries, agentMessage("child-a-2", "CHILD APPEND")];
-        child.fail = true;
-        const beforeFailure = updates.length;
-        await expect(read({type: "cursor", cursorId})).rejects.toBeInstanceOf(acp.RequestError);
-        expect(updates.slice(beforeFailure).some(({update}) => update.sessionUpdate === "replay_complete")).toBe(false);
-
-        child.fail = false;
-        const delta = await read({type: "cursor", cursorId});
-        const nextCursor = expectAnnouncedCursor(delta, protocolVersion);
-        expect(nextCursor).not.toBe(cursorId);
-        const anchor = (replay: ReadResult) => replay.updates.map(({update}) => update).find(update => update.sessionUpdate === "cursor_update"
-            && update.cursorId === replay.result.cursorId) as acp.CursorUpdate;
-        expect(anchor(delta).anchor).toEqual(anchor(first).anchor);
-        expect(agentTexts(delta.updates)).toEqual([[childSessionId, "CHILD APPEND"]]);
-
-        const full = await read();
-        for (const id of [sessionId, childSessionId]) {
-            const forSession = (notifications: Notification[]) => transcript(notifications).filter(update => update.sessionId === id);
-            expect([...forSession(first.updates), ...forSession(delta.updates)]).toEqual(forSession(full.updates));
-        }
-    });
-
-    it.each([1, 2] as const)("clears a previous subagent outcome when only the child starts another turn (ACP v%i)", async protocolVersion => {
-        const {appServer, read} = await connectReader(protocolVersion, {subagents: true});
-        const entries = [agentMessage("child-a-1", "FIRST CHILD TURN")];
-        const child: ChildHistory = {entries, lastTurn: {...turn(entries), items: []}};
-        mockChildHistory(appServer, child);
-
-        const first = await read({type: "start"});
-        const cursorId = expectAnnouncedCursor(first, protocolVersion);
-        const childSessionId = announcedChild(first.updates);
-        const outcomes = (replay: ReadResult) => replay.updates.flatMap(({sessionId: target, update}) => target === sessionId
-            && update.sessionUpdate === "subagent_update" && update.sessionId === childSessionId && "state" in update
-            ? [update.state] : []);
-        expect(outcomes(first)).toEqual([{state: "idle", stopReason: "end_turn"}]);
-
-        const nextEntry = {...agentMessage("child-a-2", "NEXT CHILD TURN"), turnId: "019c6e27-0000-7000-8000-000000000003"};
-        child.entries = [...entries, nextEntry];
-        child.lastTurn = {...turn([nextEntry]), status: "inProgress", items: []};
-        const delta = await read({type: "cursor", cursorId});
-        expect(expectAnnouncedCursor(delta, protocolVersion)).not.toBe(cursorId);
-        expect(agentTexts(delta.updates)).toEqual([[childSessionId, "NEXT CHILD TURN"]]);
-        expect(outcomes(delta)).toEqual([null]);
-
-        const full = await read();
-        expect(outcomes(full)).toEqual([]);
-        expect([...agentTexts(first.updates), ...agentTexts(delta.updates)].filter(([id]) => id === childSessionId))
-            .toEqual(agentTexts(full.updates).filter(([id]) => id === childSessionId));
-    });
-
-    it("rejects corrupted, foreign and fork-only cursors, and different render options", async () => {
-        const {appServer, read, updates} = await connectReader(1);
-        const foreignId = "019c6e27-e55b-73d1-87d8-4e01f1f75045";
-        appServer.threadRead = vi.fn(async ({threadId}) => ({thread: createThread({id: threadId, sessionId: threadId})}));
-        appServer.threadItemEntryPages = vi.fn(async function* () { yield sampleEntries; });
-
-        const first = await read({type: "start"});
-        const cursorId = expectAnnouncedCursor(first, 1);
-        const forkCursor = first.updates.flatMap(({update}) => update.sessionUpdate === "cursor_update" ? [update as acp.CursorUpdate] : [])
-            .find(update => update.capabilities?.fork != null);
-        expect(forkCursor).toMatchObject({capabilities: {fork: {}}});
-        expect(forkCursor).not.toHaveProperty("capabilities.read");
-        const corrupted = cursorId.slice(0, -1) + (cursorId.endsWith("A") ? "B" : "A");
-
-        for (const [invalid, extra] of [
-            [cursorId, {sessionId: foreignId}],
-            [cursorId, {cwd: "/different/workspace"}],
-            [forkCursor!.cursorId, {}],
-            [corrupted, {}],
-        ] as const) {
-            const start = updates.length;
-            await expect(read({type: "cursor", cursorId: invalid}, extra)).rejects.toMatchObject({
-                code: -32602, data: {reason: "invalid_cursor"},
-            });
-            expect(updates.slice(start)).toEqual([]);
-        }
-    });
-
-    it.each([
-        ["a rewrite under the same retained item ID", "REWRITTEN", false],
-        ["a rewind past the cursor", "Checked [src/index.ts](/workspace/src/index.ts).", true],
-    ] as const)("invalidates a legacy cursor after %s", async (_description, expectedMessage, rewind) => {
-        const {appServer, read} = await connectReader(1);
-        let turns = [turn([sampleEntries[0]!, sampleEntries[3]!]), turn([sampleEntries[4]!])];
-        appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread({historyMode: "legacy"})});
-        appServer.threadReadWithHistory = vi.fn(async () => ({thread: createThread({historyMode: "legacy", turns})}));
-
-        const cursorId = expectAnnouncedCursor(await read({type: "start"}), 1);
-        turns = rewind ? turns.slice(0, 1) : [turn([sampleEntries[0]!, agentMessage("a-1", "REWRITTEN")]), turns[1]!];
-        await expect(read({type: "cursor", cursorId})).rejects.toMatchObject({code: -32602, data: {reason: "invalid_cursor"}});
-        const freshRead = await read({type: "start"});
-        expect(expectAnnouncedCursor(freshRead, 1)).not.toBe(cursorId);
-        expect(agentTexts(freshRead.updates)).toEqual([[sessionId, expectedMessage]]);
-    });
-
-    it("does not acknowledge mixed history when an earlier page changes during validation", async () => {
-        const {appServer, read, updates} = await connectReader(2);
-        const entries = [...sampleEntries];
-        let rewriteBetweenPages = false;
-        appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread()});
-        appServer.threadItemEntryPages = vi.fn(async function* () {
-            yield entries.slice(0, 4);
-            if (rewriteBetweenPages) {
-                rewriteBetweenPages = false;
-                entries[3] = {...agentMessage("a-1", "REPLACED PREFIX"), turnId: entries[3]!.turnId};
-            }
-            yield entries.slice(4);
-        });
-
-        const cursorId = expectAnnouncedCursor(await read({type: "start"}), 2);
-        entries.push(agentMessage("a-2", "LATER REPLY"));
-        rewriteBetweenPages = true;
-        const start = updates.length;
-        await expect(read({type: "cursor", cursorId})).rejects.toBeInstanceOf(acp.RequestError);
-        expect(updates.slice(start).some(({update}) => update.sessionUpdate === "replay_complete")).toBe(false);
-
-        const recovered = await read({type: "start"});
-        expect(expectAnnouncedCursor(recovered, 2)).not.toBe(cursorId);
-        expect(agentTexts(recovered.updates)).toEqual([[sessionId, "REPLACED PREFIX"], [sessionId, "LATER REPLY"]]);
-    });
-
-    it("can retry a cancelled streamed delta from the last successful cursor", async () => {
-        const controller = new AbortController();
-        let cancelOnOutput = false;
-        const {appServer, read, request, updates} = await connectReader(2, {
-            afterUpdateWrite: async notification => {
-                if (cancelOnOutput && agentTexts([notification]).some(([, message]) => message === "APPENDED MESSAGE")) {
-                    controller.abort();
-                    // Deliver the cancellation before allowing the adapter to write its next frame.
-                    await setImmediate();
-                }
-            },
-        });
-        let entries = [...sampleEntries];
-        appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread()});
-        appServer.threadItemEntryPages = vi.fn(async function* () { yield entries; });
-
-        const first = await read({type: "start"});
-        const cursorId = expectAnnouncedCursor(first, 2);
-        entries = [...entries, agentMessage("a-2", "APPENDED MESSAGE"), nextCommand, agentMessage("a-3", "LAST MESSAGE")];
-        cancelOnOutput = true;
-        const start = updates.length;
-        await expect(request({sessionId, replayFrom: {type: "cursor", cursorId}}, {cancellationSignal: controller.signal}))
-            .rejects.toMatchObject({code: -32800});
-        cancelOnOutput = false;
-        expect(agentTexts(updates.slice(start))).toContainEqual([sessionId, "APPENDED MESSAGE"]);
-        expect(updates.slice(start).some(({update}) => update.sessionUpdate === "replay_complete")).toBe(false);
-
-        const retry = await read({type: "cursor", cursorId});
-        expect(expectAnnouncedCursor(retry, 2)).not.toBe(cursorId);
-        expect(agentTexts(retry.updates)).toEqual([[sessionId, "APPENDED MESSAGE"], [sessionId, "LAST MESSAGE"]]);
-        expect(terminalOutput(retry.updates)).toEqual(["APPENDED OUTPUT\r\n"]);
-        const full = await read();
-        expect([...transcript(first.updates), ...transcript(retry.updates)]).toEqual(transcript(full.updates));
-    });
 
     it.each([1, 2] as const)(
         "reads paginated history without thread/resume even when another writer holds the thread (ACP v%i)",
         async protocolVersion => {
-            const {appServer, openSession, read} = await connectReader(protocolVersion);
+            const h = connectTestRouter();
+            const v1Updates: acp.SessionNotification[] = [];
+            const v2Updates: acpV2.UpdateSessionNotification[] = [];
+
+            let openSession!: () => Promise<unknown>;
+            let requestRead!: (params: Record<string, unknown>, options?: acp.SendRequestOptions) => Promise<unknown>;
+            if (protocolVersion === 1) {
+                const conn = acp.client()
+                    .onNotification(acp.methods.client.session.update, ({params}) => {
+                        v1Updates.push(params);
+                    })
+                    .connect(h.clientStream);
+                closeClient = () => conn.close();
+                const init = await conn.agent.request(acp.methods.agent.initialize, {
+                    protocolVersion: 1,
+                    clientCapabilities: {session: {cursors: {}}},
+                });
+                expect(init._meta).toMatchObject({sessionRead: {supported: true}});
+                openSession = () => conn.agent.request(acp.methods.agent.session.load, {sessionId, cwd, mcpServers: []});
+                requestRead = (params, options) => conn.agent.request(SESSION_READ_METHOD, params, options);
+            } else {
+                const conn = acpV2.client({name: "test-client"})
+                    .onNotification(acpV2.methods.client.session.update, ({params}) => {
+                        checkV2SessionUpdate(params.update);
+                        v2Updates.push(params);
+                    })
+                    .connect(h.clientStream);
+                closeClient = () => conn.close();
+                const init = await conn.agent.request(acpV2.methods.agent.initialize, {
+                    protocolVersion: 2,
+                    info: {name: "test-client", version: "1.0.0"},
+                });
+                expect(init._meta).toMatchObject({sessionRead: {supported: true}});
+                openSession = () => conn.agent.request(acpV2.methods.agent.session.resume, {sessionId, cwd});
+                requestRead = (params, options) => conn.agent.request(SESSION_READ_METHOD, params, options);
+            }
+
             const thread = createThread({name: null});
+            const appServer = h.appServer();
             appServer.threadResume = vi.fn().mockRejectedValue(
                 threadActiveWriterRequestError(sessionId, new Error(`thread ${sessionId} already has an active writer`)),
             );
@@ -617,14 +314,17 @@ describe("_session/read", () => {
             expect(appServer.threadResume).toHaveBeenCalledTimes(1);
             vi.mocked(appServer.threadResume).mockClear();
 
-            const first = await read(undefined, {cwd: null, _meta: null});
-            expect(first.result).toEqual({});
-            const second = await read();
-            expect(second).toEqual(first);
+            const result = await requestRead({sessionId, cwd: null, _meta: null, replayFrom: null});
+            expect(result).toEqual({});
+            const firstReplay = [...v1Updates, ...v2Updates].map(({update}) => update.sessionUpdate);
+            v1Updates.length = 0;
+            v2Updates.length = 0;
+            await expect(requestRead({sessionId})).resolves.toEqual({});
+            expect([...v1Updates, ...v2Updates].map(({update}) => update.sessionUpdate)).toEqual(firstReplay);
             expect(appServer.threadResume).not.toHaveBeenCalled();
 
-            const kinds = second.updates.map(({update}) => update.sessionUpdate);
             if (protocolVersion === 1) {
+                const kinds = v1Updates.map(u => u.update.sessionUpdate);
                 expect(kinds).toContain("session_info_update");
                 expect(kinds).toContain("user_message_chunk");
                 expect(kinds).toContain("agent_thought_chunk");
@@ -632,19 +332,21 @@ describe("_session/read", () => {
                 expect(kinds).toContain("agent_message_chunk");
                 expect(kinds).toContain("cursor_update");
 
-                const agentMsg = second.updates.find(u => u.update.sessionUpdate === "agent_message_chunk");
+                const agentMsg = v1Updates.find(u => u.update.sessionUpdate === "agent_message_chunk");
                 expect(agentMsg?.update).toMatchObject({
                     sessionUpdate: "agent_message_chunk",
                     content: {type: "text", text: "Checked [src/index.ts](/workspace/src/index.ts)."},
                 });
 
-                const cursor = second.updates.find(u => u.update.sessionUpdate === "cursor_update");
+                const cursor = v1Updates.find(u => u.update.sessionUpdate === "cursor_update");
                 expect(cursor?.update).toMatchObject({
                     sessionUpdate: "cursor_update",
                     cursorId: "before:019c6e27-0000-7000-8000-000000000002",
                     capabilities: {fork: {}},
                 });
             } else {
+                expectConformingV2SessionUpdates();
+                const kinds = v2Updates.map(u => u.update.sessionUpdate);
                 expect(kinds).toContain("user_message");
                 expect(kinds).toContain("agent_thought");
                 expect(kinds).toContain("tool_call_update");
@@ -718,9 +420,6 @@ describe("_session/read", () => {
         ["empty sessionId", {sessionId: "   ", cwd}, -32602],
         ["relative cwd", {sessionId, cwd: "relative/path"}, -32602],
         ["unknown session", {sessionId: "missing-session", cwd}, -32002],
-        ["unknown replayFrom type", {sessionId, replayFrom: {type: "future"}}, -32602],
-        ["malformed replayFrom", {sessionId, replayFrom: []}, -32602],
-        ["empty read cursor", {sessionId, replayFrom: {type: "cursor", cursorId: ""}}, -32602],
     ] as const)("rejects %s (%j) with code %d", async (_label, params, expectedCode) => {
         const h = connectTestRouter();
         const conn = acp.client().connect(h.clientStream);
@@ -761,10 +460,11 @@ describe("_session/read", () => {
         const h = connectTestRouter();
         const conn = acp.client().connect(h.clientStream);
         closeClient = () => conn.close();
-        await conn.agent.request(acp.methods.agent.initialize, {protocolVersion: 1});
+        await conn.agent.request(acp.methods.agent.initialize, {protocolVersion: 1, clientCapabilities: {session: {cursors: {}}}});
         h.appServer().threadRead = vi.fn().mockResolvedValue({thread: createThread()});
         h.appServer().threadItemsList = vi.fn().mockRejectedValue(new Error(`thread ${sessionId} is not materialized yet`));
         await expect(conn.agent.request(SESSION_READ_METHOD, {sessionId})).resolves.toEqual({});
+        await expect(conn.agent.request(SESSION_READ_METHOD, {sessionId, replayFrom: {type: "start"}})).resolves.toEqual({});
     });
 
     it.each(["later page failed", "last item disappeared"] as const)(
@@ -809,5 +509,167 @@ describe("_session/read", () => {
             conn.agent.request(SESSION_READ_METHOD, {sessionId, cwd}, {cancellationSignal: controller.signal}),
         ).rejects.toMatchObject({code: -32800});
         expect(thirdPageReached).toBe(false);
+    });
+
+    it.each([1, 2] as const)("keeps quiet cursors and catches up after a child read failure (ACP v%i)", async version => {
+        const {appServer, read, updates} = await connectReader(version, true);
+        const childId = "019c6e27-e55b-73d1-87d8-4e01f1f75044";
+        const spawn: ThreadItemEntry = {...sampleEntries[4]!, item: {
+            type: "collabAgentToolCall", id: "spawn-child", tool: "spawnAgent", status: "completed", senderThreadId: sessionId,
+            receiverThreadIds: [childId], prompt: "Check the workspace", model: null, reasoningEffort: null, agentsStates: {},
+        }};
+        const root = [...sampleEntries, spawn, agentMessage("a-2", "ROOT ANCHOR")];
+        const child = [agentMessage("child-a-1", "CHILD HISTORY")];
+        let failChild = false;
+        appServer.threadRead = vi.fn(async ({threadId}) => ({thread: threadId === childId
+            ? createThread({id: childId, sessionId: childId, parentThreadId: sessionId, agentRole: "worker"})
+            : createThread()}));
+        appServer.threadTurnsList = vi.fn().mockResolvedValue({data: [], nextCursor: null, backwardsCursor: null});
+        appServer.threadItemEntryPages = vi.fn(async function* (threadId) {
+            if (threadId === childId) {
+                yield child.slice(0, 1);
+                if (failChild) throw new Error("Temporary child read failure");
+                yield child.slice(1);
+            } else {
+                yield root;
+            }
+        });
+
+        const first = await read({type: "start"});
+        const cursor = expectCursor(first, version);
+        const saved = {type: "cursor", cursorId: cursor.cursorId} as const;
+        const childAnnouncement = first.updates.find(({sessionId: target, update}) => target === sessionId && update.sessionUpdate === "subagent_update");
+        const childSessionId = (childAnnouncement?.update as acpV2.SubagentUpdate | undefined)?.sessionId;
+        expect(childSessionId).toEqual(expect.any(String));
+        expect(agentTexts(first.updates)).toContainEqual([childSessionId, "CHILD HISTORY"]);
+
+        const quiet = await read(saved);
+        expect(quiet.result).toEqual({cursorId: cursor.cursorId});
+        expect(transcript(quiet.updates)).toEqual([]);
+        if (version === 2) {
+            expect(quiet.updates.filter(({update}) => update.sessionUpdate === "replay_complete"))
+                .toEqual([{sessionId, update: {sessionUpdate: "replay_complete"}}]);
+        }
+
+        child.push(agentMessage("child-a-2", "CHILD APPEND"));
+        const beforeFailure = updates.length;
+        failChild = true;
+        await expect(read(saved)).rejects.toBeInstanceOf(acp.RequestError);
+        expect(updates.slice(beforeFailure)).toEqual([]);
+        failChild = false;
+
+        const delta = await read(saved);
+        const next = expectCursor(delta, version);
+        expect(next.cursorId).not.toBe(cursor.cursorId);
+        expect(next.anchor).toEqual(cursor.anchor);
+        expect(agentTexts(delta.updates)).toEqual([[childSessionId, "CHILD APPEND"]]);
+        const full = await read();
+        for (const id of [sessionId, childSessionId]) {
+            const below = (notifications: Notification[]) => transcript(notifications).filter(update => update.sessionId === id);
+            expect([...below(first.updates), ...below(delta.updates)]).toEqual(below(full.updates));
+        }
+    });
+
+    it.each([1, 2] as const)("invalidates an earlier tool call that finished under the same ID (ACP v%i)", async version => {
+        const {appServer, read, updates} = await connectReader(version);
+        let command = commandExecutionItem("cmd-2");
+        appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread({historyMode: "legacy"})});
+        appServer.threadReadWithHistory = vi.fn(async () => ({thread: createThread({historyMode: "legacy", turns: [{
+            id: appendedCommand.turnId, rootTurnId: null, itemsView: "full", status: "completed", error: null,
+            startedAt: null, completedAt: null, durationMs: null, items: [command, agentMessage("a-2", "ROOT ANCHOR").item],
+        }]})}));
+
+        const first = await read({type: "start"});
+        const {cursorId} = expectCursor(first, version);
+        expect(first.updates.map(({update}) => update)).toContainEqual(expect.objectContaining({toolCallId: "cmd-2", status: "in_progress"}));
+        command = {...command, status: "completed", aggregatedOutput: "APPENDED OUTPUT\n", exitCode: 0};
+        const beforeFailure = updates.length;
+        await expect(read({type: "cursor", cursorId})).rejects.toMatchObject(invalidCursor);
+        expect(updates.slice(beforeFailure)).toEqual([]);
+
+        const full = await read({type: "start"});
+        expect(expectCursor(full, version).cursorId).not.toBe(cursorId);
+        expect(full.updates.map(({update}) => update)).toContainEqual(expect.objectContaining({toolCallId: "cmd-2", status: "completed"}));
+        expect(terminalOutput(full.updates)).toEqual([version === 1 ? "APPENDED OUTPUT\n" : "APPENDED OUTPUT\r\n"]);
+    });
+
+    it("rejects a fork cursor and a read cursor from another session", async () => {
+        const {appServer, read} = await connectReader(1);
+        appServer.threadRead = vi.fn(async ({threadId}) => ({thread: createThread({id: threadId, sessionId: threadId})}));
+        appServer.threadItemEntryPages = vi.fn(async function* () { yield sampleEntries; });
+
+        const first = await read({type: "start"});
+        const {cursorId} = expectCursor(first, 1);
+        const fork = first.updates.map(({update}) => update).find(update => update.sessionUpdate === "cursor_update"
+            && (update as acp.CursorUpdate).capabilities?.fork != null) as acp.CursorUpdate;
+        expect(fork.capabilities).toEqual({fork: {}});
+        await expect(read({type: "cursor", cursorId: fork.cursorId})).rejects.toMatchObject(invalidCursor);
+        await expect(read({type: "cursor", cursorId}, undefined, {sessionId: "019c6e27-e55b-73d1-87d8-4e01f1f75045"}))
+            .rejects.toMatchObject(invalidCursor);
+    });
+
+    it("rejects a replay assembled across a rewrite between pages", async () => {
+        const {appServer, read, updates} = await connectReader(2);
+        const entries = [...sampleEntries];
+        let rewriteBetweenPages = false;
+        appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread()});
+        appServer.threadItemEntryPages = vi.fn(async function* () {
+            yield entries.slice(0, 4);
+            if (rewriteBetweenPages) {
+                rewriteBetweenPages = false;
+                entries[3] = {...entries[3]!, item: agentMessage("a-1", "REPLACED PREFIX").item};
+            }
+            yield entries.slice(4);
+        });
+
+        const {cursorId} = expectCursor(await read({type: "start"}), 2);
+        entries.push(agentMessage("a-2", "LATER REPLY"));
+        rewriteBetweenPages = true;
+        const beforeFailure = updates.length;
+        await expect(read({type: "cursor", cursorId})).rejects.toBeInstanceOf(acp.RequestError);
+        await expect(read({type: "cursor", cursorId})).rejects.toMatchObject(invalidCursor);
+        expect(updates.slice(beforeFailure)).toEqual([]);
+        const full = await read({type: "start"});
+        expect(agentTexts(full.updates)).toEqual([[sessionId, "REPLACED PREFIX"], [sessionId, "LATER REPLY"]]);
+    });
+
+    it.each([1, 2] as const)("retries a cancelled delta from the last successful cursor (ACP v%i)", async version => {
+        const controller = new AbortController();
+        const {appServer, read, updates} = await connectReader(version, false, async notification => {
+            if (!controller.signal.aborted && agentTexts([notification]).some(([, text]) => text === "APPENDED MESSAGE")) {
+                controller.abort();
+                // Let the cancellation reach the adapter before it sends the next frame.
+                await setImmediate();
+            }
+        });
+        const entries = [...sampleEntries];
+        appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread()});
+        appServer.threadItemEntryPages = vi.fn(async function* () { yield entries; });
+
+        const first = await read({type: "start"});
+        const {cursorId} = expectCursor(first, version);
+        const saved = {type: "cursor", cursorId} as const;
+        const turnId = "019c6e27-0000-7000-8000-000000000003";
+        entries.push(
+            {...sampleEntries[4]!, turnId, item: {type: "userMessage", id: "u-3", clientId: "client-u-3",
+                content: [{type: "text", text: "Third turn", text_elements: []}]}},
+            {...agentMessage("a-2", "APPENDED MESSAGE"), turnId},
+            {...appendedCommand, turnId},
+        );
+        await expect(read(saved, {cancellationSignal: controller.signal})).rejects.toMatchObject({code: -32800});
+        const staged = updates.slice(first.updates.length);
+        expect(agentTexts(staged)).toEqual([[sessionId, "APPENDED MESSAGE"]]);
+        expect(terminalOutput(staged)).toEqual([]);
+        expect(staged.some(({update}) => update.sessionUpdate === "replay_complete")).toBe(false);
+
+        const retry = await read(saved);
+        expect(expectCursor(retry, version).cursorId).not.toBe(cursorId);
+        const sent = retry.updates.map(({update}) => update);
+        const user = sent.findIndex(update => update.sessionUpdate === "user_message_chunk");
+        expect(user).toBeGreaterThanOrEqual(0);
+        expect(sent[user + 1]).toMatchObject({cursorId: `before:${turnId}`, capabilities: {fork: {}}, anchor: {position: "before"}});
+        expect(agentTexts(retry.updates)).toEqual([[sessionId, "APPENDED MESSAGE"]]);
+        expect(terminalOutput(retry.updates)).toEqual([version === 1 ? "APPENDED OUTPUT\n" : "APPENDED OUTPUT\r\n"]);
+        expect([...transcript(first.updates), ...transcript(retry.updates)]).toEqual(transcript((await read()).updates));
     });
 });

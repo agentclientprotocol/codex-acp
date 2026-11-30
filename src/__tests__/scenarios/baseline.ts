@@ -156,7 +156,7 @@ export function withFeatureChanges(messages: RecordedMessage[]): RecordedMessage
             const session = capabilities?.["sessionCapabilities"] as Json | undefined;
             if (session) {
                 const {subagents: _subagents, ...kept} = session;
-                return {...message, params: {...params, _meta: {...params["_meta"] as Json, sessionRead: {supported: true, replayFromCursor: {}}}, agentCapabilities: {
+                return {...message, params: {...params, _meta: {...params["_meta"] as Json, sessionRead: {supported: true}}, agentCapabilities: {
                     ...capabilities, auth: {...capabilities?.["auth"] as Json, status: {}},
                     sessionCapabilities: {...kept, systemPrompt: {}, title: {}, options: {}},
                 }}};
