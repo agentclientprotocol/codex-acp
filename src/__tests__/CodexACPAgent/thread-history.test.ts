@@ -185,6 +185,15 @@ describe("paginated thread history", () => {
         expect(requestedPages()).toEqual(["desc:item:message-4", "asc:start", "asc:asc:3"]);
     });
 
+    it("rejects an empty item page for a resume cursor", async () => {
+        const fixture = createCodexMockTestFixture();
+        const appServer = fixture.getCodexAppServerClient();
+        vi.spyOn(appServer, "threadItemsList").mockImplementation(itemStore([]));
+
+        await expect(collect(appServer.threadItemPages("history", {lastItemCursor: "item:removed"})))
+            .rejects.toThrow("Codex returned no thread history item for the resume cursor");
+    });
+
     it("pages the items of one large turn", async () => {
         const fixture = createCodexMockTestFixture();
         const appServer = fixture.getCodexAppServerClient();

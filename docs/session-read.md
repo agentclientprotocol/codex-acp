@@ -55,8 +55,7 @@ The adapter reads the thread metadata and items through the read-only Codex App 
   `session/update` notifications for `sessionId` (and any replayed child sessions).
 - Session cursors (`cursor_update`) are emitted when supported by the client, with `fork`
   capability only (`rewind` requires an open session).
-- On ACP v2, updates run inside the standard replay envelope and finish with
-  `{ "sessionUpdate": "replay_complete" }` before the response resolves.
+- On ACP v2, `replay_complete` ends the history replay. Session metadata can follow before the response resolves.
 - Live runtime state (`state_update`, `available_commands_update`, live background terminal
   recovery, and live subagent subscriptions) is not attached. When the response `{}` arrives,
   all replay delivery state on the connection is cleared, so a later `session/load` or
