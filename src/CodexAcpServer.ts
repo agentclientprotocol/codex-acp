@@ -4712,14 +4712,15 @@ export class CodexAcpServer {
         item: ThreadItem & { type: "enteredReviewMode" | "exitedReviewMode" },
         entered: boolean
     ): UpdateSessionEvent {
+        const status = entered ? `Entered review mode: ${item.review}` : "Exited review mode.";
         return {
             sessionUpdate: "agent_message_chunk",
             // v2 requires a replayed message to carry a stable id; use the persisted item id.
-            // v1 keeps no id here, to stay byte-identical with existing clients.
+            // v1 clients concatenate these chunks, so separate the status from adjacent text.
             ...(this.protocolVersion === 2 ? {messageId: item.id} : {}),
             content: {
                 type: "text",
-                text: `${entered ? "Entered" : "Exited"} review mode: ${item.review}`,
+                text: this.protocolVersion === 2 ? status : `${status}\n\n`,
             },
         };
     }

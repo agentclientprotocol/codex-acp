@@ -53,7 +53,7 @@
     "update": {
       "messageId": "review-exited",
       "content": {
-        "text": "Exited review mode: Looks good",
+        "text": "Exited review mode.",
         "type": "text"
       },
       "sessionUpdate": "agent_message_chunk"
@@ -144,7 +144,7 @@
     "update": {
       "messageId": "review2-exited",
       "content": {
-        "text": "Exited review mode: All good",
+        "text": "Exited review mode.",
         "type": "text"
       },
       "sessionUpdate": "agent_message_chunk"

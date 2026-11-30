@@ -93,7 +93,7 @@ const reviewReplayTurns: Thread["turns"] = [
         durationMs: null,
         items: [
             {type: "enteredReviewMode", id: "review-entered", review: "Review the diff"},
-            {type: "exitedReviewMode", id: "review-exited", review: "Looks good"},
+            {type: "exitedReviewMode", id: "review-exited", review: "Review complete."},
             {
                 type: "agentMessage",
                 id: "review-summary",
@@ -386,7 +386,7 @@ describe('ACP v2 resume replay: review-mode ids, reviewer-prompt hiding, primers
         expect(paged).toEqual(await replay(false));
     });
 
-    it('leaves the reviewer prompt visible on v1 (regression pin: hiding is v2 only)', async () => {
+    it('keeps the reviewer prompt visible and replays the review body once on v1', async () => {
         const fixture = createCodexMockTestFixture();
         const agent = fixture.getCodexAcpAgent();
         const codexAcpClient = fixture.getCodexAcpClient();
@@ -412,16 +412,17 @@ describe('ACP v2 resume replay: review-mode ids, reviewer-prompt hiding, primers
         await agent.initialize({protocolVersion: 1});
         await agent.loadSession({sessionId, cwd, mcpServers: []});
 
-        const userChunkTexts = fixture.getAcpConnectionEvents([])
+        const updates = fixture.getAcpConnectionEvents([])
             .filter((event) => event.method === "sessionUpdate")
-            .map((event) => event.args[0].update)
-            .filter((update: {sessionUpdate: string}) => update.sessionUpdate === "user_message_chunk")
-            .map((update: {content: {type: string; text?: string}}) => (
-                update.content.type === "text" ? update.content.text : null
-            ));
-
-        // v1 is unchanged by the hiding rule: both userMessages, including the reviewer prompt, replay.
-        expect(userChunkTexts).toEqual(["Please review my changes", "Reply with just OK."]);
+            .map((event) => event.args[0].update);
+        const texts = (kind: "agent_message_chunk" | "user_message_chunk") =>
+            updates.filter(update => update.sessionUpdate === kind).map(update => update.content.text);
+        expect(texts("user_message_chunk")).toEqual(["Please review my changes", "Reply with just OK."]);
+        expect(texts("agent_message_chunk")).toEqual([
+            "Entered review mode: Review the diff\n\n", "Exited review mode.\n\n", "Review complete.",
+            "OK",
+            "Entered review mode: Second review\n\n", "Exited review mode.\n\n", "Second review complete.",
+        ]);
     });
 });
 
