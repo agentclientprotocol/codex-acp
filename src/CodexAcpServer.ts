@@ -198,7 +198,7 @@ import {
     type SessionReadRequest,
     type SessionReadResponse,
 } from "./SessionRead";
-import {parseReadCursor, SessionReadSnapshot} from "./SessionReadSnapshot";
+import {SessionReadSnapshot} from "./SessionReadSnapshot";
 import {asyncQuestionReplyHistory, AsyncQuestionClient, AsyncQuestionElicitations, isAsyncQuestionReplyPrompt, renderAsyncQuestionReply} from "./CodexAsyncQuestions";
 import {
     createAgentTextMessageChunk,
@@ -310,7 +310,7 @@ type HistoryReplayState = {
     titleGen?: TitleGenerator;
     subagents: SubagentEventRouter;
     delivery?: AcpClientDelivery;
-    readSnapshot?: SessionReadSnapshot;
+    strictChildHistory?: boolean;
     asyncTasks?: CodexBackgroundTasks;
     availableModels?: Array<Model>;
     currentModelId?: string;
@@ -1050,7 +1050,7 @@ export class CodexAcpServer {
             steering: {
                 supported: true,
             },
-            [SESSION_READ_META_KEY]: sessionReadCapability(),
+            [SESSION_READ_META_KEY]: sessionReadCapability(clientSupportsCursors(this.clientCapabilities)),
             ...(this.capabilities.airClient ? {
                 [JETBRAINS_META_KEY]: {
                     [AIR_META_KEY]: {
@@ -2079,29 +2079,29 @@ export class CodexAcpServer {
             const supportsCursors = clientSupportsCursors(this.clientCapabilities);
             const from = parsed.replayFrom;
             if (from?.type === "cursor" && !supportsCursors) throw invalidSessionReadCursor();
-            const replay = (mode: "stream" | "capture" | "verify") =>
-                this.replayReadSession(parsed, signal, isOpen, assertOpen, mode);
+            const replay = (snapshot?: SessionReadSnapshot) => this.replayReadSession(parsed, signal, isOpen, assertOpen, snapshot);
             if (from == null || !supportsCursors) {
-                await replay("stream");
+                await replay();
                 return {};
             }
-            // Read-only pagination does not pin a storage transaction across root and child reads.
-            // A second independent scan rejects a replay assembled across a rewrite.
-            if (from.type === "cursor") {
-                const previous = parseReadCursor(from.cursorId);
-                const {snapshot: proof} = await replay("verify");
-                // An exact match names the already-verified snapshot, so it needs no new projection.
-                if (proof!.matches(previous)) {
-                    return await proof!.publishQuiet(from.cursorId);
+            const previous = from.type === "cursor" ? from.cursorId : undefined;
+            const snapshot = new SessionReadSnapshot(sessionId, previous);
+            const anchor = await replay(snapshot);
+            const checkpoint = snapshot.checkpoint();
+            if (checkpoint.cursorId !== previous) {
+                // The storage API pins the end item but does not pin a transaction across pages.
+                // Confirm the rendered snapshot before publishing it, in case a rewind mixed pages.
+                const confirmation = new SessionReadSnapshot(sessionId, undefined, false);
+                await replay(confirmation);
+                const verified = confirmation.checkpoint();
+                if (checkpoint.cursorId !== verified.cursorId || checkpoint.historyOrder !== verified.historyOrder) {
+                    throw RequestError.internalError(undefined, "Session history changed while it was being read. Retry the read.");
                 }
-                const {snapshot, anchor} = await replay("capture");
-                proof!.verifyAgainst(snapshot!);
-                return await snapshot!.publish(previous, anchor);
             }
-            const {snapshot, anchor} = await replay("capture");
-            const verification = await replay("verify");
-            snapshot!.verifyAgainst(verification.snapshot!);
-            return await snapshot!.publish(null, anchor);
+            const cursorId = anchor ? checkpoint.cursorId : undefined;
+            const next = anchor && cursorId && cursorId !== previous ? {cursorId, anchor} : null;
+            await snapshot.publish(next, assertOpen);
+            return cursorId ? {cursorId} : {};
         } catch (err) {
             if (signal?.aborted) throw new RequestError(-32800, "Session read was cancelled");
             if (err instanceof SessionClosedDuringLoadError || !isOpen()) throw sessionAlreadyOpenRequestError(sessionId);
@@ -2113,25 +2113,23 @@ export class CodexAcpServer {
 
     private async replayReadSession(
         params: SessionReadRequest, signal: AbortSignal | undefined, isOpen: () => boolean,
-        assertOpen: () => void, mode: "stream" | "capture" | "verify",
-    ): Promise<{snapshot: SessionReadSnapshot | null; anchor: ReturnType<AcpClientDelivery["entities"]["after"]>}> {
+        assertOpen: () => void, snapshot?: SessionReadSnapshot,
+    ): Promise<ReturnType<AcpClientDelivery["entities"]["after"]>> {
         const {sessionId} = params;
         assertOpen();
         let read: Awaited<ReturnType<CodexAcpClient["readSessionHistory"]>>;
         try {
-            read = await this.runWithProcessCheck(() => this.codexAcpClient.readSessionHistory(sessionId, mode !== "stream"));
+            read = await this.runWithProcessCheck(() => this.codexAcpClient.readSessionHistory(sessionId));
         } catch (error) {
             assertOpen();
             throw storedSessionError(sessionId, error, this.sessionIndex.enabled);
         }
         assertOpen();
         const cwd = params.cwd ?? read.thread.cwd;
-        const snapshot = mode !== "stream" ? new SessionReadSnapshot(sessionId, [
-            sessionId, cwd, this.protocolVersion, this.capabilities, this.codexAcpClient.getHomePath(), packageJson.version,
+        snapshot?.bindScope([
+            sessionId, read.thread.createdAt, cwd, this.protocolVersion, this.capabilities, this.codexAcpClient.getHomePath(), packageJson.version,
             subagentProtocol(this.clientCapabilities, this.protocolVersion), clientSupportsCompaction(this.clientCapabilities),
-        ], assertOpen, mode === "verify") : null;
-        snapshot?.threadIdentity(sessionId, read.thread);
-        const history = snapshot ? snapshot.observe(sessionId, read.history, entry => entry.item) : read.history;
+        ]);
         const delivery = AcpV2Connection.of(this.connection)?.forSessionRead(this.clientDelivery, assertOpen, snapshot?.capture)
             ?? this.clientDelivery.forSessionRead(assertOpen, undefined, snapshot?.capture);
         const connection = delivery.asClientConnection();
@@ -2162,9 +2160,9 @@ export class CodexAcpServer {
             sessionTitleSource: "unset",
             subagents,
             delivery,
-            ...(snapshot ? {readSnapshot: snapshot} : {}),
+            strictChildHistory: snapshot !== undefined,
         };
-        const readHistory = () => this.streamThreadHistory(sessionId, read.thread, history, replayState, isOpen);
+        const readHistory = () => this.streamThreadHistory(sessionId, read.thread, read.history, replayState, isOpen);
         const v2 = AcpV2Connection.of(connection);
         if (v2) {
             await v2.replay.run(sessionId, () => v2.replay.withHistory(sessionId, readHistory), signal);
@@ -2172,7 +2170,7 @@ export class CodexAcpServer {
             await readHistory();
         }
         assertOpen();
-        return {snapshot, anchor: delivery.entities.after(sessionId)};
+        return delivery.entities.after(sessionId);
     }
 
     /**
@@ -4415,18 +4413,12 @@ export class CodexAcpServer {
                         // Each generation of a child is one turn of the child thread. The
                         // adapter reads only the items of that turn, one page at a time.
                         let childItems: AsyncIterable<ThreadItem[]> | null = null;
-                        const snapshot = sessionState.readSnapshot;
                         if (!ancestry.has(item.agentThreadId) && !unreadableChildren.has(item.agentThreadId)) {
                             try {
-                                childItems = await this.codexAcpClient.readSessionTurnItems(
-                                    item.agentThreadId, generation - 1, snapshot && ((thread, turn) => {
-                                        snapshot.threadIdentity(childSessionId, thread);
-                                        if (turn) snapshot.turnIdentity(childSessionId, turn.id);
-                                    }),
-                                );
+                                childItems = await this.codexAcpClient.readSessionTurnItems(item.agentThreadId, generation - 1);
                             }
                             catch (error) {
-                                if (snapshot) throw error;
+                                if (sessionState.strictChildHistory) throw error;
                                 unreadableChildren.add(item.agentThreadId);
                                 logger.error(`Failed to read subagent history ${item.agentThreadId}`, error);
                             }
@@ -4451,11 +4443,10 @@ export class CodexAcpServer {
                         await reportModel(childSessionId, model);
                         if (childItems) {
                             const commandIds = new Set<string>();
-                            const history = snapshot ? snapshot.observe(childSessionId, childItems, item => item) : childItems;
                             try {
                                 await this.streamNativeThreadHistory(
                                     session.forSession(childSessionId),
-                                    withCommandIds(untilSessionClose(history, isOpen), commandIds),
+                                    withCommandIds(untilSessionClose(childItems, isOpen), commandIds),
                                     sessionState,
                                     new Set([...ancestry, item.agentThreadId]),
                                     unreadableChildren,
@@ -4464,7 +4455,7 @@ export class CodexAcpServer {
                                 );
                             }
                             catch (error) {
-                                if (snapshot || error instanceof SessionClosedDuringLoadError) throw error;
+                                if (sessionState.strictChildHistory || error instanceof SessionClosedDuringLoadError) throw error;
                                 // The child pages are read lazily. A child that fails midway keeps what it sent.
                                 unreadableChildren.add(item.agentThreadId);
                                 logger.error(`Failed to read subagent history ${item.agentThreadId}`, error);
@@ -4543,10 +4534,8 @@ export class CodexAcpServer {
             if (ancestry.has(childThreadId)) { gaps.add(childThreadId); return; }
             replayed.add(childThreadId);
             try {
-                const snapshot = state.readSnapshot;
-                const history = await this.codexAcpClient.readSubagentHistory(childThreadId, snapshot !== undefined);
+                const history = await this.codexAcpClient.readSubagentHistory(childThreadId, state.strictChildHistory);
                 if (!isOpen()) throw new SessionClosedDuringLoadError();
-                snapshot?.threadIdentity(childThreadId, history.thread);
                 await router.observeRole(childThreadId, history.thread.agentRole);
                 const parent = router.parentThreadId(childThreadId);
                 if (state.asyncTasks && parent !== undefined) {
@@ -4555,16 +4544,13 @@ export class CodexAcpServer {
                         if (runtime) await router.restoreRuntime(runtime, this.codexAcpClient.appServerClient.runningTurnId(childThreadId));
                     } catch (error) { logger.error(`Failed to restore subagent ${childThreadId}`, error); }
                 }
-                const items = snapshot
-                    ? snapshot.observe(childThreadId, history.items, entry => "item" in entry ? entry.item : undefined)
-                    : history.items;
-                await this.streamStandardHistory(session.forSession(childId), items, state, isOpen, cursors, childThreadId,
+                await this.streamStandardHistory(session.forSession(childId), history.items, state, isOpen, cursors, childThreadId,
                     new Set([...ancestry, childThreadId]), replayed, gaps);
                 if (state.asyncTasks) {
                     await state.asyncTasks.reconcile(childThreadId, childId);
                 }
             } catch (error) {
-                if (state.readSnapshot || error instanceof SessionClosedDuringLoadError) throw error;
+                if (state.strictChildHistory || error instanceof SessionClosedDuringLoadError) throw error;
                 gaps.add(childThreadId);
                 logger.error(`Failed to replay subagent ${childThreadId}`, error);
             }
@@ -4618,7 +4604,7 @@ export class CodexAcpServer {
                         gaps.add(threadId);
                         continue;
                     }
-                    if (item.type !== "userMessage" && !completed && !state.readSnapshot) gaps.add(threadId);
+                    if (item.type !== "userMessage" && !completed) gaps.add(threadId);
                     if (!await router.reconcileHistoryItem(threadId, item, completed, turnId)) { gaps.add(threadId); continue; }
                     if (!isOpen()) throw new SessionClosedDuringLoadError();
                     // Agent-owned input is a message between sessions, not an ordinary human message.
@@ -4806,7 +4792,6 @@ export class CodexAcpServer {
         replayedEntities: ReplayedEntities,
         cursors: ReplayCursors,
     ): Promise<void> {
-        if (sessionState.readSnapshot?.verificationOnly) return;
         const entities = (sessionState.delivery ?? this.clientDelivery).entities;
         const before = entities.last(session.sessionId);
         const updates = await this.createHistoryUpdates(item, sessionState);

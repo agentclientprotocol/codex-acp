@@ -21,9 +21,9 @@ The adapter advertises `_session/read` in the `initialize` response on both ACP 
 }
 ```
 
-Check for `replayFromCursor` before sending `replayFrom`. Earlier adapters can ignore the
-parameter and replay the entire session. An ACP v1 client using read cursors also advertises
-`clientCapabilities.session.cursors: {}` during initialization.
+Check for `replayFromCursor` before passing `replayFrom`. Earlier adapters can ignore the
+parameter and replay everything. On v1 the adapter advertises `replayFromCursor` only if
+the client opted in with `clientCapabilities.session.cursors: {}`.
 
 ## Request
 
@@ -69,58 +69,26 @@ The adapter reads the thread metadata and items through the read-only Codex App 
 
 ## Following a session
 
-Start with `{"sessionId":"s","replayFrom":{"type":"start"}}`. After the last anchorable
-root entity, the adapter can announce a read cursor. For example, these are the parameters
-of a `session/update` after the client receives message `m7`:
+Start with `{"sessionId":"s","replayFrom":{"type":"start"}}`. The adapter announces a
+root `cursor_update` with `capabilities: {"read":{}}` anchored after the last root entity.
+On success, save the response's `cursorId` together with the transcript. This also works
+with typed SDKs that omit `read` when decoding cursor capabilities. An empty history
+has no anchor. Read from `start` again if the response contains no ID.
 
 ```json
-{
-  "sessionId": "s",
-  "update": {
-    "sessionUpdate": "cursor_update",
-    "cursorId": "c7",
-    "capabilities": { "read": {} },
-    "anchor": { "type": "agent_message", "messageId": "m7", "position": "after" }
-  }
-}
+{"sessionId":"s","replayFrom":{"type":"cursor","cursorId":"c7"}}
 ```
 
-The successful RPC result selects the cursor for the delivered history, including recorded
-child sessions: `{"cursorId":"c7"}`. Store the transcript and this ID together. An empty
-history has no entity to anchor to and yields `{}`. Ask from `start` again in that case.
+Pass the opaque ID unchanged, including after a reader restart. The client receives newly
+appended updates through `session/update`, including additions to recorded child sessions.
+A quiet poll returns the same ID. If an earlier update changed, for example when a stored
+pending tool call was replaced by its final result, the adapter can return `invalid_cursor`.
+Read from `start` and replace the old transcript only after the new read succeeds. On a
+cancelled or failed read, discard staged updates and keep the last committed cursor.
 
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 2,
-  "method": "_session/read",
-  "params": { "sessionId": "s", "replayFrom": { "type": "cursor", "cursorId": "c7" } }
-}
-```
-
-Use the same session and rendering options and pass the opaque ID unchanged. Updates arrive
-through ordinary notifications. A quiet poll returns the same ID. When retained history
-advances, the result covers the updates just delivered. A child can advance while its parent
-is quiet. A tool result can arrive for a previously seen call. If the adapter cannot express
-the change against the saved view, it rejects the cursor.
-
-The read cursor can survive an adapter restart. Keep using the same Codex home, adapter
-version and client rendering capabilities. Clients whose SDK omits extension fields from
-typed `cursor_update` notifications can use the ID selected by the successful read response.
-
-The adapter checks the retained root and child entries even on a quiet poll. Codex exposes
-page cursors and item IDs, but no revision covering the whole replay. An unchanged view takes
-one storage scan and sends no transcript content. An initial or changed view takes two scans
-and renders the history once. Local verification time grows with the retained history.
-
-Stage each read until its RPC succeeds, including on v2 where metadata can follow
-`replay_complete`. On `invalid_cursor`, read from `start` into a fresh view and replace the old
-transcript on success. On cancellation, disconnect, or a temporary read failure, discard the
-attempt's updates and keep the last committed transcript and cursor for retry.
-
-The request uses the shape of v2 `replayFrom` and the session cursor's opaque `cursorId`.
-The `cursor` variant and its `read` capability belong to this extension. They apply to
-`_session/read`; v2 `session/resume` continues to use its own negotiated replay behavior.
+The adapter compares ordinary replayed updates locally. A quiet poll still reads the
+retained history. A new or changed view is checked a second time before delivery so a
+rewind during paging cannot silently combine old and new messages.
 
 ## Outcomes and errors
 

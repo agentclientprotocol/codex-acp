@@ -1,5 +1,4 @@
 import {type MessageConnection, RequestType} from "vscode-jsonrpc/node";
-import {isDeepStrictEqual} from "node:util";
 import {AppServerConnectionLostError, ConnectionLoss} from "./app-server-recovery/ConnectionLoss";
 import {explainCodexError} from "./CodexErrorExplanations";
 import {isThreadNotMaterializedError} from "./CodexThreadErrors";
@@ -747,7 +746,7 @@ export class CodexAppServerClient {
      */
     async *threadItemPages(
         threadId: string,
-        options: {lastItemCursor?: string | null; turnId?: string; validateBoundary?: boolean} = {},
+        options: {lastItemCursor?: string | null; turnId?: string} = {},
     ): AsyncGenerator<ThreadItem[]> {
         for await (const page of this.threadItemEntryPages(threadId, options)) {
             yield page.map(entry => entry.item);
@@ -760,7 +759,7 @@ export class CodexAppServerClient {
      */
     async *threadItemEntryPages(
         threadId: string,
-        options: {lastItemCursor?: string | null; turnId?: string; allowUnmaterialized?: boolean; validateBoundary?: boolean} = {},
+        options: {lastItemCursor?: string | null; turnId?: string; allowUnmaterialized?: boolean} = {},
     ): AsyncGenerator<ThreadItemEntry[]> {
         const turnId = options.turnId ?? null;
         const lastItemCursor = options.lastItemCursor ?? null;
@@ -793,9 +792,6 @@ export class CodexAppServerClient {
         for await (const page of pages) {
             const lastIndex = page.findIndex(isLastItem);
             if (lastIndex >= 0) {
-                if (options.validateBoundary && !isDeepStrictEqual(page[lastIndex], lastEntry)) {
-                    throw new Error("Codex thread history changed at the last item while reading");
-                }
                 yield page.slice(0, lastIndex + 1);
                 return;
             }

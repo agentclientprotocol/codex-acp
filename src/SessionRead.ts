@@ -8,11 +8,11 @@ export const SESSION_ALREADY_OPEN_REASON = "session_already_open";
 
 export type SessionReadCapability = {
     supported: true;
-    replayFromCursor: Record<string, never>;
+    replayFromCursor?: Record<string, never>;
 };
 
-export function sessionReadCapability(): SessionReadCapability {
-    return {supported: true, replayFromCursor: {}};
+export function sessionReadCapability(supportsCursors: boolean): SessionReadCapability {
+    return supportsCursors ? {supported: true, replayFromCursor: {}} : {supported: true};
 }
 
 export type SessionReadReplayFrom = {type: "start"} | {type: "cursor"; cursorId: string};
