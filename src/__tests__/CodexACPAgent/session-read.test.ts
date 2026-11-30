@@ -11,7 +11,7 @@ import {CodexAcpServer} from "../../CodexAcpServer";
 import {CodexAppServerClient} from "../../CodexAppServerClient";
 import {threadActiveWriterRequestError} from "../../CodexThreadErrors";
 import type {Thread, ThreadItemEntry} from "../../app-server/v2";
-import {createTestModel} from "../acp-test-utils";
+import {createTestModel, deferred} from "../acp-test-utils";
 import {createMockConnections} from "./test-utils";
 import {commandExecutionItem} from "./v2-prompt-harness";
 import {checkV2SessionUpdate, expectConformingV2SessionUpdates} from "./v2-session-update-guard";
@@ -152,6 +152,7 @@ describe("_session/read", () => {
             const v1Updates: acp.SessionNotification[] = [];
             const v2Updates: acpV2.UpdateSessionNotification[] = [];
 
+            let openSession!: () => Promise<unknown>;
             let requestRead!: (params: Record<string, unknown>, options?: acp.SendRequestOptions) => Promise<unknown>;
             if (protocolVersion === 1) {
                 const conn = acp.client()
@@ -165,6 +166,7 @@ describe("_session/read", () => {
                     clientCapabilities: {session: {cursors: {}}},
                 });
                 expect(init._meta).toMatchObject({sessionRead: {supported: true}});
+                openSession = () => conn.agent.request(acp.methods.agent.session.load, {sessionId, cwd, mcpServers: []});
                 requestRead = (params, options) => conn.agent.request(SESSION_READ_METHOD, params, options);
             } else {
                 const conn = acpV2.client({name: "test-client"})
@@ -179,10 +181,11 @@ describe("_session/read", () => {
                     info: {name: "test-client", version: "1.0.0"},
                 });
                 expect(init._meta).toMatchObject({sessionRead: {supported: true}});
+                openSession = () => conn.agent.request(acpV2.methods.agent.session.resume, {sessionId, cwd});
                 requestRead = (params, options) => conn.agent.request(SESSION_READ_METHOD, params, options);
             }
 
-            const thread = createThread();
+            const thread = createThread({name: null});
             const appServer = h.appServer();
             appServer.threadResume = vi.fn().mockRejectedValue(
                 threadActiveWriterRequestError(sessionId, new Error(`thread ${sessionId} already has an active writer`)),
@@ -192,8 +195,17 @@ describe("_session/read", () => {
                 yield sampleEntries;
             });
 
+            await expect(openSession()).rejects.toMatchObject({data: {reason: "thread_active_writer"}});
+            expect(appServer.threadResume).toHaveBeenCalledTimes(1);
+            vi.mocked(appServer.threadResume).mockClear();
+
             const result = await requestRead({sessionId, cwd: null, _meta: null});
             expect(result).toEqual({});
+            const firstReplay = [...v1Updates, ...v2Updates].map(({update}) => update.sessionUpdate);
+            v1Updates.length = 0;
+            v2Updates.length = 0;
+            await expect(requestRead({sessionId})).resolves.toEqual({});
+            expect([...v1Updates, ...v2Updates].map(({update}) => update.sessionUpdate)).toEqual(firstReplay);
             expect(appServer.threadResume).not.toHaveBeenCalled();
 
             if (protocolVersion === 1) {
@@ -302,6 +314,61 @@ describe("_session/read", () => {
         h.appServer().threadRead = vi.fn().mockRejectedValue(new Error("no rollout found for thread id missing-session"));
         await expect(conn.agent.request(SESSION_READ_METHOD, params)).rejects.toMatchObject({code: expectedCode});
     });
+
+    it("rejects a read closed between pages", async () => {
+        const h = connectTestRouter();
+        const conn = acp.client().connect(h.clientStream);
+        closeClient = () => conn.close();
+        await conn.agent.request(acp.methods.agent.initialize, {protocolVersion: 1});
+
+        const paused = deferred<void>();
+        const resume = deferred<void>();
+        h.appServer().threadRead = vi.fn().mockResolvedValue({thread: createThread()});
+        h.appServer().threadItemEntryPages = vi.fn(async function* () {
+            yield [sampleEntries[0]!];
+            paused.resolve();
+            await resume.promise;
+            yield [sampleEntries[3]!];
+        });
+
+        const read = conn.agent.request(SESSION_READ_METHOD, {sessionId});
+        await paused.promise;
+        try {
+            await conn.agent.request(acp.methods.agent.session.close, {sessionId});
+        } finally {
+            resume.resolve();
+        }
+        await expect(read).rejects.toMatchObject({code: -32600, data: {reason: SESSION_ALREADY_OPEN_REASON}});
+    });
+
+    it("can read a session before its first item is persisted", async () => {
+        const h = connectTestRouter();
+        const conn = acp.client().connect(h.clientStream);
+        closeClient = () => conn.close();
+        await conn.agent.request(acp.methods.agent.initialize, {protocolVersion: 1});
+        h.appServer().threadRead = vi.fn().mockResolvedValue({thread: createThread()});
+        h.appServer().threadItemsList = vi.fn().mockRejectedValue(new Error(`thread ${sessionId} is not materialized yet`));
+        await expect(conn.agent.request(SESSION_READ_METHOD, {sessionId})).resolves.toEqual({});
+    });
+
+    it.each(["later page failed", "last item disappeared"] as const)(
+        "rejects incomplete history when %s", async failure => {
+            const h = connectTestRouter();
+            const conn = acp.client().connect(h.clientStream);
+            closeClient = () => conn.close();
+            await conn.agent.request(acp.methods.agent.initialize, {protocolVersion: 1});
+
+            h.appServer().threadRead = vi.fn().mockResolvedValue({thread: createThread()});
+            h.appServer().threadItemsList = vi.fn(async ({sortDirection, cursor}) => {
+                if (sortDirection === "desc") return {data: [sampleEntries[4]!], nextCursor: null, backwardsCursor: null};
+                if (cursor === null) return {data: [sampleEntries[0]!], nextCursor: "next", backwardsCursor: null};
+                if (failure === "later page failed") throw new Error(`thread ${sessionId} is not materialized yet`);
+                return {data: [sampleEntries[3]!], nextCursor: null, backwardsCursor: null};
+            });
+
+            await expect(conn.agent.request(SESSION_READ_METHOD, {sessionId})).rejects.toBeInstanceOf(acp.RequestError);
+        },
+    );
 
     it("stops paging and returns -32800 when the client cancels _session/read", async () => {
         const h = connectTestRouter();

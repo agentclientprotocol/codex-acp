@@ -850,16 +850,7 @@ export class CodexAcpClient {
         const {thread: metadata} = await this.codexClient.threadRead({threadId: sessionId});
         if (metadata.id !== sessionId) throw sessionNotFoundRequestError(sessionId);
         if (metadata.historyMode === "paginated") {
-            const client = this.codexClient;
-            const history: AsyncIterable<ThreadItemEntry[]> = {
-                async *[Symbol.asyncIterator]() {
-                    try {
-                        yield* client.threadItemEntryPages(metadata.id);
-                    } catch (error) {
-                        if (!isThreadNotMaterializedError(error)) throw error;
-                    }
-                },
-            };
+            const history = this.codexClient.threadItemEntryPages(metadata.id, {allowUnmaterialized: true});
             return {thread: {...metadata, turns: []}, history};
         }
         try {
