@@ -2,6 +2,7 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import type {AcpClientConnection, UpdateSessionEvent} from "./ACPSessionConnection";
 import {LastReportedEntity} from "./SessionCursors";
 import {ToolCallReports} from "./ToolCallReports";
+import type {SessionReadCapture} from "./SessionReadSnapshot";
 
 type SessionUpdateParams = {sessionId: string; update: UpdateSessionEvent};
 
@@ -26,6 +27,7 @@ export class AcpClientDelivery {
         private readonly sessionIsClosing: (sessionId: string) => boolean = () => false,
         private readonly protocolVersion: 1 | 2 = 1,
         private readonly assertUpdateAllowed?: () => void,
+        private readonly captureReadUpdate?: SessionReadCapture,
     ) {
         this.reports = new ToolCallReports(protocolVersion === 2);
         this.sendElicitationCompletion = params => client.notify(acp.methods.client.elicitation.complete, params as acp.CompleteElicitationNotification);
@@ -42,8 +44,8 @@ export class AcpClientDelivery {
     }
 
     /** A history preview owns its reports and child announcements until it finishes. */
-    forSessionRead(assertOpen: () => void, client = this.client): AcpClientDelivery {
-        const delivery = new AcpClientDelivery(client, undefined, this.protocolVersion, assertOpen);
+    forSessionRead(assertOpen: () => void, client = this.client, capture?: SessionReadCapture): AcpClientDelivery {
+        const delivery = new AcpClientDelivery(client, undefined, this.protocolVersion, assertOpen, capture);
         delivery.reports.compareMeta = this.reports.compareMeta;
         return delivery;
     }
@@ -119,7 +121,10 @@ export class AcpClientDelivery {
 
     notify(method: string, params?: unknown): Promise<void> {
         if (method === acp.methods.client.session.update && isSessionUpdateParams(params)) {
-            return this.withSessionUpdate(params, prepared => this.client.notify(method, prepared));
+            const send = (prepared: unknown) => this.client.notify(method, prepared as acp.SessionNotification);
+            return this.withSessionUpdate(params, prepared => this.captureReadUpdate
+                ? this.captureReadUpdate(prepared, send)
+                : send(prepared));
         }
         return this.sendNotification(method, params);
     }

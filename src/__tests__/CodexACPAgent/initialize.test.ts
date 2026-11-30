@@ -75,6 +75,7 @@ describe('CodexACPAgent - initialize', () => {
                 },
                 sessionRead: {
                     supported: true,
+                    replayFromCursor: {},
                 },
             },
         });
@@ -99,6 +100,7 @@ describe('CodexACPAgent - initialize', () => {
             },
             sessionRead: {
                 supported: true,
+                replayFromCursor: {},
             },
             jetbrains: {
                 air: {
