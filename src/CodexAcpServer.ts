@@ -2131,7 +2131,7 @@ export class CodexAcpServer {
             subagentProtocol(this.clientCapabilities, this.protocolVersion), clientSupportsCompaction(this.clientCapabilities),
         ], assertOpen, mode === "verify") : null;
         snapshot?.threadIdentity(sessionId, read.thread);
-        const history = snapshot?.observe(sessionId, read.history, entry => entry.item) ?? read.history;
+        const history = snapshot ? snapshot.observe(sessionId, read.history, entry => entry.item) : read.history;
         const delivery = AcpV2Connection.of(this.connection)?.forSessionRead(this.clientDelivery, assertOpen, snapshot?.capture)
             ?? this.clientDelivery.forSessionRead(assertOpen, undefined, snapshot?.capture);
         const connection = delivery.asClientConnection();
@@ -4451,7 +4451,7 @@ export class CodexAcpServer {
                         await reportModel(childSessionId, model);
                         if (childItems) {
                             const commandIds = new Set<string>();
-                            const history = snapshot?.observe(childSessionId, childItems, item => item) ?? childItems;
+                            const history = snapshot ? snapshot.observe(childSessionId, childItems, item => item) : childItems;
                             try {
                                 await this.streamNativeThreadHistory(
                                     session.forSession(childSessionId),
@@ -4555,7 +4555,9 @@ export class CodexAcpServer {
                         if (runtime) await router.restoreRuntime(runtime, this.codexAcpClient.appServerClient.runningTurnId(childThreadId));
                     } catch (error) { logger.error(`Failed to restore subagent ${childThreadId}`, error); }
                 }
-                const items = snapshot?.observe(childThreadId, history.items, entry => "item" in entry ? entry.item : undefined) ?? history.items;
+                const items = snapshot
+                    ? snapshot.observe(childThreadId, history.items, entry => "item" in entry ? entry.item : undefined)
+                    : history.items;
                 await this.streamStandardHistory(session.forSession(childId), items, state, isOpen, cursors, childThreadId,
                     new Set([...ancestry, childThreadId]), replayed, gaps);
                 if (state.asyncTasks) {
