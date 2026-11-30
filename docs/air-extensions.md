@@ -540,7 +540,7 @@ Action payloads stay in the tool call.
 
 The `toolCall` is an ACP `ToolCallUpdate`. The client merges it into the stored tool call.
 
-- Except for approvals of started MCP tool calls, the request carries `toolCallId`, `title`, and `rawInput`.
+- The request always carries `toolCallId`. Except for approvals of started MCP tool calls, it also carries `title` and `rawInput`.
 - `rawInput` holds the structured command, working directory, URL, or permission profile.
 - `locations` holds the affected paths when Codex supplies them.
 - `content` holds details that do not fit a location, such as a network host, a filesystem glob, or a special Codex scope.
