@@ -890,10 +890,11 @@ export class CodexEventHandler {
         const streams = this.streamsFor(event.threadId);
         let citations = streams.agentMessageCitations.get(event.itemId);
         if (citations === undefined) {
-            citations = new FileCitationStream(this.sessionState.cwd);
+            citations = new FileCitationStream();
             streams.agentMessageCitations.set(event.itemId, citations);
         }
-        return this.createAgentMessageText(citations.push(event.delta), event.itemId, event.threadId);
+        const text = citations.push(event.delta, this.workingDirectory(event.threadId));
+        return this.createAgentMessageText(text, event.itemId, event.threadId);
     }
 
     /**
@@ -904,8 +905,13 @@ export class CodexEventHandler {
         const streams = this.streamsFor(threadId);
         const citations = streams.agentMessageCitations.get(item.id);
         streams.agentMessageCitations.delete(item.id);
-        const text = citations ? citations.flush() : renderFileCitations(item.text, this.sessionState.cwd);
+        const text = citations ? citations.flush() : renderFileCitations(item.text, this.workingDirectory(threadId));
         return this.createAgentMessageText(text, item.id, threadId);
+    }
+
+    private workingDirectory(threadId: string): string {
+        return threadId !== this.sessionState.sessionId && this.subagents instanceof StandardSubagentEventRouter
+            ? this.subagents.workingDirectory(threadId, this.sessionState.cwd) : this.sessionState.cwd;
     }
 
     private createAgentMessageText(text: string, itemId: string, threadId: string): UpdateSessionEvent | null {

@@ -19,7 +19,7 @@ import {
     MODEL_SOURCE_RANK, preferredModel, type ChildModel, type ClosingChildSession, type SubagentModels,
 } from "./CodexSubagentEventRouter";
 import {subagentConfigurationOptions, type ObservedSubagentConfiguration} from "./SubagentConfiguration";
-import {isRootAgentPath, nameFromAgentPath, normalizeAgentPath} from "./CodexAgentPath";
+import {isRootAgentPath, nameFromAgentPath, normalizeAgentPath, threadSpawnSource} from "./CodexAgentPath";
 import {PendingNotificationBuffer} from "./PendingNotificationBuffer";
 import {SubagentAssociations, type SubagentAssociation} from "./SubagentAssociations";
 import type {SubagentEventRouter} from "./SubagentEventRouter";
@@ -31,8 +31,10 @@ import {isAbsoluteProtocolPath} from "../PathUtils";
 
 type Child = SubagentAssociation & {
     path?: string;
-    title?: string | null;
+    title?: string;
     description?: string;
+    /** The directory the client retains until a later attachment confirms a change. */
+    cwd?: string;
     turnId: string | null;
     foregroundTurnId: string | null;
     foreground: AcpV2ForegroundState;
@@ -60,6 +62,11 @@ type Configuration = {
     publishedCwd?: string;
     published?: string;
 };
+
+/** A successful spawn is represented by its child. Keep an unsuccessful attempt visible as a tool call. */
+export function isHiddenSpawn(item: ThreadItem & {type: "collabAgentToolCall"}): boolean {
+    return item.tool === "spawnAgent" && (item.status === "inProgress" || (item.status === "completed" && item.receiverThreadIds.length > 0));
+}
 
 /** Work ends; the reusable child conversation and its restrictions remain. */
 export class StandardSubagentEventRouter implements SubagentEventRouter {
@@ -117,8 +124,7 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         if (notification.method === "thread/settings/updated" && !this.appliedSettings.has(notification.params)) {
             this.appliedSettings.add(notification.params);
             const settings = notification.params.threadSettings;
-            await this.observeConfiguration(threadId, {model: settings.model, effort: settings.effort,
-                ...(this.children.has(threadId) ? {cwd: settings.cwd} : {})}, "settings");
+            await this.observeConfiguration(threadId, {model: settings.model, effort: settings.effort, cwd: settings.cwd}, "settings");
         }
         if (this.deferLive) { this.deferredLive.push(notification); return false; }
         const child = this.children.get(threadId);
@@ -132,19 +138,39 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
             return false;
         }
         await this.ensureAnnounced(child);
+        if (this.snapshotting) await this.publishPendingConfigurations();
         return !this.retired;
     }
 
     async handle(notification: ServerNotification): Promise<boolean> {
         if (notification.method === "thread/started") {
             const thread = notification.params.thread;
+            if (this.retired) return false;
+            if (thread.id === this.rootSessionId) {
+                this.observeTranscript(thread);
+                return false;
+            }
             const child = this.children.get(thread.id);
-            const parent = this.children.get(thread.parentThreadId ?? "");
-            const owned = thread.parentThreadId === this.rootSessionId || parent?.live || child?.live;
-            if (thread.id === this.rootSessionId || owned) this.observeTranscript(thread);
+            const parent = this.parentThreadId(thread.id);
+            const knownParent = parent !== undefined ? thread.parentThreadId === parent
+                : thread.parentThreadId === this.rootSessionId || this.children.get(thread.parentThreadId ?? "")?.live === true;
+            const spawn = knownParent ? threadSpawnSource(thread) : null;
+            if (spawn && this.deferLive) {
+                this.deferredLive.push(notification);
+                return true;
+            }
+            const owned = knownParent || (child?.live && thread.parentThreadId === null);
+            if (owned) this.observeTranscript(thread);
             if (owned || (!child && this.spawnsInFlight.size > 0)) {
-                await this.observeConfiguration(thread.id, {model: thread.model, effort: thread.reasoningEffort}, "threadStarted");
+                await this.observeConfiguration(thread.id, {model: thread.model, effort: thread.reasoningEffort,
+                    ...(knownParent && thread.status.type !== "notLoaded" ? {cwd: thread.cwd} : {})}, "threadStarted");
                 await this.observeRole(thread.id, thread.agentRole);
+                if (spawn && !child) {
+                    const pending = this.pendingFor(thread.id);
+                    pending.parentThreadId = spawn.parent_thread_id;
+                    if (spawn.agent_path) pending.path = normalizeAgentPath(spawn.agent_path);
+                    await this.materializePending();
+                }
             }
             return false;
         }
@@ -173,9 +199,8 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
                 }
                 await this.materializePending();
                 await this.reportOutgoingMessages(item);
-                return true;
-            }
-            if (item.type === "collabAgentToolCall") await this.reportOutgoingMessages(item);
+                if (isHiddenSpawn(item)) return true;
+            } else if (item.type === "collabAgentToolCall") await this.reportOutgoingMessages(item);
             if (item.type === "subAgentActivity") {
                 if (isRootAgentPath(item.agentPath)) {
                     if (notification.method === "item/completed") await this.reportActivityMessage(threadId, item, transcript);
@@ -184,12 +209,7 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
                 const child = this.children.get(item.agentThreadId);
                 if (child) {
                     await this.ensureAnnounced(child);
-                    child.path = normalizeAgentPath(item.agentPath);
-                    const title = nameFromAgentPath(item.agentPath, child.title ?? "Agent");
-                    if (title !== child.title) {
-                        child.title = title;
-                        await this.session.update({sessionUpdate: "subagent_update", sessionId: child.sessionId, title}, child.parentSessionId);
-                    }
+                    await this.observePath(child, item.agentPath);
                 } else this.pendingFor(item.agentThreadId).path = normalizeAgentPath(item.agentPath);
                 await this.observeConfiguration(item.agentThreadId, {model: item.model, effort: item.reasoningEffort}, "activity");
                 await this.materializePending();
@@ -249,9 +269,7 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
                 return true;
             case "thread/name/updated": {
                 const title = normalizeSessionTitle(notification.params.threadName);
-                child.title = title;
                 await this.session.update({sessionUpdate: "session_info_update", title}, child.sessionId);
-                await this.session.update({sessionUpdate: "subagent_update", sessionId: child.sessionId, title}, child.parentSessionId);
                 return true;
             }
             case "thread/closed":
@@ -418,12 +436,20 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         if (threadId === this.rootSessionId) return null;
         if (await this.restoreKnown(threadId)) {
             const child = this.children.get(threadId)!;
-            child.path ??= normalizeAgentPath(path);
             await this.ensureAnnounced(child);
+            if (child.path === undefined) await this.observePath(child, path);
             return child.sessionId;
         }
         const parent = this.parentFor({path: normalizeAgentPath(path), notifications: new PendingNotificationBuffer(threadId)});
         return parent === undefined ? null : this.announce(threadId, parent, path);
+    }
+
+    private async observePath(child: Child, path: string): Promise<void> {
+        child.path = normalizeAgentPath(path);
+        const title = nameFromAgentPath(path, child.title ?? "Agent");
+        if (child.title === title) return;
+        child.title = title;
+        await this.session.update({sessionUpdate: "subagent_update", sessionId: child.sessionId, title}, child.parentSessionId);
     }
 
     /** The role Codex assigned describes the child. The task it was given is a message, not a description. */
@@ -437,7 +463,7 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         await this.session.update({sessionUpdate: "subagent_update", sessionId: child.sessionId, description}, child.parentSessionId);
     }
 
-    /** The sender's view of a prompt it sent to announced children. A failed or unfinished call sent nothing. */
+    /** The sender's view of a message to another known session. */
     async reportOutgoingMessages(item: ThreadItem & {type: "collabAgentToolCall"}): Promise<void> {
         if (this.retired || !sendsMessage(item)) return;
         const sender = this.sessionForThread(item.senderThreadId);
@@ -549,6 +575,7 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
             await this.session.update({sessionUpdate: "subagent_update", sessionId: child.sessionId,
                 cwd: configuration.cwd.value}, child.parentSessionId);
             configuration.publishedCwd = configuration.cwd.value;
+            child.cwd = configuration.cwd.value;
         }
         const options = subagentConfigurationOptions(this.rootModels(), {
             model: configuration.model?.model ?? null, effort: configuration.effort?.value ?? null,
@@ -675,14 +702,18 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
             for (const child of this.children.values()) if (child.live) void this.refreshConfiguration(child);
             while (this.snapshots.size > 0 || this.pendingConfigurations.size > 0) {
                 await this.publishStateSnapshots();
-                for (const id of [...this.pendingConfigurations]) {
-                    const child = this.children.get(id);
-                    if (child && !this.retired) await this.publishConfiguration(child);
-                    else this.pendingConfigurations.delete(id);
-                }
+                await this.publishPendingConfigurations();
             }
             for (const child of this.children.values()) await this.publishCancellation(child, true);
         } finally { this.snapshotting = false; }
+    }
+
+    private async publishPendingConfigurations(): Promise<void> {
+        for (const id of [...this.pendingConfigurations]) {
+            const child = this.children.get(id);
+            if (child && !this.retired) await this.publishConfiguration(child);
+            else this.pendingConfigurations.delete(id);
+        }
     }
 
     private async publishStateSnapshots(): Promise<void> {
@@ -871,6 +902,13 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
     isRetired(): boolean { return this.retired; }
     openToolCalls(threadId: string): CodexSessionToolCalls | undefined { return this.children.get(threadId)?.toolCalls; }
     itemStreams(threadId: string): CodexItemStreamState | undefined { return this.children.get(threadId)?.streams; }
+    workingDirectory(threadId: string, rootCwd: string): string {
+        for (let id: string | undefined = threadId; id !== undefined; id = this.parentThreadId(id)) {
+            const cwd = this.children.get(id)?.cwd;
+            if (cwd !== undefined) return cwd;
+        }
+        return rootCwd;
+    }
     parentThreadId(threadId: string): string | undefined {
         const parentId = this.children.get(threadId)?.parentSessionId;
         return parentId === this.rootSessionId ? parentId : parentId === undefined ? undefined : this.associations.get(parentId)?.threadId;
@@ -905,7 +943,7 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         if (!child || this.retired) return;
         child.live = true;
         this.observeTranscript(thread);
-        await this.observeConfiguration(thread.id, {model: thread.model, effort: thread.reasoningEffort}, "threadStarted");
+        await this.observeConfiguration(thread.id, {model: thread.model, effort: thread.reasoningEffort, cwd: thread.cwd}, "threadStarted");
         await this.observeRole(thread.id, thread.agentRole);
         if (thread.status.type === "idle") {
             child.turnId = null;
@@ -964,14 +1002,17 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         return SubagentActivityReporter.activity(item, "completed", this.legacyActivities.delete(item.id) ? "update" : "start");
     }
     legacyCollaborationStarted(item: ThreadItem & {type: "collabAgentToolCall"}) { return this.withSessionReferences(item, CollabAgentReporter.started(item)); }
-    legacyCollaborationCompleted(item: ThreadItem & {type: "collabAgentToolCall"}) { return this.withSessionReferences(item, CollabAgentReporter.completed(item)); }
+    legacyCollaborationCompleted(item: ThreadItem & {type: "collabAgentToolCall"}) {
+        // A spawn's initial report was held until its outcome was known.
+        return item.tool === "spawnAgent" ? this.legacyCollaborationStarted(item) : this.withSessionReferences(item, CollabAgentReporter.completed(item));
+    }
 
-    /** A visible collaboration call links to the announced children it operates on. */
+    /** A visible collaboration call links to the known sessions it operates on. */
     private withSessionReferences(item: ThreadItem & {type: "collabAgentToolCall"}, facts: ToolFacts): ToolFacts {
         if (item.tool === "wait" && item.receiverThreadIds.length === 0) return {...facts, title: "Wait for agent activity"};
         const content = [...new Set(item.receiverThreadIds)].flatMap(id => {
-            const child = this.children.get(id);
-            return child && this.announced.has(id) ? [{type: "session" as const, sessionId: child.sessionId}] : [];
+            const sessionId = this.sessionForThread(id);
+            return sessionId === null ? [] : [{type: "session" as const, sessionId}];
         });
         return content.length === 0 ? facts : {...facts, standard: {...facts.standard, content}};
     }

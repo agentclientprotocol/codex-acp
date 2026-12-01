@@ -223,7 +223,8 @@ import {
     type SubagentModels,
 } from "./subagents/CodexSubagentEventRouter";
 import {isRootAgentPath, nameFromAgentPath} from "./subagents/CodexAgentPath";
-import {StandardSubagentEventRouter} from "./subagents/StandardSubagentEventRouter";
+import {isHiddenSpawn, StandardSubagentEventRouter} from "./subagents/StandardSubagentEventRouter";
+import {isAbsoluteProtocolPath} from "./PathUtils";
 import {SubagentAssociations} from "./subagents/SubagentAssociations";
 import {SubagentInteractionHandlers} from "./subagents/SubagentInteractionHandlers";
 import type {SubagentEventRouter} from "./subagents/SubagentEventRouter";
@@ -732,12 +733,16 @@ export class CodexAcpServer {
         );
     }
 
+    private get subagentProtocol() {
+        return subagentProtocol(this.clientCapabilities, this.protocolVersion);
+    }
+
     usesStandardSubagents(): boolean {
-        return subagentProtocol(this.clientCapabilities, this.protocolVersion) === "standard";
+        return this.subagentProtocol === "standard";
     }
 
     private supportsNativeSubagents(): boolean {
-        return subagentProtocol(this.clientCapabilities, this.protocolVersion) !== "hidden";
+        return this.subagentProtocol !== "hidden";
     }
 
     private createSubagentRouter(sessionId: string, replay = false, rolloutPath = this.sessions.get(sessionId)?.rolloutPath): SubagentEventRouter {
@@ -1821,7 +1826,7 @@ export class CodexAcpServer {
             },
             this.routeChildApprovals(DENY_ALL_APPROVALS),
             this.routeChildElicitations(DENY_ALL_ELICITATIONS),
-            this.supportsNativeSubagents(),
+            this.subagentProtocol,
             () => {},
             async childThreadId => {
                 const state = await ready;
@@ -2177,7 +2182,7 @@ export class CodexAcpServer {
     private sessionReadScope(params: SessionReadRequest, thread: Thread): unknown {
         return [
             params.sessionId, thread.createdAt, params.cwd ?? thread.cwd, this.protocolVersion, this.capabilities,
-            this.codexAcpClient.getHomePath(), packageJson.version, subagentProtocol(this.clientCapabilities, this.protocolVersion),
+            this.codexAcpClient.getHomePath(), packageJson.version, this.subagentProtocol,
             clientSupportsCompaction(this.clientCapabilities),
         ];
     }
@@ -4608,6 +4613,10 @@ export class CodexAcpServer {
             try {
                 const history = await this.codexAcpClient.readSubagentHistory(childThreadId, state.strictChildHistory);
                 if (!isOpen()) throw new SessionClosedDuringLoadError();
+                const childSession = session.forSession(childId);
+                if (history.thread.name !== undefined) {
+                    await childSession.update({sessionUpdate: "session_info_update", title: normalizeSessionTitle(history.thread.name)});
+                }
                 await router.observeRole(childThreadId, history.thread.agentRole);
                 const parent = router.parentThreadId(childThreadId);
                 if (state.asyncTasks && parent !== undefined) {
@@ -4616,7 +4625,9 @@ export class CodexAcpServer {
                         if (runtime) await router.restoreRuntime(runtime, this.codexAcpClient.appServerClient.runningTurnId(childThreadId));
                     } catch (error) { logger.error(`Failed to restore subagent ${childThreadId}`, error); }
                 }
-                await this.streamStandardHistory(session.forSession(childId), history.items, state, isOpen, cursors, history.thread,
+                const recordedCwd = history.thread.cwd;
+                const childState = {...state, cwd: recordedCwd && isAbsoluteProtocolPath(recordedCwd) ? recordedCwd : state.cwd};
+                await this.streamStandardHistory(childSession, history.items, childState, isOpen, cursors, history.thread,
                     new Set([...ancestry, childThreadId]), replayed, gaps);
                 if (state.asyncTasks) {
                     await state.asyncTasks.reconcile(childThreadId, childId);
@@ -4679,19 +4690,17 @@ export class CodexAcpServer {
                     continue;
                 }
                 if (item.type === "collabAgentToolCall" && item.tool === "spawnAgent") {
-                    if (item.senderThreadId === threadId) {
-                        const children: Array<[string, string]> = [];
-                        for (const child of item.receiverThreadIds) {
-                            if (!child.trim() || ancestry.has(child)) { gaps.add(child); continue; }
-                            children.push([child, await router.announce(child, sessionId)]);
-                        }
-                        // The delegated task precedes the child's transcript, which holds the incoming view.
-                        await router.reportOutgoingMessages(item);
-                        for (const [child, childId] of children) await replayChild(child, childId);
+                    if (item.senderThreadId !== threadId) continue;
+                    const children: Array<[string, string]> = [];
+                    for (const child of item.receiverThreadIds) {
+                        if (!child.trim() || ancestry.has(child)) { gaps.add(child); continue; }
+                        children.push([child, await router.announce(child, sessionId)]);
                     }
-                    continue;
-                }
-                if (item.type === "collabAgentToolCall" && item.senderThreadId === threadId) await router.reportOutgoingMessages(item);
+                    // The delegated task precedes the child's transcript, which holds the incoming view.
+                    await router.reportOutgoingMessages(item);
+                    for (const [child, childId] of children) await replayChild(child, childId);
+                    if (isHiddenSpawn(item)) continue;
+                } else if (item.type === "collabAgentToolCall" && item.senderThreadId === threadId) await router.reportOutgoingMessages(item);
                 if (threadId !== state.sessionId) {
                     // Incomplete text has no safe delta cursor.
                     if (item.type !== "userMessage" && !completed && !supportsPartialHistory(item)) {
@@ -5928,7 +5937,7 @@ export class CodexAcpServer {
                 },
                 this.routeChildApprovals(approvalHandler),
                 this.routeChildElicitations(elicitationHandler),
-                this.supportsNativeSubagents(),
+                this.subagentProtocol,
                 observeInteraction,
                 childThreadId => promptEventHandler.waitForNativeSubagentSession(childThreadId),
                 (childId, itemId, request, turnId) => sessionState.subagents.withUserAction?.(childId, itemId, request, turnId) ?? request(),

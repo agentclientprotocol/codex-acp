@@ -82,17 +82,17 @@ describe("FileCitationStream", () => {
         const text = 'See :codex-file-citation{path="a.txt" purpose="source"} and ``:codex-file-citation{path="b"}``.';
         const expected = renderFileCitations(text, cwd);
         for (let split = 0; split <= text.length; split++) {
-            const stream = new FileCitationStream(cwd);
-            const output = stream.push(text.slice(0, split)) + stream.push(text.slice(split)) + stream.flush();
+            const stream = new FileCitationStream();
+            const output = stream.push(text.slice(0, split), cwd) + stream.push(text.slice(split), cwd) + stream.flush();
             expect(output).toBe(expected);
         }
         expect(expected).toBe('See [a.txt](/repo/a.txt) and ``:codex-file-citation{path="b"}``.');
     });
 
     it("passes an unfinished directive through once it gets too long", () => {
-        const stream = new FileCitationStream(cwd);
+        const stream = new FileCitationStream();
         const text = `:codex-file-citation{path="${"a".repeat(5000)}`;
-        expect(stream.push(text)).toBe(text);
+        expect(stream.push(text, cwd)).toBe(text);
         expect(stream.flush()).toBe("");
     });
 });

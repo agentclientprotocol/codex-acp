@@ -1,4 +1,5 @@
 import {afterEach, describe, expect, it, vi} from "vitest";
+import {fileURLToPath} from "node:url";
 import type {ServerNotification} from "../../app-server";
 import type {ThreadItem} from "../../app-server/v2";
 import {
@@ -18,7 +19,7 @@ const activityItem = (id = worker, path = "/root/worker"): Extract<ThreadItem, {
     ({type: "subAgentActivity", model: null, reasoningEffort: null, id: `activity-${id}`,
         agentThreadId: id, agentPath: path, kind: "started"});
 const collab = (tool: Extract<ThreadItem, {type: "collabAgentToolCall"}>["tool"], id: string, prompt: string | null,
-    status: "inProgress" | "completed" | "failed" = "completed"): ThreadItem =>
+    status: Extract<ThreadItem, {type: "collabAgentToolCall"}>["status"] = "completed"): Extract<ThreadItem, {type: "collabAgentToolCall"}> =>
     ({type: "collabAgentToolCall", id, tool, status, senderThreadId: sessionId,
         receiverThreadIds: tool === "spawnAgent" && status === "inProgress" ? [] : [worker],
         prompt, model: null, reasoningEffort: null, agentsStates: {}});
@@ -113,6 +114,8 @@ describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
         h.emit(onWorker(itemStarted(task("task-1", "Find the bug"), "child-turn")));
         h.emit(onWorker(itemCompleted(task("task-1", "Find the bug"), "child-turn")));
         h.emit(onWorker(agentMessageDelta("First answer", "child-turn", "first")));
+        h.emit(onWorker(itemCompleted({...collab("sendMessage", "reply", "Found the cause"),
+            senderThreadId: worker, receiverThreadIds: [sessionId]}, "child-turn")));
         h.emit(onWorker(turnCompleted("child-turn")));
         // The child can observe a later instruction before the parent's call completes.
         h.emit(itemStarted(collab("sendInput", "send", "Also check Windows", "inProgress")));
@@ -130,6 +133,30 @@ describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
             || (entry.update as {sessionUpdate: string}).sessionUpdate === "user_message")).toBe(false);
         expect(h.scopedUpdates.some(entry => "toolCallId" in entry.update && entry.update.toolCallId === "spawn")).toBe(false);
         expect(JSON.stringify(h.scopedUpdates.filter(entry => entry.update.sessionUpdate === "session_message"))).not.toContain("Never sent");
+    });
+
+    it("keeps the parent's task label when the child conversation is renamed or cleared", async () => {
+        await connect();
+        h.emit(itemStarted(activityItem()));
+        h.emit({method: "thread/name/updated", params: {threadId: worker, threadName: "Parser investigation"}});
+        h.emit({method: "thread/name/updated", params: {threadId: worker}});
+        await flush(h);
+        const titles = childUpdates().flatMap(({sessionId, update}) =>
+            "title" in update ? [{sessionId, title: update.title}] : []);
+        expect(titles).toEqual([{sessionId, title: "Worker"}, {sessionId: childId, title: "Parser investigation"},
+            {sessionId: childId, title: null}]);
+    });
+
+    it.each(["failed", "interrupted"] as const)("shows a %s spawn that produced no child", async status => {
+        await connect();
+        h.emit(itemStarted(collab("spawnAgent", "spawn", "Find the bug", "inProgress")));
+        h.emit(itemCompleted({...collab("spawnAgent", "spawn", "Find the bug", status), receiverThreadIds: []}));
+        await flush(h);
+        const calls = h.scopedUpdates.filter(entry => "toolCallId" in entry.update && entry.update.toolCallId === "spawn");
+        expect(calls).toHaveLength(1);
+        expect(calls[0]).toMatchObject({sessionId, update: {sessionUpdate: version === 1 ? "tool_call" : "tool_call_update",
+            title: "spawnAgent", status: "failed", rawInput: {status, prompt: "Find the bug"}}});
+        expect(childUpdates()).toEqual([]);
     });
 
     it("leaves repeated identical messages unlinked rather than guessing their sender view", async () => {
@@ -163,6 +190,39 @@ describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
             expect(known.has(entry.sessionId)).toBe(true);
             if (entry.update.sessionUpdate === "subagent_update" && typeof entry.update.sessionId === "string") known.add(entry.update.sessionId);
         }
+    });
+
+    it("streams a child before the parent's activity and reports the recorded delegation once", async () => {
+        await connect();
+        const path = fileURLToPath(new URL("./data/early-subagent-rollout.jsonl", import.meta.url));
+        h.emit({method: "thread/started", params: {thread: {...createThread(), path}}});
+        const spawned = (id: string, parent: string) => ({
+            ...createThread(), id, parentThreadId: parent,
+            source: {subAgent: {thread_spawn: {parent_thread_id: parent, depth: 1, agent_path: `/root/${id}`,
+                agent_nickname: null, agent_role: null}}},
+        });
+        h.emit({method: "thread/started", params: {thread: spawned("foreign", "other-root")}});
+        h.emit({method: "thread/started", params: {thread: {...spawned("review", sessionId), source: {subAgent: "review"}}}});
+        h.emit({method: "thread/started", params: {thread: spawned(worker, sessionId)}});
+        h.emit(onWorker(turnStarted("child-turn")));
+        h.emit(onWorker(agentMessageDelta("Already working", "child-turn", "first")));
+        await flush(h);
+        const updates = childUpdates();
+        const announcement = updates.findIndex(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "subagent_update"
+            && entry.update.sessionId === childId && entry.update.title === "Worker");
+        expect(announcement).toBeGreaterThanOrEqual(0);
+        expect(updates.findIndex(entry => entry.sessionId === childId && entry.update.sessionUpdate === "agent_message_chunk"
+            && entry.update.messageId === "first")).toBeGreaterThan(announcement);
+        h.emit(itemStarted(activityItem()));
+        h.emit(itemCompleted(activityItem()));
+        await flush(h);
+        expect(h.scopedUpdates.filter(entry => entry.update.sessionUpdate === "session_message")).toEqual([{sessionId,
+            update: {sessionUpdate: "session_message", messageId: "activity-worker:to:worker", senderSessionId: sessionId,
+                recipientSessionId: childId, content: [{type: "text", text: "Check the failing test"}]},
+        }]);
+        expect(childUpdates().filter(entry => entry.update.sessionUpdate === "subagent_update" && "title" in entry.update)).toHaveLength(1);
+        expect(new Set(childUpdates().flatMap(entry => entry.update.sessionUpdate === "subagent_update" ? [entry.update.sessionId] : [])))
+            .toEqual(new Set([childId]));
     });
 
     it("rejects all child mutations and raw-provider-ID bypasses", async () => {
@@ -429,7 +489,10 @@ describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
             && entry.update.messageId === "parent-answer")).toBe(true);
         expect(h.scopedUpdates.some(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "agent_thought_chunk"
             && entry.update.messageId === `${sessionId}:subagent-history-gap`)).toBe(false);
-        expect(childUpdates().filter(entry => entry.sessionId === childId && entry.update.sessionUpdate !== "replay_complete")).toEqual([]);
+        expect(childUpdates().filter(entry => entry.sessionId === childId).map(entry => entry.update)).toEqual([
+            ...(version === 2 ? [{sessionUpdate: "replay_complete"}] : []),
+            {sessionUpdate: "session_info_update", title: null},
+        ]);
     });
 
     it("finishes concurrent same-parent setups without deadlock", async () => {
