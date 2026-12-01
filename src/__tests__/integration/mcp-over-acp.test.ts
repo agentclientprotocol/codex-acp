@@ -200,6 +200,8 @@ describeIntegration("integration: MCP-over-ACP", () => {
         const mock = await startMockResponsesServer();
         const scripts = {root: 0, worker: 0};
         mock.setResponseHandler(async request => {
+            // Title generation can run between the root agent's tool calls.
+            if (!mock.promptRequests.includes(request)) return textResponse('{"title":"MCP tool calls"}');
             const metadata = (request as {client_metadata?: Record<string, string>}).client_metadata?.["x-codex-turn-metadata"];
             const agentName = metadata ? (JSON.parse(metadata) as {agent_name?: string}).agent_name : undefined;
             if (agentName === "/root/worker") {
