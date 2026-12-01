@@ -1,6 +1,6 @@
 import {createHash, type Hash} from "node:crypto";
 import {z} from "zod";
-import type {Thread, ThreadItemEntry, ThreadItemsListResponse, ThreadTurnsListResponse} from "./app-server/v2";
+import type {Thread, ThreadItemEntry, ThreadItemsListResponse} from "./app-server/v2";
 import type {CursorAnchor} from "./SessionCursors";
 import {invalidSessionReadCursor} from "./SessionRead";
 
@@ -147,9 +147,9 @@ export function sessionReadStorageMetadata(thread: Thread): string | null {
         ? hash(canonicalJson(thread)) : null;
 }
 
-export function sessionReadStorageTip(turns: ThreadTurnsListResponse, items: ThreadItemsListResponse): string | null {
-    return turns.data.length === 1 && items.data.length === 1 && items.backwardsCursor != null
-        ? hash(canonicalJson([turns, items])) : null;
+export function sessionReadStorageTip(items: ThreadItemsListResponse): string | null {
+    return items.data.length === 1 && items.backwardsCursor != null
+        ? hash(canonicalJson(items)) : null;
 }
 
 function decodeCursor(cursorId: string): Cursor {

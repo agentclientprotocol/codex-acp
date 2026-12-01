@@ -103,8 +103,8 @@ the old transcript only after the new read succeeds. On a cancelled or failed re
 discard staged updates and keep the last committed cursor.
 
 For a cached paginated session with a persisted latest item and no recorded subagent
-activity or pending items, a quiet poll checks thread metadata, the newest turn, and the
-newest item without paging through history. This relies on Codex's paginated store
+activity or pending items, a quiet poll checks thread metadata and the
+newest persisted item without paging through history. This relies on Codex's paginated store
 writing each completed item once. The adapter compares ordinary replayed
 updates on a cache miss, after a restart, or when the storage checks detect a change.
 A new or changed view is checked a second time before delivery so a rewind during paging

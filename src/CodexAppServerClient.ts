@@ -735,12 +735,6 @@ export class CodexAppServerClient {
         return historyPages(threadId, "thread/turns/list", cursor => this.threadTurnsList({threadId, cursor, ...params}));
     }
 
-    threadLastTurnPage(threadId: string): Promise<ThreadTurnsListResponse> {
-        return withHistoryTimeout(this.threadTurnsList({
-            threadId, cursor: null, limit: 1, sortDirection: "desc", itemsView: "notLoaded",
-        }), "thread/turns/list", threadId);
-    }
-
     threadLastItemPage(threadId: string, turnId: string | null = null, cursor: string | null = null): Promise<ThreadItemsListResponse> {
         return withHistoryTimeout(this.threadItemsList({
             threadId, turnId, cursor, limit: 1, sortDirection: "desc",
@@ -832,7 +826,13 @@ export class CodexAppServerClient {
      * during the read is not in the pages.
      */
     private async *threadHistoryPages(threadId: string): AsyncGenerator<Turn[]> {
-        const last = await this.threadLastTurnPage(threadId);
+        const last = await withHistoryTimeout(this.threadTurnsList({
+            threadId,
+            cursor: null,
+            limit: 1,
+            sortDirection: "desc",
+            itemsView: "notLoaded",
+        }), "thread/turns/list", threadId);
         const lastTurnId = last.data[0]?.id;
         if (lastTurnId === undefined) return;
         const pages = this.threadTurnPages({threadId, limit: HISTORY_PAGE_TURNS, sortDirection: "asc", itemsView: "full"});
