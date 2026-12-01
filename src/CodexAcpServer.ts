@@ -89,6 +89,7 @@ import type {
     ThreadGoal,
     ThreadItem,
     ThreadItemEntry,
+    ThreadItemsListResponse,
     Turn,
     TurnStatus,
     UserInput
@@ -198,7 +199,7 @@ import {
     type SessionReadRequest,
     type SessionReadResponse,
 } from "./SessionRead";
-import {SessionReadSnapshot} from "./SessionReadSnapshot";
+import {SessionReadSnapshot, sessionReadStorageMetadata, sessionReadStorageTip} from "./SessionReadSnapshot";
 import {asyncQuestionReplyHistory, AsyncQuestionClient, AsyncQuestionElicitations, isAsyncQuestionReplyPrompt, renderAsyncQuestionReply} from "./CodexAsyncQuestions";
 import {
     createAgentTextMessageChunk,
@@ -611,6 +612,7 @@ export class CodexAcpServer {
     private readonly stoppingRuntimeTurns = new Map<string, {turnId: string; release(): void}>();
     private readonly instructionUpdates = new Set<string>();
     private readonly readingSessions = new Set<string>();
+    private readonly sessionReadCheckpoints = new Map<string, {cursorId: string; metadata: string; tip: string}>();
     /**
      * Per-session callbacks that abort a v2 `session/prompt` still waiting in the turn-start FIFO
      * (queued behind a running turn, not yet inserted). `session/cancel`/`session/close` drop the
@@ -1399,6 +1401,7 @@ export class CodexAcpServer {
     private bumpSessionGeneration(sessionId: string): number {
         const generation = this.getSessionGeneration(sessionId) + 1;
         this.sessionGenerations.set(sessionId, generation);
+        this.sessionReadCheckpoints.delete(sessionId);
         return generation;
     }
 
@@ -2079,16 +2082,36 @@ export class CodexAcpServer {
             const supportsCursors = clientSupportsCursors(this.clientCapabilities);
             const from = parsed.replayFrom;
             if (from?.type === "cursor" && !supportsCursors) throw invalidSessionReadCursor();
-            const replay = (snapshot?: SessionReadSnapshot) => this.replayReadSession(parsed, signal, isOpen, assertOpen, snapshot);
+            const replay = (snapshot?: SessionReadSnapshot, metadata?: Thread) =>
+                this.replayReadSession(parsed, signal, isOpen, assertOpen, snapshot, metadata);
             if (from == null || !supportsCursors) {
                 await replay();
                 return {};
             }
             const previous = from.type === "cursor" ? from.cursorId : undefined;
             const snapshot = new SessionReadSnapshot(sessionId, previous);
-            const anchor = await replay(snapshot);
+            const client = this.codexAcpClient;
+            const cached = this.sessionReadCheckpoints.get(sessionId);
+            let metadata: Thread | undefined;
+            if (previous !== undefined && cached?.cursorId === previous) {
+                metadata = await this.readSessionStorage(sessionId, assertOpen, () => client.readSessionHistoryMetadata(sessionId));
+                if (sessionReadStorageMetadata(metadata) === cached.metadata
+                    && await withRequestCancellation(this.probeSessionReadTip(sessionId), signal) === cached.tip && this.codexAcpClient === client) {
+                    assertOpen();
+                    snapshot.bindScope(this.sessionReadScope(parsed, metadata));
+                    const delivery = this.sessionReadDelivery(assertOpen);
+                    await AcpV2Connection.of(delivery.asClientConnection())?.replay.run(sessionId, async () => {}, signal);
+                    assertOpen();
+                    return {cursorId: previous};
+                }
+            }
+            this.sessionReadCheckpoints.delete(sessionId);
+            if (this.codexAcpClient !== client) metadata = undefined;
+            const {anchor, thread} = await replay(snapshot, metadata);
             if (previous !== undefined && anchor === null) throw invalidSessionReadCursor();
             const checkpoint = snapshot.checkpoint();
+            const storageMetadata = sessionReadStorageMetadata(thread);
+            let scannedPage = anchor && storageMetadata ? snapshot.storage.scannedNewestPage() : null;
             if (checkpoint.cursorId !== previous) {
                 // The storage API pins the end item but does not pin a transaction across pages.
                 // Confirm the rendered snapshot before publishing it, in case a rewind mixed pages.
@@ -2098,10 +2121,19 @@ export class CodexAcpServer {
                 if (checkpoint.cursorId !== verified.cursorId || checkpoint.historyOrder !== verified.historyOrder) {
                     throw RequestError.internalError(undefined, "Session history changed while it was being read. Retry the read.");
                 }
+                if (scannedPage && !isDeepStrictEqual(scannedPage, confirmation.storage.scannedNewestPage())) scannedPage = null;
             }
             const {cursorId} = checkpoint;
             const next = anchor && cursorId !== previous ? {cursorId, anchor} : null;
+            // A fresh item probe could associate a later append with the cursor we are about to publish.
+            const tip = scannedPage && await withRequestCancellation(this.probeSessionReadTip(sessionId, scannedPage), signal);
             await snapshot.publish(next, assertOpen);
+            if (storageMetadata && tip && this.codexAcpClient === client) {
+                this.sessionReadCheckpoints.set(sessionId, {cursorId, metadata: storageMetadata, tip});
+                if (this.sessionReadCheckpoints.size > 32) {
+                    this.sessionReadCheckpoints.delete(this.sessionReadCheckpoints.keys().next().value!);
+                }
+            }
             return anchor === null ? {} : {cursorId};
         } catch (err) {
             if (signal?.aborted) throw new RequestError(-32800, "Session read was cancelled");
@@ -2112,27 +2144,54 @@ export class CodexAcpServer {
         }
     }
 
-    private async replayReadSession(
-        params: SessionReadRequest, signal: AbortSignal | undefined, isOpen: () => boolean,
-        assertOpen: () => void, snapshot?: SessionReadSnapshot,
-    ): Promise<ReturnType<AcpClientDelivery["entities"]["after"]>> {
-        const {sessionId} = params;
+    private async readSessionStorage<T>(sessionId: string, assertOpen: () => void, operation: () => Promise<T>): Promise<T> {
         assertOpen();
-        let read: Awaited<ReturnType<CodexAcpClient["readSessionHistory"]>>;
         try {
-            read = await this.runWithProcessCheck(() => this.codexAcpClient.readSessionHistory(sessionId));
+            const value = await this.runWithProcessCheck(operation);
+            assertOpen();
+            return value;
         } catch (error) {
             assertOpen();
             throw storedSessionError(sessionId, error, this.sessionIndex.enabled);
         }
-        assertOpen();
-        const cwd = params.cwd ?? read.thread.cwd;
-        snapshot?.bindScope([
-            sessionId, read.thread.createdAt, cwd, this.protocolVersion, this.capabilities, this.codexAcpClient.getHomePath(), packageJson.version,
-            subagentProtocol(this.clientCapabilities, this.protocolVersion), clientSupportsCompaction(this.clientCapabilities),
-        ]);
-        const delivery = AcpV2Connection.of(this.connection)?.forSessionRead(this.clientDelivery, assertOpen, snapshot?.capture)
+    }
+
+    private async probeSessionReadTip(sessionId: string, items?: ThreadItemsListResponse): Promise<string | null> {
+        const client = this.codexAcpClient.appServerClient;
+        try {
+            return await this.runWithProcessCheck(async () => {
+                const turns = await client.threadLastTurnPage(sessionId);
+                return sessionReadStorageTip(turns, items ?? await client.threadLastItemPage(sessionId));
+            });
+        } catch {
+            // The probe is optional. The ordinary replay still handles storage errors.
+            return null;
+        }
+    }
+
+    private sessionReadScope(params: SessionReadRequest, thread: Thread): unknown {
+        return [
+            params.sessionId, thread.createdAt, params.cwd ?? thread.cwd, this.protocolVersion, this.capabilities,
+            this.codexAcpClient.getHomePath(), packageJson.version, subagentProtocol(this.clientCapabilities, this.protocolVersion),
+            clientSupportsCompaction(this.clientCapabilities),
+        ];
+    }
+
+    private sessionReadDelivery(assertOpen: () => void, snapshot?: SessionReadSnapshot): AcpClientDelivery {
+        return AcpV2Connection.of(this.connection)?.forSessionRead(this.clientDelivery, assertOpen, snapshot?.capture)
             ?? this.clientDelivery.forSessionRead(assertOpen, undefined, snapshot?.capture);
+    }
+
+    private async replayReadSession(
+        params: SessionReadRequest, signal: AbortSignal | undefined, isOpen: () => boolean,
+        assertOpen: () => void, snapshot?: SessionReadSnapshot, metadata?: Thread,
+    ): Promise<{anchor: ReturnType<AcpClientDelivery["entities"]["after"]>; thread: Thread}> {
+        const {sessionId} = params;
+        const read = await this.readSessionStorage(sessionId, assertOpen, () =>
+            this.codexAcpClient.readSessionHistory(sessionId, metadata, snapshot?.storage.observeNewestPage));
+        const cwd = params.cwd ?? read.thread.cwd;
+        snapshot?.bindScope(this.sessionReadScope(params, read.thread));
+        const delivery = this.sessionReadDelivery(assertOpen, snapshot);
         const connection = delivery.asClientConnection();
         const session = new ACPSessionConnection(connection, sessionId);
         const release = (id: string) => delivery.reports.releaseOpen(id);
@@ -2163,7 +2222,8 @@ export class CodexAcpServer {
             delivery,
             strictChildHistory: snapshot !== undefined,
         };
-        const readHistory = () => this.streamThreadHistory(sessionId, read.thread, read.history, replayState, isOpen);
+        const history = snapshot && read.thread.historyMode === "paginated" ? snapshot.storage.observe(read.history) : read.history;
+        const readHistory = () => this.streamThreadHistory(sessionId, read.thread, history, replayState, isOpen);
         const v2 = AcpV2Connection.of(connection);
         if (v2) {
             await v2.replay.run(sessionId, () => v2.replay.withHistory(sessionId, readHistory), signal);
@@ -2171,7 +2231,7 @@ export class CodexAcpServer {
             await readHistory();
         }
         assertOpen();
-        return delivery.entities.after(sessionId);
+        return {anchor: delivery.entities.after(sessionId), thread: read.thread};
     }
 
     /**
@@ -3081,6 +3141,7 @@ export class CodexAcpServer {
         // A `providers/set` can have changed the routing of the old client while the restart ran.
         client.adoptRoutingFrom(this.codexAcpClient);
         this.codexAcpClient = client;
+        this.sessionReadCheckpoints.clear();
         this.observeAppServer(client);
         this.availableCommands = this.createAvailableCommands(client);
         for (const session of this.sessions.values()) {

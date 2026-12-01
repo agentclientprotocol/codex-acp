@@ -1,5 +1,6 @@
 import {createHash, type Hash} from "node:crypto";
 import {z} from "zod";
+import type {Thread, ThreadItemEntry, ThreadItemsListResponse, ThreadTurnsListResponse} from "./app-server/v2";
 import type {CursorAnchor} from "./SessionCursors";
 import {invalidSessionReadCursor} from "./SessionRead";
 
@@ -26,6 +27,7 @@ type Stream = {
 
 /** A checkpoint names the rendered prefix of each session, including its v2 post-replay metadata. */
 export class SessionReadSnapshot {
+    readonly storage = new SessionReadStorageObservation();
     private readonly previous: Cursor | null;
     private readonly streams = new Map<string, Stream>();
     private readonly historyOrder = createHash("sha256");
@@ -108,6 +110,42 @@ export class SessionReadSnapshot {
         }
         assertOpen();
     }
+}
+
+/** Additional evidence for reusing a rendered checkpoint while the stored root is unchanged. */
+class SessionReadStorageObservation {
+    private newestPage: ThreadItemsListResponse | null = null;
+    private lastEntry: ThreadItemEntry | undefined;
+    private stable = true;
+
+    readonly observeNewestPage = (page: ThreadItemsListResponse): void => { this.newestPage = page; };
+
+    async *observe(entries: AsyncIterable<ThreadItemEntry[]>): AsyncGenerator<ThreadItemEntry[]> {
+        for await (const page of entries) {
+            this.lastEntry = page.at(-1) ?? this.lastEntry;
+            // A child can start producing history without changing the root, even if it had no
+            // rendered stream in this snapshot. Pending items can also change behind the tip.
+            this.stable &&= !page.some(({item}) => item.type === "subAgentActivity" || item.type === "collabAgentToolCall"
+                || ("status" in item && item.status === "inProgress"));
+            yield page;
+        }
+    }
+
+    scannedNewestPage(): ThreadItemsListResponse | null {
+        const newest = this.newestPage?.data[0];
+        return this.stable && newest && this.lastEntry && canonicalJson(newest) === canonicalJson(this.lastEntry)
+            ? this.newestPage : null;
+    }
+}
+
+export function sessionReadStorageMetadata(thread: Thread): string | null {
+    return thread.historyMode === "paginated" && thread.parentThreadId === null && !thread.ephemeral
+        ? hash(canonicalJson(thread)) : null;
+}
+
+export function sessionReadStorageTip(turns: ThreadTurnsListResponse, items: ThreadItemsListResponse): string | null {
+    return turns.data.length === 1 && items.data.length === 1 && items.backwardsCursor != null
+        ? hash(canonicalJson([turns, items])) : null;
 }
 
 function decodeCursor(cursorId: string): Cursor {
