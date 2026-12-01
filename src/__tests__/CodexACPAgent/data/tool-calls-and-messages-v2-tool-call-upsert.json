@@ -47,6 +47,9 @@
       },
       "error": null
     },
+    "_meta": {
+      "is_mcp_tool_call": true
+    },
     "sessionUpdate": "tool_call_update"
   }
 ]

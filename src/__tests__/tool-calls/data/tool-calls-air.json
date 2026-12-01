@@ -123,6 +123,9 @@
           "_meta": null
         },
         "error": null
+      },
+      "_meta": {
+        "is_mcp_tool_call": true
       }
     }
   ],
