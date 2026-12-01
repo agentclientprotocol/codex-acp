@@ -43,6 +43,8 @@ Codex reports a delegation, follow-up, or delivered reply as a `session_message`
 - Plaintext bodies appear in `content`. Codex can encrypt the task or a follow-up. Both views can still identify the participants and link to each other, with the body omitted. The adapter reports a delivery only for the thread that received it.
 - The adapter links matching observed views with `senderMessageId` and `recipientMessageId`. It leaves ambiguous matches unlinked. Codex omits addressed messages from the app-server item history, so the adapter reads the local `.jsonl` or `.jsonl.zst` rollout when available. With an unavailable rollout, the sender still gets the delegation or interaction reported by Codex, and the child still streams its ordinary output.
 
+On a large plain rollout, live delivery can start at the current turn when its start is recorded near the end of the file. Otherwise the adapter scans from the beginning. A full replay needs the entire index. Replays on the same attachment reuse it and read newly appended bytes. Replacing the file or changing a compressed rollout rebuilds the index.
+
 ### Collaboration tool calls
 
 - The `spawnAgent` call is not shown. The announcement and the task message report the delegation.

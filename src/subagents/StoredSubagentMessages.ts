@@ -1,4 +1,5 @@
 import {createHash} from "node:crypto";
+import type {FileHandle} from "node:fs/promises";
 import {openRollout, readRollout, type CodexRollout} from "../CodexRollout";
 import {recordOrNull} from "../permissions/json";
 import {LineSplitter} from "../StdUtils";
@@ -6,6 +7,9 @@ import type {Thread} from "../app-server/v2";
 
 type Body = {text: string | null; key: string};
 export type DeliveredMessage = Body & {id: string; author: string; recipient: string; finalAnswer: boolean; recordedAt: number};
+
+const LIVE_TAIL_BYTES = 256 * 1024;
+const TURN_START = Buffer.from('"task_started"');
 
 function jsonObject(text: string): Record<string, unknown> | null {
     try { return recordOrNull(JSON.parse(text)); } catch { return null; }
@@ -50,8 +54,10 @@ export class StoredSubagentMessages {
     private changedAt = 0;
     private size = 0;
     private owner: string | null = null;
+    private partialTurn: string | null = null;
+    private lastRead = Promise.resolve();
 
-    constructor(private readonly threadId: string, private readonly path: string) {}
+    constructor(private readonly threadId: string, readonly path: string) {}
 
     static forThread(thread: Pick<Thread, "id" | "path"> | null): StoredSubagentMessages | null {
         return thread?.path && /\.jsonl(?:\.zst)?$/.test(thread.path)
@@ -70,15 +76,27 @@ export class StoredSubagentMessages {
         return [...(this.byTurn.get(turnId) ?? []), ...(this.pending.get(turnId) ?? [])];
     }
 
-    async refresh(): Promise<void> {
+    refresh(liveTurnId?: string): Promise<void> {
+        // Replay and live delivery share the offset and any unfinished line.
+        this.lastRead = this.lastRead.then(() => this.readChanges(liveTurnId));
+        return this.lastRead;
+    }
+
+    private async readChanges(liveTurnId?: string): Promise<void> {
         let rollout: CodexRollout | undefined;
         try {
             rollout = await openRollout(this.path);
             const stat = await rollout.file.stat();
             if (!stat.isFile()) return;
             const revision = `${stat.dev}:${stat.ino}:${rollout.compressed}`;
-            if (this.revision === revision && this.size === stat.size && this.changedAt === stat.ctimeMs) return;
-            if (this.revision !== revision || this.size >= stat.size || rollout.compressed) this.reset();
+            const coversTurn = this.partialTurn === null || this.partialTurn === liveTurnId;
+            if (coversTurn && this.revision === revision && this.size === stat.size && this.changedAt === stat.ctimeMs) return;
+            if (!coversTurn || this.revision !== revision || this.size >= stat.size || rollout.compressed) {
+                this.reset();
+                if (liveTurnId && !rollout.compressed && stat.size > 2 * LIVE_TAIL_BYTES) {
+                    await this.startAtLiveTurn(rollout.file, stat.size, liveTurnId);
+                }
+            }
             if (stat.size > this.size) {
                 await readRollout(rollout, async chunks => {
                     for await (const chunk of chunks) this.lines.push(chunk);
@@ -96,6 +114,34 @@ export class StoredSubagentMessages {
         }
     }
 
+    /** A live notification needs only its turn. Seek to its recorded start if both it and the file owner can be verified. */
+    private async startAtLiveTurn(file: FileHandle, size: number, turnId: string): Promise<void> {
+        const block = Buffer.allocUnsafe(LIVE_TAIL_BYTES);
+        const tail = size - block.length;
+        const {bytesRead} = await file.read(block, 0, block.length, tail);
+        if (bytesRead !== block.length) return;
+        // A block can start or end inside a record. Only parse complete lines.
+        let lineEnd = block.indexOf("\n");
+        while (lineEnd >= 0) {
+            const at = block.indexOf(TURN_START, lineEnd + 1);
+            if (at < 0) return;
+            const start = block.lastIndexOf("\n", at) + 1;
+            lineEnd = block.indexOf("\n", at);
+            if (lineEnd < 0) return;
+            const row = jsonObject(block.toString("utf8", start, lineEnd));
+            const event = row?.["type"] === "event_msg" ? recordOrNull(row["payload"]) : null;
+            if (event?.["type"] !== "task_started" || event["turn_id"] !== turnId) continue;
+            const head = await file.read(block, 0, block.length, 0);
+            const firstLine = block.subarray(0, head.bytesRead).indexOf("\n");
+            if (firstLine >= 0) this.record(block.toString("utf8", 0, firstLine));
+            if (this.owner === this.threadId) {
+                this.size = tail + start;
+                this.partialTurn = turnId;
+            }
+            return;
+        }
+    }
+
     private reset(): void {
         this.sent.clear();
         this.beforeItem.clear();
@@ -106,6 +152,7 @@ export class StoredSubagentMessages {
         this.size = 0;
         this.revision = "";
         this.owner = null;
+        this.partialTurn = null;
     }
 
     private record(line: string): void {

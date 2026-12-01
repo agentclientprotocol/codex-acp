@@ -131,12 +131,16 @@ describeIntegration("integration: live standard subagents", () => {
                 expect(live).toContainEqual(expect.objectContaining({owner: sessionId, senderSessionId: childId, recipientSessionId: sessionId,
                     content: [{type: "text", text: "CHILD_RESULT"}]}));
                 expect(JSON.stringify(updates)).not.toContain("opaque-test-body");
+                const checkReplay = async () => {
+                    const boundary = updates.length;
+                    await request(version === 1 ? "session/load" : "session/resume", {
+                        sessionId, cwd, mcpServers: [], ...(version === 2 ? {replayFrom: {type: "start"}} : {}),
+                    });
+                    expect(sessionMessages(updates.slice(boundary))).toEqual(live);
+                };
+                await checkReplay();
                 await request("session/close", {sessionId});
-                const boundary = updates.length;
-                await request(version === 1 ? "session/load" : "session/resume", {
-                    sessionId, cwd, mcpServers: [], ...(version === 2 ? {replayFrom: {type: "start"}} : {}),
-                });
-                expect(sessionMessages(updates.slice(boundary))).toEqual(live);
+                await checkReplay();
                 return;
             }
             const associationState = (entry: typeof updates[number]) =>

@@ -87,7 +87,7 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
     private readonly snapshots = new Map<string, {child: Child; state: StateUpdate}>();
     private interactionObserver?: (event: ServerNotification, sessionId: string) => Promise<void>;
     private readonly messages = new SubagentMessages((update, sessionId) => this.session.update(update, sessionId));
-    private readonly liveTranscripts = new Map<string, StoredSubagentMessages>();
+    private readonly transcripts = new Map<string, StoredSubagentMessages>();
 
     constructor(
         private readonly rootSessionId: string,
@@ -155,7 +155,7 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
                 && (notification.params.item.type === "subAgentActivity" || notification.params.item.type === "collabAgentToolCall"));
         if (notification.method === "item/started" || notification.method === "item/completed") {
             const item = notification.params.item;
-            const transcript = await this.liveTranscript(threadId, item);
+            const transcript = await this.liveTranscript(threadId, notification.params.turnId, item);
             if (transcript) {
                 const at = notification.method === "item/started" ? notification.params.startedAtMs : notification.params.completedAtMs;
                 await this.reportDeliveries(threadId, transcript.before(item.id, notification.params.turnId, at));
@@ -198,7 +198,7 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
             }
         }
         if (notification.method === "turn/completed") {
-            const transcript = await this.liveTranscript(threadId);
+            const transcript = await this.liveTranscript(threadId, notification.params.turn.id);
             if (transcript) await this.reportDeliveries(threadId, transcript.inTurn(notification.params.turn.id));
         }
         if (this.session.protocolVersion === 2 && notification.method === "turn/completed"
@@ -419,6 +419,7 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         if (await this.restoreKnown(threadId)) {
             const child = this.children.get(threadId)!;
             child.path ??= normalizeAgentPath(path);
+            await this.ensureAnnounced(child);
             return child.sessionId;
         }
         const parent = this.parentFor({path: normalizeAgentPath(path), notifications: new PendingNotificationBuffer(threadId)});
@@ -460,17 +461,19 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         await this.messages.incoming(child.sessionId, item.id, userMessageText(item), this.userMessageContent(item));
     }
 
-    private async liveTranscript(threadId: string, item?: ThreadItem): Promise<StoredSubagentMessages | null> {
+    private async liveTranscript(threadId: string, turnId: string, item?: ThreadItem): Promise<StoredSubagentMessages | null> {
         if (item?.type !== "subAgentActivity" && !this.hasAgentPaths()) return null;
-        const transcript = this.liveTranscripts.get(threadId) ?? null;
-        await transcript?.refresh();
+        const transcript = this.transcripts.get(threadId) ?? null;
+        await transcript?.refresh(turnId);
         return transcript;
     }
 
-    observeTranscript(thread: Pick<Thread, "id" | "path">): void {
-        if (this.liveTranscripts.has(thread.id)) return;
+    observeTranscript(thread: Pick<Thread, "id" | "path">): StoredSubagentMessages | null {
+        const existing = this.transcripts.get(thread.id);
+        if (existing && existing.path === thread.path) return existing;
         const transcript = StoredSubagentMessages.forThread(thread);
-        if (transcript) this.liveTranscripts.set(thread.id, transcript);
+        if (transcript) this.transcripts.set(thread.id, transcript);
+        return transcript;
     }
 
     hasAgentPaths(): boolean {

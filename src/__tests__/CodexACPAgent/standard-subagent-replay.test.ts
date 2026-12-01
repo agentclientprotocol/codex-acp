@@ -203,6 +203,8 @@ describe.each([1, 2] as const)("ACP v%s recorded child replay", version => {
         await flush(h);
         expect(text("Newly recovered descendant")).toBe(true);
         const coordinatorId = `${sessionId}:subagent:coordinator`;
+        expect(h.scopedUpdates.some(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "session_message"
+            && entry.update.recipientSessionId === coordinatorId)).toBe(true);
         expect(h.scopedUpdates.some(entry => entry.sessionId === coordinatorId
             && entry.update.sessionUpdate === "subagent_update" && entry.update.sessionId === childId)).toBe(true);
         expect(gap()).toEqual([]);

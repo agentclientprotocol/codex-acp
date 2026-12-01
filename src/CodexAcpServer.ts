@@ -225,7 +225,6 @@ import {
 import {isRootAgentPath, nameFromAgentPath} from "./subagents/CodexAgentPath";
 import {StandardSubagentEventRouter} from "./subagents/StandardSubagentEventRouter";
 import {SubagentAssociations} from "./subagents/SubagentAssociations";
-import {StoredSubagentMessages} from "./subagents/StoredSubagentMessages";
 import {SubagentInteractionHandlers} from "./subagents/SubagentInteractionHandlers";
 import type {SubagentEventRouter} from "./subagents/SubagentEventRouter";
 import {subagentConfigurationOptions} from "./subagents/SubagentConfiguration";
@@ -4598,7 +4597,7 @@ export class CodexAcpServer {
         if (!(router instanceof StandardSubagentEventRouter)) return;
         const {sessionId} = session;
         const threadId = thread.id;
-        const transcript = StoredSubagentMessages.forThread(thread);
+        const transcript = router.observeTranscript(thread);
         let readTranscript = false;
         const replayedEntities: ReplayedEntities = new Map();
         if (threadId === state.sessionId) router.beginHistoryReplay();
