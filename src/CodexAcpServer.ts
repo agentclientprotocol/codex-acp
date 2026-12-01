@@ -1050,7 +1050,7 @@ export class CodexAcpServer {
             steering: {
                 supported: true,
             },
-            [SESSION_READ_META_KEY]: sessionReadCapability(clientSupportsCursors(this.clientCapabilities)),
+            [SESSION_READ_META_KEY]: sessionReadCapability(),
             ...(this.capabilities.airClient ? {
                 [JETBRAINS_META_KEY]: {
                     [AIR_META_KEY]: {
@@ -2087,6 +2087,7 @@ export class CodexAcpServer {
             const previous = from.type === "cursor" ? from.cursorId : undefined;
             const snapshot = new SessionReadSnapshot(sessionId, previous);
             const anchor = await replay(snapshot);
+            if (previous !== undefined && anchor === null) throw invalidSessionReadCursor();
             const checkpoint = snapshot.checkpoint();
             if (checkpoint.cursorId !== previous) {
                 // The storage API pins the end item but does not pin a transaction across pages.
@@ -2098,10 +2099,10 @@ export class CodexAcpServer {
                     throw RequestError.internalError(undefined, "Session history changed while it was being read. Retry the read.");
                 }
             }
-            const cursorId = anchor ? checkpoint.cursorId : undefined;
-            const next = anchor && cursorId && cursorId !== previous ? {cursorId, anchor} : null;
+            const {cursorId} = checkpoint;
+            const next = anchor && cursorId !== previous ? {cursorId, anchor} : null;
             await snapshot.publish(next, assertOpen);
-            return cursorId ? {cursorId} : {};
+            return anchor === null ? {} : {cursorId};
         } catch (err) {
             if (signal?.aborted) throw new RequestError(-32800, "Session read was cancelled");
             if (err instanceof SessionClosedDuringLoadError || !isOpen()) throw sessionAlreadyOpenRequestError(sessionId);

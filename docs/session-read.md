@@ -16,14 +16,14 @@ The adapter advertises `_session/read` in the `initialize` response on both ACP 
 ```json
 {
   "_meta": {
-    "sessionRead": { "supported": true, "replayFromCursor": {} }
+    "sessionRead": { "supported": true }
   }
 }
 ```
 
-Check for `replayFromCursor` before passing `replayFrom`. Earlier adapters can ignore the
-parameter and replay everything. On v1 the adapter advertises `replayFromCursor` only if
-the client opted in with `clientCapabilities.session.cursors: {}`.
+On v1, clients opt in to cursors with `clientCapabilities.session.cursors: {}`. V2 clients
+receive cursors automatically. A cursor can be used with `_session/read` when its
+`cursor_update` has `capabilities.read` or a successful read returns it as `cursorId`.
 
 ## Request
 
@@ -46,8 +46,10 @@ the client opted in with `clientCapabilities.session.cursors: {}`.
   paths fail with `-32602` (`Invalid params`). When omitted or `null`, the adapter uses the
   `cwd` recorded on the Codex thread for file-citation link resolution.
 - `_meta` is optional and may be `null`.
-- Omit `replayFrom` or send `null` for the original full read and empty result. To follow the
-  session, use `{"type":"start"}` once, then `{"type":"cursor","cursorId":"…"}` on later reads.
+- Omit `replayFrom` or send `null` for a full read with an empty result. To follow the session,
+  use `{"type":"start"}` once, then `{"type":"cursor","cursorId":"…"}` on later reads. On v1
+  without cursor opt-in, `start` performs a full read with an empty result and a cursor
+  request fails with `invalid_cursor`.
 
 ## Replay behavior
 
@@ -79,12 +81,20 @@ has no anchor. Read from `start` again if the response contains no ID.
 {"sessionId":"s","replayFrom":{"type":"cursor","cursorId":"c7"}}
 ```
 
-Pass the opaque ID unchanged, including after a reader restart. The client receives newly
-appended updates through `session/update`, including additions to recorded child sessions.
-A quiet poll returns the same ID. If an earlier update changed, for example when a stored
-pending tool call was replaced by its final result, the adapter can return `invalid_cursor`.
-Read from `start` and replace the old transcript only after the new read succeeds. On a
-cancelled or failed read, discard staged updates and keep the last committed cursor.
+Pass the opaque ID unchanged, including after a reader restart. Stage the updates until
+the response arrives. If a cursor request succeeds with `cursorId`, append the new updates
+to the saved transcript and save the returned ID. Updates can include additions to
+recorded child sessions. A quiet poll returns the same ID.
+
+Earlier adapters can ignore `replayFrom` and return `{}` after a full replay. If a request
+with a saved cursor returns `{}`, replace the transcript with the full replay and clear
+the saved cursor. A cursor-aware adapter either succeeds with `cursorId` or returns an
+error for a cursor request.
+
+If an earlier update changed, for example when a stored pending tool call was replaced
+by its final result, the adapter can return `invalid_cursor`. Read from `start` and replace
+the old transcript only after the new read succeeds. On a cancelled or failed read,
+discard staged updates and keep the last committed cursor.
 
 The adapter compares ordinary replayed updates locally. A quiet poll still reads the
 retained history. A new or changed view is checked a second time before delivery so a

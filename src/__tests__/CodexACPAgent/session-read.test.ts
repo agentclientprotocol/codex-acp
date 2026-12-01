@@ -234,7 +234,7 @@ describe("_session/read", () => {
         const initialized = await request("initialize", version === 1 ? {
             protocolVersion: 1, clientCapabilities: {session: {cursors: {}}, ...(subagents ? {subagents: {}} : {})},
         } : {protocolVersion: 2, info: {name: "test-client", version: "1"}});
-        expect(initialized).toMatchObject({_meta: {sessionRead: {supported: true, replayFromCursor: {}}}});
+        expect(initialized).toHaveProperty("_meta.sessionRead", {supported: true});
         return {
             appServer: h.appServer(),
             updates,
@@ -398,13 +398,20 @@ describe("_session/read", () => {
             reasoningEffort: model.defaultReasoningEffort,
         });
 
-        await expect(conn.agent.request(SESSION_READ_METHOD, {sessionId, cwd: "/override/root"})).resolves.toEqual({});
+        await expect(conn.agent.request(SESSION_READ_METHOD, {
+            sessionId, cwd: "/override/root", replayFrom: {type: "start"},
+        })).resolves.toEqual({});
         const readAgentChunk = updates.find(u => u.update.sessionUpdate === "agent_message_chunk");
         expect(readAgentChunk?.update).toMatchObject({
             content: {type: "text", text: "Checked [src/index.ts](/override/root/src/index.ts)."},
         });
 
         updates.length = 0;
+        await expect(conn.agent.request(SESSION_READ_METHOD, {
+            sessionId, replayFrom: {type: "cursor", cursorId: "saved"},
+        })).rejects.toMatchObject(invalidCursor);
+        expect(updates).toEqual([]);
+
         await conn.agent.request(acp.methods.agent.session.load, {sessionId, cwd, mcpServers: []});
         expect(appServer.threadResume).toHaveBeenCalledTimes(1);
         expect(updates.some(u => u.update.sessionUpdate === "agent_message_chunk")).toBe(true);
@@ -465,6 +472,20 @@ describe("_session/read", () => {
         h.appServer().threadItemsList = vi.fn().mockRejectedValue(new Error(`thread ${sessionId} is not materialized yet`));
         await expect(conn.agent.request(SESSION_READ_METHOD, {sessionId})).resolves.toEqual({});
         await expect(conn.agent.request(SESSION_READ_METHOD, {sessionId, replayFrom: {type: "start"}})).resolves.toEqual({});
+    });
+
+    it.each([1, 2] as const)("rejects an incremental read after its replay anchor disappears (ACP v%i)", async version => {
+        const {appServer, read, updates} = await connectReader(version);
+        let entries = sampleEntries;
+        appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread()});
+        appServer.threadItemEntryPages = vi.fn(async function* () { yield entries; });
+
+        const first = await read({type: "start"});
+        const {cursorId} = expectCursor(first, version);
+        entries = [];
+        await expect(read({type: "cursor", cursorId})).rejects.toMatchObject(invalidCursor);
+        expect(updates.slice(first.updates.length)).toEqual([]);
+        expect((await read({type: "start"})).result).toEqual({});
     });
 
     it.each(["later page failed", "last item disappeared"] as const)(
