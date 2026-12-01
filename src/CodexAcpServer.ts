@@ -612,7 +612,7 @@ export class CodexAcpServer {
     private readonly stoppingRuntimeTurns = new Map<string, {turnId: string; release(): void}>();
     private readonly instructionUpdates = new Set<string>();
     private readonly readingSessions = new Set<string>();
-    private readonly sessionReadCheckpoints = new Map<string, {cursorId: string; metadata: string; tip: string}>();
+    private readonly sessionReadCheckpoints = new Map<string, {cursorId: string; metadata: string; tip: string; title: string | null}>();
     /**
      * Per-session callbacks that abort a v2 `session/prompt` still waiting in the turn-start FIFO
      * (queued behind a running turn, not yet inserted). `session/cancel`/`session/close` drop the
@@ -2100,14 +2100,17 @@ export class CodexAcpServer {
                     assertOpen();
                     snapshot.bindScope(this.sessionReadScope(parsed, metadata));
                     const delivery = this.sessionReadDelivery(assertOpen);
-                    await AcpV2Connection.of(delivery.asClientConnection())?.replay.run(sessionId, async () => {}, signal);
+                    const v2 = AcpV2Connection.of(delivery.asClientConnection());
+                    await v2?.replay.run(sessionId, () => v2.updateSession(sessionId, {
+                        sessionUpdate: "session_info_update", title: cached.title,
+                    }), signal);
                     assertOpen();
                     return {cursorId: previous};
                 }
             }
             this.sessionReadCheckpoints.delete(sessionId);
             if (this.codexAcpClient !== client) metadata = undefined;
-            const {anchor, thread} = await replay(snapshot, metadata);
+            const {anchor, thread, title} = await replay(snapshot, metadata);
             if (previous !== undefined && anchor === null) throw invalidSessionReadCursor();
             const checkpoint = snapshot.checkpoint();
             const storageMetadata = sessionReadStorageMetadata(thread);
@@ -2129,7 +2132,7 @@ export class CodexAcpServer {
             const tip = scannedPage && await withRequestCancellation(this.probeSessionReadTip(sessionId, scannedPage), signal);
             await snapshot.publish(next, assertOpen);
             if (storageMetadata && tip && this.codexAcpClient === client) {
-                this.sessionReadCheckpoints.set(sessionId, {cursorId, metadata: storageMetadata, tip});
+                this.sessionReadCheckpoints.set(sessionId, {cursorId, metadata: storageMetadata, tip, title});
                 if (this.sessionReadCheckpoints.size > 32) {
                     this.sessionReadCheckpoints.delete(this.sessionReadCheckpoints.keys().next().value!);
                 }
@@ -2185,7 +2188,7 @@ export class CodexAcpServer {
     private async replayReadSession(
         params: SessionReadRequest, signal: AbortSignal | undefined, isOpen: () => boolean,
         assertOpen: () => void, snapshot?: SessionReadSnapshot, metadata?: Thread,
-    ): Promise<{anchor: ReturnType<AcpClientDelivery["entities"]["after"]>; thread: Thread}> {
+    ): Promise<{anchor: ReturnType<AcpClientDelivery["entities"]["after"]>; thread: Thread; title: string | null}> {
         const {sessionId} = params;
         const read = await this.readSessionStorage(sessionId, assertOpen, () =>
             this.codexAcpClient.readSessionHistory(sessionId, metadata, snapshot?.storage.observeNewestPage));
@@ -2227,11 +2230,14 @@ export class CodexAcpServer {
         const v2 = AcpV2Connection.of(connection);
         if (v2) {
             await v2.replay.run(sessionId, () => v2.replay.withHistory(sessionId, readHistory), signal);
+            if (snapshot && replayState.sessionTitle === null) {
+                await session.update({sessionUpdate: "session_info_update", title: null});
+            }
         } else {
             await readHistory();
         }
         assertOpen();
-        return {anchor: delivery.entities.after(sessionId), thread: read.thread};
+        return {anchor: delivery.entities.after(sessionId), thread: read.thread, title: replayState.sessionTitle};
     }
 
     /**
