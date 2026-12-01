@@ -59,6 +59,7 @@ import type {
     ThreadSourceKind,
     ThreadItem,
     ThreadItemEntry,
+    ThreadItemsListResponse,
     Turn,
     TurnCompletedNotification,
     TurnSteerResponse,
@@ -834,19 +835,28 @@ export class CodexAcpClient {
         };
     }
 
+    async readSessionHistoryMetadata(sessionId: string): Promise<Thread> {
+        const {thread} = await this.codexClient.threadRead({threadId: sessionId});
+        if (thread.id !== sessionId) throw sessionNotFoundRequestError(sessionId);
+        return {...thread, turns: []};
+    }
+
     /**
      * Reads durable session history through the read-only Codex app-server API without
      * resuming the thread or acquiring its active-writer lock.
      */
-    async readSessionHistory(sessionId: string): Promise<{
+    async readSessionHistory(
+        sessionId: string,
+        metadata?: Thread,
+        observeLastPage?: (page: ThreadItemsListResponse) => void,
+    ): Promise<{
         thread: Thread;
         history: AsyncIterable<ThreadItemEntry[]>;
     }> {
-        const {thread: metadata} = await this.codexClient.threadRead({threadId: sessionId});
-        if (metadata.id !== sessionId) throw sessionNotFoundRequestError(sessionId);
+        metadata ??= await this.readSessionHistoryMetadata(sessionId);
         if (metadata.historyMode === "paginated") {
-            const history = this.codexClient.threadItemEntryPages(metadata.id, {allowUnmaterialized: true});
-            return {thread: {...metadata, turns: []}, history};
+            const history = this.codexClient.threadItemEntryPages(metadata.id, {allowUnmaterialized: true, observeLastPage});
+            return {thread: metadata, history};
         }
         try {
             const legacy = (await this.codexClient.threadReadWithHistory(metadata.id)).thread;
@@ -910,14 +920,14 @@ export class CodexAcpClient {
     }
 
     /** Lazy history reads let the caller restore verified live delivery before reading snapshots. */
-    async readSubagentHistory(threadId: string): Promise<{thread: Thread; items: AsyncIterable<RecordedSubagentEntry[]>}> {
+    async readSubagentHistory(threadId: string, requireOutcome = false): Promise<{thread: Thread; items: AsyncIterable<RecordedSubagentEntry[]>}> {
         const {thread} = await this.codexClient.threadRead({threadId});
         if (thread.id !== threadId) throw new Error("Subagent history metadata names a different thread");
         return {
             thread,
             items: withoutDuplicateReviewText(thread.historyMode === "legacy"
                 ? legacySubagentItems(this.codexClient, threadId)
-                : paginatedSubagentItems(this.codexClient, threadId)),
+                : paginatedSubagentItems(this.codexClient, threadId, requireOutcome)),
         };
     }
 
@@ -2173,7 +2183,7 @@ async function* legacySubagentItems(client: CodexAppServerClient, threadId: stri
     if (turn) yield [{turn}];
 }
 
-async function* paginatedSubagentItems(client: CodexAppServerClient, threadId: string): AsyncGenerator<RecordedSubagentEntry[]> {
+async function* paginatedSubagentItems(client: CodexAppServerClient, threadId: string, requireOutcome: boolean): AsyncGenerator<RecordedSubagentEntry[]> {
     for await (const page of client.threadItemEntryPages(threadId)) {
         yield page.map(({item, turnId, completedAtMs}) => ({
             item, turnId, completed: recordedItemCompleted(item, completedAtMs !== null),
@@ -2183,6 +2193,7 @@ async function* paginatedSubagentItems(client: CodexAppServerClient, threadId: s
         const {data} = await client.threadTurnsList({threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded"});
         if (data[0]) yield [{turn: data[0]}];
     } catch (error) {
+        if (requireOutcome) throw error;
         logger.error(`Failed to read recorded outcome for subagent ${threadId}`, error);
         yield [{turn: null}];
     }
