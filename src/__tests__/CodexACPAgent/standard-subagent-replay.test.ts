@@ -163,6 +163,32 @@ describe.each([1, 2] as const)("ACP v%s recorded child replay", version => {
         expect(gap()).toEqual([]);
     });
 
+    it("keeps the observed sender and recipient when an activity has no readable body", async () => {
+        await connect();
+        const supervisor = "coordinator";
+        const supervisorId = `${sessionId}:subagent:${supervisor}`;
+        history(h, {
+            [sessionId]: {items: [activity(supervisor, "/root/coordinator")]},
+            [supervisor]: {parent: sessionId, items: [
+                activity(worker, "/root/coordinator/worker"),
+                {...activity(worker, "/root/coordinator/worker"), id: "finished", kind: "completed"},
+            ]},
+            [worker]: {parent: supervisor, items: [
+                {...activity(supervisor, "/root/coordinator"), id: "to-supervisor", kind: "interacted"},
+                {...activity(sessionId, "/root"), id: "to-root", kind: "interacted"},
+            ]},
+        });
+        await load();
+        await flush(h);
+        const sent = h.scopedUpdates.flatMap(({sessionId: owner, update}) =>
+            update.sessionUpdate === "session_message" ? [[owner, update.senderSessionId, update.recipientSessionId, update.content]] : []);
+        expect(sent).toEqual([
+            [sessionId, sessionId, supervisorId, undefined], [supervisorId, supervisorId, childId, undefined],
+            [childId, childId, supervisorId, undefined], [childId, childId, sessionId, undefined],
+        ]);
+        expect(gap()).toEqual([]);
+    });
+
     it.each([false, true])("enriches an existing pathless parent before replaying a newly recorded descendant (cold: %s)", async cold => {
         await connect();
         h.emit(itemStarted(spawn(sessionId, "coordinator")));
@@ -177,6 +203,8 @@ describe.each([1, 2] as const)("ACP v%s recorded child replay", version => {
         await flush(h);
         expect(text("Newly recovered descendant")).toBe(true);
         const coordinatorId = `${sessionId}:subagent:coordinator`;
+        expect(h.scopedUpdates.some(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "session_message"
+            && entry.update.recipientSessionId === coordinatorId)).toBe(true);
         expect(h.scopedUpdates.some(entry => entry.sessionId === coordinatorId
             && entry.update.sessionUpdate === "subagent_update" && entry.update.sessionId === childId)).toBe(true);
         expect(gap()).toEqual([]);

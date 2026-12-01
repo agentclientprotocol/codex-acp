@@ -439,6 +439,7 @@ export function createTestSessionState(overrides?: Partial<SessionState>): Sessi
         threadHasHistory: true,
         hasTurn: false,
         rewindable: false,
+        rolloutPath: null,
         rewinding: false,
         modelContextWindow: null,
         rateLimits: null,
