@@ -59,6 +59,7 @@ import type {
     ThreadSourceKind,
     ThreadItem,
     ThreadItemEntry,
+    ThreadItemsListResponse,
     Turn,
     TurnCompletedNotification,
     TurnSteerResponse,
@@ -839,19 +840,28 @@ export class CodexAcpClient {
         };
     }
 
+    async readSessionHistoryMetadata(sessionId: string): Promise<Thread> {
+        const {thread} = await this.codexClient.threadRead({threadId: sessionId});
+        if (thread.id !== sessionId) throw sessionNotFoundRequestError(sessionId);
+        return {...thread, turns: []};
+    }
+
     /**
      * Reads durable session history through the read-only Codex app-server API without
      * resuming the thread or acquiring its active-writer lock.
      */
-    async readSessionHistory(sessionId: string): Promise<{
+    async readSessionHistory(
+        sessionId: string,
+        metadata?: Thread,
+        observeLastPage?: (page: ThreadItemsListResponse) => void,
+    ): Promise<{
         thread: Thread;
         history: AsyncIterable<ThreadItemEntry[]>;
     }> {
-        const {thread: metadata} = await this.codexClient.threadRead({threadId: sessionId});
-        if (metadata.id !== sessionId) throw sessionNotFoundRequestError(sessionId);
+        metadata ??= await this.readSessionHistoryMetadata(sessionId);
         if (metadata.historyMode === "paginated") {
-            const history = this.codexClient.threadItemEntryPages(metadata.id, {allowUnmaterialized: true});
-            return {thread: {...metadata, turns: []}, history};
+            const history = this.codexClient.threadItemEntryPages(metadata.id, {allowUnmaterialized: true, observeLastPage});
+            return {thread: metadata, history};
         }
         try {
             const legacy = (await this.codexClient.threadReadWithHistory(metadata.id)).thread;

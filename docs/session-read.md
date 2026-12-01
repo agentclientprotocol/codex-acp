@@ -96,9 +96,13 @@ by its final result, the adapter can return `invalid_cursor`. Read from `start` 
 the old transcript only after the new read succeeds. On a cancelled or failed read,
 discard staged updates and keep the last committed cursor.
 
-The adapter compares ordinary replayed updates locally. A quiet poll still reads the
-retained history. A new or changed view is checked a second time before delivery so a
-rewind during paging cannot silently combine old and new messages.
+For a cached paginated session with a persisted latest item and no recorded subagent
+activity or pending items, a quiet poll checks thread metadata, the newest turn, and the
+newest item without paging through history. This relies on Codex's paginated store
+writing each completed item once. The adapter compares ordinary replayed
+updates on a cache miss, after a restart, or when the storage checks detect a change.
+A new or changed view is checked a second time before delivery so a rewind during paging
+cannot silently combine old and new messages.
 
 ## Outcomes and errors
 
