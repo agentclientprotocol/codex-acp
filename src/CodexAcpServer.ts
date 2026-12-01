@@ -225,9 +225,10 @@ import {
 import {isRootAgentPath, nameFromAgentPath} from "./subagents/CodexAgentPath";
 import {StandardSubagentEventRouter} from "./subagents/StandardSubagentEventRouter";
 import {SubagentAssociations} from "./subagents/SubagentAssociations";
+import {StoredSubagentMessages} from "./subagents/StoredSubagentMessages";
 import {SubagentInteractionHandlers} from "./subagents/SubagentInteractionHandlers";
 import type {SubagentEventRouter} from "./subagents/SubagentEventRouter";
-import {subagentConfigurationOptions, type ObservedSubagentConfiguration} from "./subagents/SubagentConfiguration";
+import {subagentConfigurationOptions} from "./subagents/SubagentConfiguration";
 import {listCodexHooks, trustCodexHooks, type CodexHookIdentity} from "./CodexHookTrust";
 import type {HooksListEntry} from "./app-server/v2/HooksListEntry";
 import {
@@ -346,6 +347,7 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
     hasTurn: boolean;
     /** Whether `thread/revert` takes the thread: not ephemeral, with paginated history. */
     rewindable: boolean;
+    rolloutPath: string | null;
     /** A `_session/rewind` runs. The reload that `thread/revert` makes reports its thread status, which the client need not see. */
     rewinding: boolean;
     modelContextWindow: number | null;
@@ -739,7 +741,7 @@ export class CodexAcpServer {
         return subagentProtocol(this.clientCapabilities, this.protocolVersion) !== "hidden";
     }
 
-    private createSubagentRouter(sessionId: string, replay = false): SubagentEventRouter {
+    private createSubagentRouter(sessionId: string, replay = false, rolloutPath = this.sessions.get(sessionId)?.rolloutPath): SubagentEventRouter {
         const existing = this.sessions.get(sessionId)?.subagents;
         if (this.usesStandardSubagents() && existing instanceof StandardSubagentEventRouter && !existing.isRetired()) return existing;
         const session = new ACPSessionConnection(this.connection, sessionId);
@@ -756,18 +758,21 @@ export class CodexAcpServer {
             ? new StandardSubagentEventRouter(sessionId, session, this.subagentAssociations, release, this.capabilities, replay,
                 ready,
                 id => this.codexAcpClient.appServerClient.runningTurnId(id), models, {
-                    read: (id, parent) => this.readSubagentConfiguration(id, parent),
+                    read: (id, parent) => this.readLoadedSubagent(id, parent),
                     enqueuePublication: publish => this.codexAcpClient.enqueueSessionTransition(sessionId, publish),
                 }, item => this.userMessageContent(item))
             : new CodexSubagentEventRouter(sessionId, this.supportsNativeSubagents(), session, release, models);
-        if (router instanceof StandardSubagentEventRouter) this.getSubagentInteractionHandlers(router, sessionId);
+        if (router instanceof StandardSubagentEventRouter) {
+            router.observeTranscript({id: sessionId, path: rolloutPath ?? null});
+            this.getSubagentInteractionHandlers(router, sessionId);
+        }
         return router;
     }
 
-    private async readSubagentConfiguration(threadId: string, parentThreadId: string): Promise<ObservedSubagentConfiguration | null> {
+    private async readLoadedSubagent(threadId: string, parentThreadId: string): Promise<Thread | null> {
         const thread = await this.codexAcpClient.readSubagentThread(threadId);
         if (!thread || thread.id !== threadId || thread.parentThreadId !== parentThreadId || thread.status.type === "notLoaded") return null;
-        return {model: thread.model, effort: thread.reasoningEffort, cwd: thread.cwd};
+        return thread;
     }
 
     private getSubagentInteractionHandlers(router: StandardSubagentEventRouter, rootSessionId: string): SubagentInteractionHandlers {
@@ -1519,6 +1524,7 @@ export class CodexAcpServer {
             threadHasHistory: operation !== "new",
             hasTurn: false,
             rewindable: sessionMetadata.rewindable ?? false,
+            rolloutPath: sessionMetadata.rolloutPath ?? null,
             rewinding: false,
             ...(sessionMetadata.instructions ? {instructions: sessionMetadata.instructions} : {}),
             modelContextWindow: null,
@@ -1533,7 +1539,7 @@ export class CodexAcpServer {
             goalRevision: 0,
             sessionTitle: sessionMetadata.sessionTitle ?? sessionMetadata.sessionPreviewTitle ?? null,
             sessionTitleSource: sessionMetadata.sessionTitle ? "explicit" : operation === "resume" ? "unknown" : "unset",
-            subagents: this.createSubagentRouter(sessionId),
+            subagents: this.createSubagentRouter(sessionId, false, sessionMetadata.rolloutPath),
             asyncTasks: this.createAsyncTasks(sessionId),
             compactions: new CodexSessionCompactions(),
             toolCallReports: this.clientDelivery.reports,
@@ -4321,6 +4327,7 @@ export class CodexAcpServer {
             threadHasHistory: true,
             hasTurn: false,
             rewindable: sessionMetadata.rewindable ?? false,
+            rolloutPath: sessionMetadata.rolloutPath ?? null,
             rewinding: false,
             ...(sessionMetadata.instructions ? {instructions: sessionMetadata.instructions} : {}),
             modelContextWindow: null,
@@ -4335,7 +4342,7 @@ export class CodexAcpServer {
             goalRevision: 0,
             sessionTitle: savedTitle,
             sessionTitleSource: savedTitle === null ? "unset" : "explicit",
-            subagents: this.createSubagentRouter(sessionId, true),
+            subagents: this.createSubagentRouter(sessionId, true, sessionMetadata.rolloutPath),
             asyncTasks: this.createAsyncTasks(sessionId),
             compactions: new CodexSessionCompactions(),
             toolCallReports: this.clientDelivery.reports,
@@ -4415,14 +4422,12 @@ export class CodexAcpServer {
         const entryPages = withoutDuplicateReviewText(pagesStartingWith(firstPage, pages));
         // Hiding the `/review` reviewer prompt is a v2-only change (user decision): v1 keeps
         // showing it, as it always has.
-        const itemPages = untilSessionClose(
-            this.protocolVersion === 2 ? withoutReviewerPrompts(entryPages, cursors) : itemsOfEntries(entryPages, cursors),
-            checkOpen,
-        );
+        const entries = untilSessionClose(historyEntries(entryPages, cursors, this.protocolVersion === 2), checkOpen);
         if (this.usesStandardSubagents()) {
-            await this.streamStandardHistory(session, standardHistoryItems(itemPages), sessionState, checkOpen, cursors);
+            await this.streamStandardHistory(session, standardHistoryItems(entries), sessionState, checkOpen, cursors, thread);
             return;
         }
+        const itemPages = itemsOfEntries(entries);
         if (this.supportsNativeSubagents()) {
             await this.streamNativeThreadHistory(
                 session,
@@ -4587,11 +4592,14 @@ export class CodexAcpServer {
     /** Recorded conversation data is independent of verified runtime ownership and current work. */
     private async streamStandardHistory(
         session: ACPSessionConnection, pages: AsyncIterable<RecordedSubagentEntry[]>, state: HistoryReplayState, isOpen: () => boolean,
-        cursors: ReplayCursors, threadId = session.sessionId, ancestry = new Set([threadId]), replayed = new Set<string>(), gaps = new Set<string>(),
+        cursors: ReplayCursors, thread: Thread, ancestry = new Set([thread.id]), replayed = new Set<string>(), gaps = new Set<string>(),
     ): Promise<void> {
         const router = state.subagents;
         if (!(router instanceof StandardSubagentEventRouter)) return;
         const {sessionId} = session;
+        const threadId = thread.id;
+        const transcript = StoredSubagentMessages.forThread(thread);
+        let readTranscript = false;
         const replayedEntities: ReplayedEntities = new Map();
         if (threadId === state.sessionId) router.beginHistoryReplay();
         const replayChild = async (childThreadId: string, childId: string | null) => {
@@ -4609,7 +4617,7 @@ export class CodexAcpServer {
                         if (runtime) await router.restoreRuntime(runtime, this.codexAcpClient.appServerClient.runningTurnId(childThreadId));
                     } catch (error) { logger.error(`Failed to restore subagent ${childThreadId}`, error); }
                 }
-                await this.streamStandardHistory(session.forSession(childId), history.items, state, isOpen, cursors, childThreadId,
+                await this.streamStandardHistory(session.forSession(childId), history.items, state, isOpen, cursors, history.thread,
                     new Set([...ancestry, childThreadId]), replayed, gaps);
                 if (state.asyncTasks) {
                     await state.asyncTasks.reconcile(childThreadId, childId);
@@ -4623,6 +4631,7 @@ export class CodexAcpServer {
         const replayActivity = async (item: ThreadItem & {type: "subAgentActivity"}): Promise<boolean> => {
             const childId = await router.announceHistory(item.agentThreadId, item.agentPath);
             if (childId === null) return false;
+            await router.reportActivityMessage(threadId, item, transcript);
             if (session.protocolVersion === 1) {
                 const configOptions = subagentConfigurationOptions(this.replaySubagentModels(state), {model: item.model, effort: item.reasoningEffort});
                 if (configOptions.length > 0) {
@@ -4634,17 +4643,38 @@ export class CodexAcpServer {
             return true;
         };
         let unresolved: Array<ThreadItem & {type: "subAgentActivity"}> = [];
+        let currentTurn: string | undefined;
+        const finishTurn = async (id: string | undefined) => {
+            const trailing = id && transcript?.trailing.get(id);
+            if (trailing) await router.reportDeliveries(threadId, trailing);
+        };
         for await (const items of pages) {
             for (const entry of items) {
                 if (!isOpen()) throw new SessionClosedDuringLoadError();
+                if (transcript && !readTranscript && (router.hasAgentPaths() || ("item" in entry && entry.item.type === "subAgentActivity"))) {
+                    await transcript.refresh();
+                    if (!isOpen()) throw new SessionClosedDuringLoadError();
+                    readTranscript = true;
+                }
                 if ("turn" in entry) {
                     if (entry.turn === null) gaps.add(threadId);
-                    else if (threadId !== state.sessionId) await router.replayTurnOutcome(threadId, entry.turn);
+                    else if (threadId !== state.sessionId) {
+                        // A child can receive a task and be interrupted before producing its first item.
+                        if (currentTurn !== entry.turn.id) await finishTurn(currentTurn);
+                        await finishTurn(entry.turn.id);
+                        currentTurn = undefined;
+                        await router.replayTurnOutcome(threadId, entry.turn);
+                    }
                     continue;
                 }
                 const {item, completed, turnId} = entry;
+                if (turnId !== currentTurn) { await finishTurn(currentTurn); currentTurn = turnId; }
+                if (readTranscript && transcript) await router.reportDeliveries(threadId, transcript.before(item.id));
                 if (item.type === "subAgentActivity") {
-                    if (isRootAgentPath(item.agentPath)) continue;
+                    if (isRootAgentPath(item.agentPath) || (item.kind === "interacted" && ancestry.has(item.agentThreadId))) {
+                        await router.reportActivityMessage(threadId, item, transcript);
+                        continue;
+                    }
                     if (ancestry.has(item.agentThreadId)) { gaps.add(item.agentThreadId); continue; }
                     if (!await replayActivity(item)) unresolved.push(item);
                     continue;
@@ -4678,6 +4708,7 @@ export class CodexAcpServer {
                 await this.replayHistoryItem(item, state, session, replayedEntities, cursors);
             }
         }
+        await finishTurn(currentTurn);
         while (unresolved.length > 0) {
             const pending: typeof unresolved = [];
             for (const item of unresolved) if (!await replayActivity(item)) pending.push(item);
@@ -6596,11 +6627,11 @@ const REVIEWER_PROMPT_CANDIDATE_MAX_ITEMS = 100;
  * except that T is minted *after* P: its UUIDv7 turn id sorts higher. Only a turn that can be T is
  * held back, until the first item of the next turn decides.
  */
-async function* withoutReviewerPrompts(pages: AsyncIterable<ThreadItemEntry[]>, cursors: ReplayCursors): AsyncGenerator<ThreadItem[]> {
+async function* historyEntries(pages: AsyncIterable<ThreadItemEntry[]>, cursors: ReplayCursors, hideReviewerPrompts: boolean): AsyncGenerator<ThreadItemEntry[]> {
     let turnId: string | null = null;
-    let candidate: {turnId: string; items: ThreadItem[]} | null = null;
+    let candidate: {turnId: string; items: ThreadItemEntry[]} | null = null;
     for await (const page of pages) {
-        const items: ThreadItem[] = [];
+        const items: ThreadItemEntry[] = [];
         for (const entry of page) {
             const item = entry.item;
             cursors.observe(entry.turnId, item);
@@ -6612,15 +6643,15 @@ async function* withoutReviewerPrompts(pages: AsyncIterable<ThreadItemEntry[]>, 
                 items.push(...(hidden ? candidate.items.slice(1) : candidate.items));
                 candidate = null;
             }
-            if (turnStarts && item.type === "userMessage" && item.clientId === null) {
-                candidate = {turnId: entry.turnId, items: [item]};
+            if (hideReviewerPrompts && turnStarts && item.type === "userMessage" && item.clientId === null) {
+                candidate = {turnId: entry.turnId, items: [entry]};
                 continue;
             }
             if (candidate === null) {
-                items.push(item);
+                items.push(entry);
                 continue;
             }
-            candidate.items.push(item);
+            candidate.items.push(entry);
             // A turn with its own messages is not a reviewer prompt turn.
             if (item.type === "agentMessage" || item.type === "userMessage"
                 || candidate.items.length >= REVIEWER_PROMPT_CANDIDATE_MAX_ITEMS) {
@@ -6634,16 +6665,13 @@ async function* withoutReviewerPrompts(pages: AsyncIterable<ThreadItemEntry[]>, 
 }
 
 /** The items of the entry pages of `pages`. */
-async function* itemsOfEntries(pages: AsyncIterable<ThreadItemEntry[]>, cursors: ReplayCursors): AsyncGenerator<ThreadItem[]> {
-    for await (const page of pages) {
-        for (const entry of page) cursors.observe(entry.turnId, entry.item);
-        yield page.map(entry => entry.item);
-    }
+async function* itemsOfEntries(pages: AsyncIterable<ThreadItemEntry[]>): AsyncGenerator<ThreadItem[]> {
+    for await (const page of pages) yield page.map(entry => entry.item);
 }
 
-async function* standardHistoryItems(pages: AsyncIterable<ThreadItem[]>): AsyncGenerator<RecordedSubagentEntry[]> {
+async function* standardHistoryItems(pages: AsyncIterable<ThreadItemEntry[]>): AsyncGenerator<RecordedSubagentEntry[]> {
     for await (const page of pages) {
-        yield page.map(item => ({item, completed: !("status" in item) || item.status !== "inProgress"}));
+        yield page.map(({item, turnId}) => ({item, turnId, completed: !("status" in item) || item.status !== "inProgress"}));
     }
 }
 

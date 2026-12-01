@@ -34,21 +34,20 @@ Without either contract, a subagent stays an ordinary tool call on the root sess
 - `state` reports `running`, `requires_action`, `idle` with a `stopReason`, or `unknown` when observability is lost. A v2 Client also gets the same `state_update` on the child session. There is no terminal child state.
 - `cwd` is reported as described in [Directories](#directories).
 
-### Delegated tasks
+### Messages between sessions
 
-The task a session gives a child is reported as `session_message`, not as a user message and not in `description`.
+Codex reports a delegation, follow-up, or delivered reply as a `session_message` in the transcript where the adapter observed it. The message IDs are stable across live updates and replay.
 
-- **Incoming view.** A `userMessage` item in the child's Codex thread is reported on the child session, before the child's response. `messageId` is the Codex item ID. `recipientSessionId` is the child.
-- **Outgoing view.** A completed `spawnAgent`, `sendInput`, `sendMessage`, or `followupTask` collaboration call with a prompt is reported on the sender's session. `messageId` is `<item id>:to:<receiver thread id>`. A failed or interrupted call reports no message.
-- **Linking.** The two views are linked with `senderMessageId` and `recipientMessageId` when the same text was observed for the same recipient on both sides and identifies one waiting view. Repeated identical text with several waiting views is left unlinked. Whichever view is observed second carries the reference, and a metadata-only `session_message` adds the reference to the first.
-- The incoming view names `senderSessionId` only when it is linked. Codex does not record the sender on the child's item, so an unlinked incoming view names only its recipient. Subagents recorded only as `subAgentActivity` items have no prompt on the parent side, so their tasks have no outgoing view and no sender.
-- Neither view is derived from the other. A view is reported only when its Codex item was observed.
-- Message IDs are the same live and on replay.
+- A completed `subAgentActivity` of kind `started` or `interacted` identifies the sender and recipient of a task or message. The sender gets an outgoing entry with ID `<item id>:to:<receiver thread id>`. A completed `spawnAgent`, `sendInput`, `sendMessage`, or `followupTask` collaboration call with a prompt also supplies an outgoing entry. Failed or interrupted calls supply none.
+- Codex's multi-agent runtime records addressed messages in the recipient's local rollout. A received task, follow-up, or final answer gets an incoming entry with its recorded ID and the known participant IDs. For example, the parent sees the worker's delivered answer in its own transcript. An older child `userMessage` supplies an incoming entry on the child using the Codex item ID. Its sender is known only if a matching outgoing view was observed.
+- Plaintext bodies appear in `content`. Codex can encrypt the task or a follow-up. Both views can still identify the participants and link to each other, with the body omitted. The adapter reports a delivery only for the thread that received it.
+- The adapter links matching observed views with `senderMessageId` and `recipientMessageId`. It leaves ambiguous matches unlinked. Codex omits addressed messages from the app-server item history, so the adapter reads the local `.jsonl` or `.jsonl.zst` rollout when available. With an unavailable rollout, the sender still gets the delegation or interaction reported by Codex, and the child still streams its ordinary output.
 
 ### Collaboration tool calls
 
 - The `spawnAgent` call is not shown. The announcement and the task message report the delegation.
 - Other collaboration calls (`wait`, `sendInput`, `closeAgent`, and so on) stay visible on the sender's session. Their `content` holds one `{ "type": "session", "sessionId": ... }` entry for each receiver that is already announced. `rawInput` still holds the Codex thread IDs.
+- Codex can wait for any activity without naming a receiver. This call appears as **Wait for agent activity** and carries no session reference.
 
 ### Session load
 

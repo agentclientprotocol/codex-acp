@@ -35,6 +35,7 @@ export type SessionMetadata = SessionOptionMetadata & {
     sessionPreviewTitle?: string | null,
     /** Whether `thread/revert` takes the thread, see `isRewindableThread`. */
     rewindable?: boolean,
+    rolloutPath?: string | null,
 }
 
 export type SessionMetadataWithThread = SessionMetadata & {
