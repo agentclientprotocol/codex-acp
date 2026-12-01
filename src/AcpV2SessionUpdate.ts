@@ -205,7 +205,7 @@ type TerminalMetaRecord = {
 
 /**
  * `terminal_info` announces the terminal (its `cwd`; the command is the tool call's
- * `rawInput.command` without the shell wrapper, the same text as the tool call title), `terminal_output`/`terminal_output_delta` carry output to append, and
+ * `rawInput.command` without the shell wrapper), `terminal_output`/`terminal_output_delta` carry output to append, and
  * `terminal_exit` marks completion. Output sent together with the exit is the command's whole
  * output (it is only sent when none was streamed), so it becomes the final snapshot.
  */
