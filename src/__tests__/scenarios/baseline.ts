@@ -106,6 +106,7 @@ const DYNAMIC_TOOL_RESULTS: Record<string, Record<string, string>> = {
  * - the MCP startup tool call id is unique, so it ends with a random id;
  * - the report that completes a dynamic tool call has the result of the tool in `content`.
  * - a command approval keeps the command visible in the title.
+ * - an MCP tool call shows its server and tool as `server: tool`.
  */
 function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMessage[] {
     const results = {...DYNAMIC_TOOL_RESULTS[scenario]};
@@ -119,6 +120,11 @@ function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMe
         const toolCallId = update["toolCallId"];
         const fixed: Json = {...update};
         if (/^mcp_startup\.[^.]+$/.test(toolCallId)) fixed["toolCallId"] = `${toolCallId}.<uuid>`;
+        const input = update["rawInput"] as {server: string; tool: string} | undefined;
+        if ((update["_meta"] as Json | undefined)?.["is_mcp_tool_call"] === true && input
+            && update["title"] === `mcp.${input.server}.${input.tool}`) {
+            fixed["title"] = `${input.server}: ${input.tool}`;
+        }
         const result = results[toolCallId];
         if (result !== undefined && update["status"] === "completed") {
             fixed["content"] = [{type: "content", content: {type: "text", text: result}}];

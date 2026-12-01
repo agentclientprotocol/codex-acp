@@ -379,6 +379,8 @@ describe('ACP v2 resume replay: review-mode ids, reviewer-prompt hiding, primers
             expect(metadata(update => acpV2.SessionUpdate.isToolCallUpdate(update) && update.toolCallId === "command")).toEqual([null]);
             expect(metadata(update => acpV2.SessionUpdate.isToolCallUpdate(update) && update.toolCallId === "mcp"))
                 .toEqual([null, {is_mcp_tool_call: true}]);
+            expect(current).toContainEqual(expect.objectContaining({sessionUpdate: "tool_call_update", toolCallId: "mcp",
+                title: "docs: lookup", rawInput: {server: "docs", tool: "lookup", arguments: {}}}));
             expect(metadata(update => acpV2.SessionUpdate.isCompactionUpdate(update) && update.compactionId === "compaction")).toEqual([null]);
         }
     });

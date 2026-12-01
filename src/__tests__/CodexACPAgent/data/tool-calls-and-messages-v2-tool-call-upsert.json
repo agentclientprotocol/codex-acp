@@ -27,5 +27,26 @@
       "exit_code": 0
     },
     "sessionUpdate": "tool_call_update"
+  },
+  {
+    "toolCallId": "item-mcp",
+    "title": "team-docs: search__issues",
+    "status": "completed",
+    "rawInput": {
+      "server": "team-docs",
+      "tool": "search__issues",
+      "arguments": {
+        "query": "ACP"
+      }
+    },
+    "rawOutput": {
+      "result": {
+        "content": [],
+        "structuredContent": null,
+        "_meta": null
+      },
+      "error": null
+    },
+    "sessionUpdate": "tool_call_update"
   }
 ]
