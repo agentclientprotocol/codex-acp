@@ -735,6 +735,12 @@ export class CodexAppServerClient {
         return historyPages(threadId, "thread/turns/list", cursor => this.threadTurnsList({threadId, cursor, ...params}));
     }
 
+    threadLastItemPage(threadId: string, turnId: string | null = null, cursor: string | null = null): Promise<ThreadItemsListResponse> {
+        return withHistoryTimeout(this.threadItemsList({
+            threadId, turnId, cursor, limit: 1, sortDirection: "desc",
+        }), "thread/items/list", threadId);
+    }
+
     /**
      * The items of a thread, or of one turn, oldest first, in pages.
      *
@@ -759,23 +765,23 @@ export class CodexAppServerClient {
      */
     async *threadItemEntryPages(
         threadId: string,
-        options: {lastItemCursor?: string | null; turnId?: string; allowUnmaterialized?: boolean} = {},
+        options: {
+            lastItemCursor?: string | null;
+            turnId?: string;
+            allowUnmaterialized?: boolean;
+            observeLastPage?: ((page: ThreadItemsListResponse) => void) | undefined;
+        } = {},
     ): AsyncGenerator<ThreadItemEntry[]> {
         const turnId = options.turnId ?? null;
         const lastItemCursor = options.lastItemCursor ?? null;
         let last: ThreadItemsListResponse;
         try {
-            last = await withHistoryTimeout(this.threadItemsList({
-                threadId,
-                turnId,
-                cursor: lastItemCursor,
-                limit: 1,
-                sortDirection: "desc",
-            }), "thread/items/list", threadId);
+            last = await this.threadLastItemPage(threadId, turnId, lastItemCursor);
         } catch (error) {
             if (options.allowUnmaterialized && lastItemCursor === null && isThreadNotMaterializedError(error)) return;
             throw error;
         }
+        options.observeLastPage?.(last);
         const lastEntry = last.data[0];
         if (lastEntry === undefined) {
             if (lastItemCursor !== null) throw new Error("Codex returned no thread history item for the resume cursor");
