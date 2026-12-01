@@ -21,7 +21,8 @@ import {
     type SessionMetadata,
     type SessionMetadataWithThread,
     type RecordedSubagentEntry,
-    type UrlElicitationRequester
+    type UrlElicitationRequester,
+    withoutDuplicateReviewText,
 } from "./CodexAcpClient";
 import {
     type ApprovalHandler,
@@ -4411,7 +4412,7 @@ export class CodexAcpServer {
         const cursors = new ReplayCursors();
         // The first user message of the first page names the session.
         await this.publishThreadHistoryTitle(session, sessionState, thread, firstPage.map(entry => entry.item));
-        const entryPages = pagesStartingWith(firstPage, pages);
+        const entryPages = withoutDuplicateReviewText(pagesStartingWith(firstPage, pages));
         // Hiding the `/review` reviewer prompt is a v2-only change (user decision): v1 keeps
         // showing it, as it always has.
         const itemPages = untilSessionClose(
@@ -4908,9 +4909,11 @@ export class CodexAcpServer {
             case "imageGeneration":
                 return [renderer.render(ImageGenerationReporter.whole(item))];
             case "enteredReviewMode":
-                return [this.createReviewModeUpdate(item, true)];
-            case "exitedReviewMode":
-                return [this.createReviewModeUpdate(item, false)];
+                return [this.createReviewModeUpdate(item.id, `Entered review mode: ${item.review}`)];
+            case "exitedReviewMode": {
+                const status = item.review.trim() ? `Exited review mode: ${item.review}` : "Exited review mode.";
+                return [this.createReviewModeUpdate(item.id, status)];
+            }
             case "contextCompaction":
                 return [clientSupportsCompaction(this.clientCapabilities)
                     ? createCompactionUpdate(item.id, "completed")
@@ -4960,18 +4963,15 @@ export class CodexAcpServer {
         return parts.map((text) => createAgentTextThoughtChunk(text, messageId));
     }
 
-    private createReviewModeUpdate(
-        item: ThreadItem & { type: "enteredReviewMode" | "exitedReviewMode" },
-        entered: boolean
-    ): UpdateSessionEvent {
+    private createReviewModeUpdate(id: string, status: string): UpdateSessionEvent {
         return {
             sessionUpdate: "agent_message_chunk",
             // v2 requires a replayed message to carry a stable id; use the persisted item id.
-            // v1 keeps no id here, to stay byte-identical with existing clients.
-            ...(this.protocolVersion === 2 ? {messageId: item.id} : {}),
+            // v1 clients concatenate these chunks, so separate the status from adjacent text.
+            ...(this.protocolVersion === 2 ? {messageId: id} : {}),
             content: {
                 type: "text",
-                text: `${entered ? "Entered" : "Exited"} review mode: ${item.review}`,
+                text: this.protocolVersion === 2 ? status : `${status}\n\n`,
             },
         };
     }

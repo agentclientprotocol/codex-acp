@@ -1102,8 +1102,6 @@ export class CodexEventHandler {
                 return this.flushAgentMessageText(event.item, event.threadId);
             case "plan":
                 return await this.createCompletedPlanEvent(event.item);
-            case "exitedReviewMode":
-                return this.createExitedReviewModeEvent(event.item);
             case "contextCompaction":
                 return this.supportsCompaction
                     ? this.sessionState.compactions.complete(
@@ -1119,6 +1117,7 @@ export class CodexEventHandler {
             case "userMessage":
             case "hookPrompt":
             case "enteredReviewMode":
+            case "exitedReviewMode":
                 return null;
         }
     }
@@ -1146,14 +1145,6 @@ export class CodexEventHandler {
         if (completed === null) return null;
         this.completedPlan = {itemId: item.id, text: completed.text};
         return completed.update;
-    }
-
-    private createExitedReviewModeEvent(item: ThreadItem & { type: "exitedReviewMode" }): UpdateSessionEvent | null {
-        const text = item.review.trim();
-        if (text.length === 0) {
-            return null;
-        }
-        return createAgentTextMessageChunk(text);
     }
 
     private createContextCompactedEvent(): UpdateSessionEvent {
