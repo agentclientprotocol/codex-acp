@@ -8,9 +8,10 @@ type ToolCallReport = Extract<UpdateSessionEvent, {sessionUpdate: "tool_call" | 
 /** The client appends these metadata values, so the adapter never compares them with an earlier value. */
 const OUTPUT_DELTA_META_KEYS = new Set(["terminal_output", "terminal_output_delta", "terminal_input", "mcp_output_delta"]);
 const COMPARED_FIELDS = ["title", "kind", "status", "name", "content", "locations", "rawInput", "rawOutput"] as const;
-/** The small fields that the adapter keeps for a finished tool call. */
-const FINISHED_FIELDS = new Set<string>(["title", "kind", "status", "name"]);
 const META_FIELD_PREFIX = "_meta.";
+const MCP_MARKER = "is_mcp_tool_call";
+/** The small fields that the adapter keeps for a finished tool call. */
+const FINISHED_FIELDS = new Set<string>(["title", "kind", "status", "name", META_FIELD_PREFIX + MCP_MARKER]);
 const MAX_FINISHED_TOOL_CALLS = 1024;
 
 /** A reported field as `JSON.stringify` serializes it, see `jsonSnapshot`. `undefined` when it serializes to nothing. */
@@ -22,7 +23,7 @@ type Snapshot = JsonTree | undefined;
  * ACP clients merge a `tool_call_update` into the stored tool call, and a present field replaces the stored value.
  * So an update carries only the top-level fields that changed since the last report.
  * ACP defines no merge for `_meta` keys. AIR replaces a stored `_meta` key with the key of an update,
- * so only AIR also gets `_meta` without the unchanged keys, see `compareMeta`.
+ * so AIR also gets `_meta` without the unchanged keys, see `compareMeta`.
  * The record of a tool call shrinks when the tool call reaches a terminal status.
  * A bounded set of finished tool calls keeps the small fields, so that late output chunks can be dropped
  * and a completion after a replayed start does not repeat the status.
@@ -31,11 +32,11 @@ export class ToolCallReports {
     private readonly openToolCalls = new Map<string, Map<string, Snapshot>>();
     private readonly finishedToolCalls = new Map<string, Map<string, Snapshot>>();
 
-    constructor(private readonly enforceV2Status = false) {}
+    constructor(private readonly isV2 = false) {}
 
     /**
-     * Also drop the unchanged `_meta` keys. The adapter sets it for AIR in `initialize`.
-     * Every other client gets the whole `_meta` of each report, as before the tool call contract.
+     * AIR also drops unchanged metadata keys. Every client gets the MCP marker on the first report
+     * that identifies the call, which can be its completion.
      */
     compareMeta = true;
 
@@ -67,7 +68,7 @@ export class ToolCallReports {
 
     /** v2 uses the same status rules for updates and for permission requests' tool-call subjects. */
     withLiveStatus(sessionId: string, update: ToolCallReport): ToolCallReport {
-        if (!this.enforceV2Status) return update;
+        if (!this.isV2) return update;
         const key = `${sessionId}\u0000${update.toolCallId}`;
         const final = this.finishedToolCalls.get(key);
         if (final && update.status === final.get("status")) {
@@ -155,8 +156,11 @@ export class ToolCallReports {
     ): ToolCallReport | null {
         const prepared: Record<string, unknown> = {...update};
         const meta = isRecord(update._meta) ? {...update._meta} : undefined;
-        // With `recorded`, `fields` holds only the `recorded` fields and no `_meta` key.
-        // So no other field can be unchanged, and the adapter does not snapshot it.
+        if (this.isV2 && update._meta === null) {
+            for (const name of fields.keys()) {
+                if (name.startsWith(META_FIELD_PREFIX)) fields.delete(name);
+            }
+        }
         for (const [name, value] of reportedFields(update, this.compareMeta && recorded === undefined, recorded, fields)) {
             if (sameJson(fields.get(name), value)) {
                 if (name.startsWith(META_FIELD_PREFIX)) {
@@ -228,8 +232,9 @@ function reportedFields(
         const value = record[name];
         if (value !== undefined) fields.push([name, jsonSnapshot(value, previous?.get(name))]);
     }
-    if (withMeta && isRecord(update._meta)) {
-        for (const [name, value] of Object.entries(update._meta)) {
+    if (isRecord(update._meta)) {
+        for (const name of withMeta ? Object.keys(update._meta) : [MCP_MARKER]) {
+            const value = update._meta[name];
             if (value === undefined || OUTPUT_DELTA_META_KEYS.has(name)) continue;
             const field = `${META_FIELD_PREFIX}${name}`;
             fields.push([field, jsonSnapshot(value, previous?.get(field))]);

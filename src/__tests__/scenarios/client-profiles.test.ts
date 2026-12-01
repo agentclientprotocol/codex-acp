@@ -796,6 +796,19 @@ describe("AIR", () => {
         expect(text).not.toContain("fetching page");
     });
 
+    it("identifies MCP tools first seen at completion", async () => {
+        const mcp = scenario("mcp-tool");
+        const steps = mcp.steps!.filter(step => "notify" in step && step.notify["method"] === "item/completed");
+        const messages = await runScenario({...mcp, steps}, "air");
+        const completions = messages.filter(message => message.method === "session/update")
+            .map(message => (message.params as acp.SessionNotification).update)
+            .filter(update => update.sessionUpdate === "tool_call_update");
+        expect(completions.map(({title, _meta}) => [title, _meta])).toEqual([
+            ["docs: search", {is_mcp_tool_call: true}],
+            ["docs: fail", {is_mcp_tool_call: true}],
+        ]);
+    });
+
     it("gets the MCP result and error in rawOutput = {result, error}, and no copy in content", () => {
         const ends = ["mcp-1", "mcp-2"].map(id => updates("air", "mcp-tool", id).at(-1)!);
         expect(ends.map(update => update["rawOutput"])).toEqual([

@@ -27,8 +27,8 @@ Without either contract, a subagent stays an ordinary tool call on the root sess
 ### Association updates
 
 - The adapter sends `subagent_update` on the immediate parent before any update, permission request, or elicitation that bears the child's session ID. Ancestors are announced before descendants.
-- A child keeps one session ID across assignments, idle periods, and replay.
-- `title` comes from the Codex agent path or thread name.
+- A child keeps one session ID across assignments, idle periods, and replay. When Codex identifies a spawned thread and its immediate parent in `thread/started`, the adapter can deliver child output before the parent's activity item arrives.
+- The parent's `title` for the child comes from the Codex agent path. A thread rename updates `session_info_update.title` on the child. History replay restores the child's saved conversation title, including an explicit clear when Codex reports it as `null`.
 - `description` is the role that Codex assigned to the child (`agentRole`). It is omitted when Codex reports no role. It never holds the task prompt.
 - `capabilities.cancel` is advertised only while the child's current turn can be interrupted. `session/cancel` with the child's ID interrupts that work. On v2 it skips listed [background work](background-work.md); a child terminal with its own `capabilities.cancel` can be stopped with `terminal/cancel` without interrupting the child turn. Other client-initiated requests for a child session are rejected.
 - `state` reports `running`, `requires_action`, `idle` with a `stopReason`, or `unknown` when observability is lost. A v2 Client also gets the same `state_update` on the child session. There is no terminal child state.
@@ -47,8 +47,8 @@ On a large plain rollout, live delivery can start at the current turn when its s
 
 ### Collaboration tool calls
 
-- The `spawnAgent` call is not shown. The announcement and the task message report the delegation.
-- Other collaboration calls (`wait`, `sendInput`, `closeAgent`, and so on) stay visible on the sender's session. Their `content` holds one `{ "type": "session", "sessionId": ... }` entry for each receiver that is already announced. `rawInput` still holds the Codex thread IDs.
+- The child announcement and any observed task message represent a successful `spawnAgent` that identifies its child. If Codex reports a failed or interrupted spawn, the sender's transcript shows the failed tool call, including when no child was created.
+- Other collaboration calls (`wait`, `sendInput`, `closeAgent`, and so on) stay visible on the sender's session. Their `content` holds one `{ "type": "session", "sessionId": ... }` entry for each known receiver, including the root. `rawInput` still holds the Codex thread IDs.
 - Codex can wait for any activity without naming a receiver. This call appears as **Wait for agent activity** and carries no session reference.
 
 ### Session load
@@ -65,7 +65,9 @@ A missing or incomplete child transcript adds one advisory on the root session. 
 
 Directory information is part of `subagent_update` on the immediate parent, on both ACP versions.
 
-A verified loaded-child read reports its absolute `cwd`, including a worktree directory. Known child settings changes update that value. Announcements do not reset directory fields while readback is pending. Omission preserves a retained override. `null` would explicitly restore inheritance from the immediate parent, not report an unknown directory. Readback does not block child output, and a superseded read cannot replace newer settings.
+The adapter reports an absolute `cwd` from the child's verified thread start, settings, or loaded-thread read. Settings received before the child is announced are applied before its buffered output. Relative file citations resolve in the child's known working directory and otherwise inherit the immediate parent's directory. Replay resolves citations using the directory saved with each thread.
+
+Announcements do not reset directory fields while readback is pending. Omission preserves a retained override. `null` would explicitly restore inheritance from the immediate parent, not report an unknown directory. Readback does not block child output, and a superseded read cannot replace newer settings.
 
 The adapter verifies the child's ID, parent, and loaded state before accepting readback. It does not report relative paths or infer directories from provider IDs. Codex does not expose an authoritative ACP additional-directory list for children, so the adapter omits that field. It does not copy parent roots or treat writable sandbox paths as workspace roots. `[]` would mean explicitly no additional directories, not unknown directories.
 

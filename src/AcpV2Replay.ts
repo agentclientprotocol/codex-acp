@@ -155,7 +155,13 @@ type EntityUpdate = Extract<acp.SessionUpdate, {
 export type ReplayedEntities = Map<string, {contentInitialized: boolean; compactionStatus?: acp.CompactionStatus}>;
 
 /** Initialize retained entities once per session replay, after rendering to their v2 wire types. */
-export function toV2ReplayUpdates(update: acp.SessionUpdate, entities: ReplayedEntities): acp.SessionUpdate[] {
+export function toV2ReplayUpdates(
+    incoming: acp.SessionUpdate,
+    entities: ReplayedEntities,
+    restartedToolCall = false,
+): acp.SessionUpdate[] {
+    const restart = restartedToolCall && acp.SessionUpdate.isToolCallUpdate(incoming);
+    const update = restart ? resetOmittedToolCallFields(incoming) : incoming;
     const primer = chunkPrimer(update);
     if (primer) {
         if (entities.get(entityKey(primer))?.contentInitialized) return [update];
@@ -175,13 +181,22 @@ export function toV2ReplayUpdates(update: acp.SessionUpdate, entities: ReplayedE
         : update.sessionUpdate === "compaction_update" ? update.summary : update.content;
     if (content != null) entity.contentInitialized = true;
 
-    const frames = previous ? [update] : initializeMetadata(update);
+    const frames = restart || !previous ? initializeMetadata(update) : [update];
     if (update.sessionUpdate !== "compaction_update") return frames;
     // Older v2 clients require status, including on a metadata reset or summary primer.
     const {status = entity.compactionStatus} = update;
     const current = status ?? "in_progress";
     entity.compactionStatus = current;
     return frames.map(frame => ({...frame, status: current}));
+}
+
+/** A replayed v1 tool_call starts fresh, while v2 upserts keep omitted fields. */
+function resetOmittedToolCallFields(
+    update: Extract<acp.SessionUpdate, {sessionUpdate: "tool_call_update"}>,
+): Extract<acp.SessionUpdate, {sessionUpdate: "tool_call_update"}> {
+    return {...update, name: update.name ?? null, title: update.title ?? null, kind: update.kind ?? null,
+        status: update.status ?? null, content: update.content ?? null, locations: update.locations ?? null,
+        rawInput: update.rawInput ?? null, rawOutput: update.rawOutput ?? null, capabilities: update.capabilities ?? null};
 }
 
 function initializeMetadata(update: EntityUpdate): EntityUpdate[] {

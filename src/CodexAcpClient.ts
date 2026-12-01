@@ -71,6 +71,7 @@ import {createCodexCollaborationMode} from "./CollaborationModeConfig";
 import type {ModeKind} from "./app-server/ModeKind";
 import {arePathBasenamesEqual, arePathsEqual, isAbsolutePathLike, isAbsoluteProtocolPath} from "./PathUtils";
 import {CodexSubagentSubscriptions} from "./subagents/CodexSubagentSubscriptions";
+import type {SubagentProtocol} from "./subagents/AcpSubagents";
 import {isRewindableThread} from "./SessionRewind";
 import {forkSession as runForkSession, type SessionForkDependencies} from "./SessionFork";
 import type {SessionMetadata, SessionMetadataWithThread, SessionOptionMetadata} from "./SessionMetadata";
@@ -1498,7 +1499,7 @@ export class CodexAcpClient {
         eventHandler: (result: ServerNotification) => void | Promise<void>,
         approvalHandler: ApprovalHandler,
         elicitationHandler: ElicitationHandler,
-        supportsSubagents: boolean,
+        subagentProtocol: SubagentProtocol,
         observeInteraction: (result: ServerNotification) => void | Promise<void>,
         waitForChildSession: (childThreadId: string) => Promise<string | null>,
         withUserAction?: import("./subagents/CodexSubagentSubscriptions").SubagentInteraction,
@@ -1509,7 +1510,7 @@ export class CodexAcpClient {
         };
         this.subagents.subscribe({
             rootSessionId: sessionId,
-            supportsSubagents,
+            subagentProtocol,
             dispatch,
             handleNotification: eventHandler,
             enqueueInteraction: (event) => {

@@ -1,7 +1,19 @@
 import {describe, expect, it} from "vitest";
 import {ToolCallReports} from "../ToolCallReports";
 
-describe("v2 tool-call status", () => {
+describe("v2 tool-call reports", () => {
+    it("resends the MCP marker after a metadata reset on a completed call", () => {
+        const reports = new ToolCallReports(true);
+        reports.compareMeta = false;
+        const update = {sessionUpdate: "tool_call_update", toolCallId: "mcp"} as const;
+        const marker = {...update, _meta: {is_mcp_tool_call: true}};
+        const completion = {...marker, status: "completed"} as const;
+        expect(reports.prepare("s", completion)).toEqual(completion);
+        expect(reports.prepare("s", completion)).toBeNull();
+        expect(reports.prepare("s", {...update, _meta: null})).toEqual({...update, _meta: null});
+        expect(reports.prepare("s", marker)).toEqual(marker);
+    });
+
     it("keeps a call from returning to pending or changing status after its final report", () => {
         const reports = new ToolCallReports(true);
         const update = {sessionUpdate: "tool_call_update", toolCallId: "call"} as const;
