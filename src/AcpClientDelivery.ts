@@ -25,6 +25,7 @@ export class AcpClientDelivery {
         private readonly client: AcpClientConnection,
         private readonly sessionIsClosing: (sessionId: string) => boolean = () => false,
         private readonly protocolVersion: 1 | 2 = 1,
+        private readonly assertUpdateAllowed?: () => void,
     ) {
         this.reports = new ToolCallReports(protocolVersion === 2);
         this.sendElicitationCompletion = params => client.notify(acp.methods.client.elicitation.complete, params as acp.CompleteElicitationNotification);
@@ -38,6 +39,13 @@ export class AcpClientDelivery {
     /** Returns this connection with the signature of the SDK connection. */
     asClientConnection(): AcpClientConnection {
         return this as unknown as AcpClientConnection;
+    }
+
+    /** A history preview owns its reports and child announcements until it finishes. */
+    forSessionRead(assertOpen: () => void, client = this.client): AcpClientDelivery {
+        const delivery = new AcpClientDelivery(client, undefined, this.protocolVersion, assertOpen);
+        delivery.reports.compareMeta = this.reports.compareMeta;
+        return delivery;
     }
 
     openSession(sessionId: string): void {
@@ -128,6 +136,7 @@ export class AcpClientDelivery {
     }
 
     async withSessionUpdate(params: SessionUpdateParams, send: (params: SessionUpdateParams) => Promise<void>, replay = false): Promise<void> {
+        this.assertUpdateAllowed?.();
         if (!this.canPublishSession(params.sessionId)) return;
         const update = this.reports.prepare(params.sessionId, params.update, replay);
         if (update === null) return;
