@@ -185,6 +185,44 @@ describe("ACP tool call contract", () => {
         await expect(JSON.stringify(approval, null, 2)).toMatchFileSnapshot(`data/command-approval-${name}.json`);
     });
 
+    it.each([
+        ["", []],
+        ["/bin/bash -lc 'cat first.test; cat second.test'", []],
+        ['/bin/zsh -lc "printf \'%s\\n\' \'mixed quotes\'"', [{type: "unknown", command: "printf '%s\\n' 'mixed quotes'"}]],
+        ["/bin/bash -lc 'python3 - <<\"PY\"\nprint(\"heredoc\")\nPY'", [{type: "unknown", command: "python3 - <<\"PY\"\nprint(\"heredoc\")\nPY"}]],
+        ['powershell.exe -Command "Write-Output \'hello\'"', []],
+    ] satisfies [string, CommandAction[]][])("preserves the authoritative command across start, replay and approval: %s", (commandText, commandActions) => {
+        const item = {...command, command: commandText, commandActions, status: "inProgress" as const};
+        for (const capabilities of [AIR, ZED, ClientCapabilities.from(null)]) {
+            const renderer = new AcpToolCallRenderer(capabilities);
+            for (const start of [new CommandReporter().started(item), CommandReporter.history(item)[0]!]) {
+                const reported = renderer.render(start);
+                expect(reported.rawInput).toEqual({command: commandText, cwd: item.cwd});
+                for (const started of [false, true]) {
+                    const approval = renderer.renderPermissionToolCall(CommandReporter.permission({
+                        kind: "command", threadId: "s", turnId: "t", itemId: item.id, startedAtMs: 0,
+                        environmentId: "local", cwd: item.cwd, command: commandText, commandActions: [],
+                    }, started));
+                    expect(approval.rawInput).toEqual(reported.rawInput);
+                }
+            }
+        }
+    });
+
+    it("does not substitute a parsed action for the actual command or conceal a changed approval", () => {
+        const renderer = new AcpToolCallRenderer(ClientCapabilities.from(null));
+        const commandText = "/bin/bash -lc 'printf original'";
+        const item = {...command, command: commandText, commandActions: [{type: "unknown" as const, command: "printf original"}]};
+        const start = renderer.render(new CommandReporter().started(item));
+        expect(start.rawInput).toEqual({command: commandText, cwd: item.cwd});
+        const approval = renderer.renderPermissionToolCall(CommandReporter.permission({
+            kind: "command", threadId: "s", turnId: "t", itemId: item.id, startedAtMs: 0,
+            environmentId: "local", cwd: item.cwd, command: "/bin/bash -lc 'printf changed'", commandActions: [],
+        }, true));
+        expect(approval.rawInput).toEqual({command: "/bin/bash -lc 'printf changed'", cwd: item.cwd});
+        expect(approval.rawInput).not.toEqual(start.rawInput);
+    });
+
     it.each<CommandAction>([
         {type: "read", command: "cat a.txt", name: "a.txt", path: "/w/a.txt"},
         {type: "search", command: "rg needle /w", query: "needle", path: "/w"},

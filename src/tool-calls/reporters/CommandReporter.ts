@@ -117,8 +117,8 @@ export class CommandReporter {
             ? `${network.protocol}://${network.host}`
             : undefined;
         const input = {
-            ...(params.command ? {command: stripShellPrefix(params.command)} : {}),
-            ...(params.cwd ? {cwd: params.cwd} : {}),
+            ...(params.command != null ? {command: params.command} : {}),
+            ...(params.cwd != null ? {cwd: params.cwd} : {}),
             ...(networkUrl ? {url: networkUrl} : {}),
             ...(params.additionalPermissions ? {additionalPermissions: params.additionalPermissions} : {}),
         };
@@ -149,7 +149,8 @@ export class CommandReporter {
                 // Zed uses the title as the command label, including when merging an approval into a started call.
                 title: network
                     ? `${network.protocol} network access to ${network.host}`
-                    : started ? startedCommandTitle(params, actions) : input.command ?? permissionTitle(actions),
+                    : started ? startedCommandTitle(params, actions)
+                        : params.command ? stripShellPrefix(params.command) : permissionTitle(actions),
                 locations: [...new Set([
                     ...actionPaths(actions),
                     ...permissionProfilePaths(params.additionalPermissions),
@@ -188,7 +189,7 @@ function startFacts(item: CommandItem): ToolFacts {
     const name = commandToolName(item.source);
     const action = singleAction(item.commandActions);
     return {
-        ...commandActionFacts(item.id, item.status, item.cwd, action ?? {type: "unknown", command: item.command}),
+        ...commandActionFacts(item.id, item.status, item.cwd, action ?? {type: "unknown", command: item.command}, item.command),
         ...(name === undefined ? {} : {name}),
     };
 }
@@ -199,6 +200,7 @@ function commandActionFacts(
     status: CommandExecutionStatus,
     cwd: string,
     action: CommandAction,
+    command: string,
 ): ToolFacts {
     const common = {toolCallId: id, report: "start" as const, status: toToolStatus(status)};
     switch (action.type) {
@@ -213,7 +215,8 @@ function commandActionFacts(
                 ...common,
                 kind: "execute",
                 title: stripShellPrefix(action.command),
-                input: {command: action.command, cwd},
+                // Parsed actions and stripped shell prefixes are display text, not the executed command.
+                input: {command, cwd},
                 terminal: {cwd},
             };
     }
@@ -264,7 +267,7 @@ function startedCommandTitle(params: CommandPermissionParams, actions: CommandAc
     const action = singleAction(actions) ?? (params.command ? {type: "unknown" as const, command: params.command} : undefined);
     return action === undefined
         ? "Run command"
-        : commandActionFacts(params.itemId, "inProgress", params.cwd ?? "", action).title ?? "Run command";
+        : commandActionFacts(params.itemId, "inProgress", params.cwd ?? "", action, action.command).title ?? "Run command";
 }
 
 function permissionTitle(actions: CommandAction[]): string {

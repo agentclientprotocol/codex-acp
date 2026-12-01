@@ -636,7 +636,7 @@ describe("Zed", () => {
             title: "npm test",
             status: "in_progress",
             content: [{type: "terminal", terminalId: "cmd-1"}],
-            rawInput: {command: "npm test", cwd: "/workspace"},
+            rawInput: {command: "/bin/zsh -lc 'npm test'", cwd: "/workspace"},
             _meta: {terminal_info: {cwd: "/workspace", terminal_id: "cmd-1"}},
         });
     });
