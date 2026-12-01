@@ -89,7 +89,6 @@ import type {
     ThreadGoal,
     ThreadItem,
     ThreadItemEntry,
-    ThreadItemsListResponse,
     Turn,
     TurnStatus,
     UserInput
@@ -2129,7 +2128,7 @@ export class CodexAcpServer {
             const {cursorId} = checkpoint;
             const next = anchor && cursorId !== previous ? {cursorId, anchor} : null;
             // A fresh item probe could associate a later append with the cursor we are about to publish.
-            const tip = scannedPage && await withRequestCancellation(this.probeSessionReadTip(sessionId, scannedPage), signal);
+            const tip = scannedPage && sessionReadStorageTip(scannedPage);
             await snapshot.publish(next, assertOpen);
             if (storageMetadata && tip && this.codexAcpClient === client) {
                 this.sessionReadCheckpoints.set(sessionId, {cursorId, metadata: storageMetadata, tip, title});
@@ -2159,13 +2158,10 @@ export class CodexAcpServer {
         }
     }
 
-    private async probeSessionReadTip(sessionId: string, items?: ThreadItemsListResponse): Promise<string | null> {
+    private async probeSessionReadTip(sessionId: string): Promise<string | null> {
         const client = this.codexAcpClient.appServerClient;
         try {
-            return await this.runWithProcessCheck(async () => {
-                const turns = await client.threadLastTurnPage(sessionId);
-                return sessionReadStorageTip(turns, items ?? await client.threadLastItemPage(sessionId));
-            });
+            return sessionReadStorageTip(await this.runWithProcessCheck(() => client.threadLastItemPage(sessionId)));
         } catch {
             // The probe is optional. The ordinary replay still handles storage errors.
             return null;
