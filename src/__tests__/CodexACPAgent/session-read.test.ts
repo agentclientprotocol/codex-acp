@@ -722,6 +722,30 @@ describe("_session/read", () => {
         }
     });
 
+    it.each([1, 2] as const)("invalidates the cursor when the assistant supplies an exit-only review (ACP v%i)", async version => {
+        const {appServer, read, updates} = await connectReader(version);
+        const finding = "Missing bounds check.";
+        const entries: ThreadItemEntry[] = [
+            sampleEntries[4]!,
+            {...sampleEntries[4]!, item: {type: "exitedReviewMode", id: "review-exit", review: finding}},
+        ];
+        appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread()});
+        mockPagedItems(appServer, () => entries);
+
+        const first = await read({type: "start"});
+        const {cursorId} = expectCursor(first, version);
+        const separator = version === 1 ? "\n\n" : "";
+        expect(agentTexts(first.updates)).toEqual([[sessionId, `Exited review mode: ${finding}${separator}`]]);
+
+        const boundary = updates.length;
+        entries.push(agentMessage("review-reply", finding));
+        await expect(read({type: "cursor", cursorId})).rejects.toMatchObject(invalidCursor);
+        expect(updates.slice(boundary)).toEqual([]);
+
+        const full = await read({type: "start"});
+        expect(agentTexts(full.updates)).toEqual([[sessionId, `Exited review mode.${separator}`], [sessionId, finding]]);
+    });
+
     it.each([1, 2] as const)("invalidates an earlier tool call that finished under the same ID (ACP v%i)", async version => {
         const {appServer, read, updates} = await connectReader(version);
         let command = commandExecutionItem("cmd-2");
