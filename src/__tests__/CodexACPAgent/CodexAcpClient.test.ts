@@ -4655,40 +4655,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         await expect(mockFixture.getAcpConnectionDump([])).toMatchFileSnapshot("data/context-compaction-lifecycle.json");
     });
 
-    it ('should surface exitedReviewMode item as user-visible review output', async () => {
-        const sessionId = "test-session-id";
-        const { mockFixture } = setupPromptFixture({ sessionId });
-
-        await mockFixture.getCodexAcpAgent().prompt({
-            sessionId,
-            prompt: [{ type: "text", text: "test" }],
-        });
-
-        mockFixture.clearAcpConnectionDump();
-
-        mockFixture.sendServerNotification({
-            method: "item/completed",
-            params: {
-                threadId: sessionId,
-                turnId: "turn-id",
-                completedAtMs: 0,
-                item: {
-                    type: "exitedReviewMode",
-                    id: "review-output-id",
-                    review: "No findings.",
-                },
-            },
-        });
-
-        await vi.waitFor(() => {
-            const events = mockFixture.getAcpConnectionEvents([]);
-            expect(events.length).toBeGreaterThan(0);
-        });
-
-        const [event] = mockFixture.getAcpConnectionEvents([]);
-        expect(event!.args[0].update.content.text).toBe("No findings.");
-    });
-
     it ('should accumulate rate limits from multiple notifications', async () => {
         const sessionId = "test-session-id";
         const { mockFixture, sessionState } = setupPromptFixture({ sessionId });
