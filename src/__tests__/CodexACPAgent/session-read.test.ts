@@ -563,7 +563,10 @@ describe("_session/read", () => {
         items.mockClear();
 
         expect(await read(saved)).toEqual({
-            result: {cursorId}, updates: version === 1 ? [] : [{sessionId, update: {sessionUpdate: "replay_complete"}}],
+            result: {cursorId}, updates: version === 1 ? [] : [
+                {sessionId, update: {sessionUpdate: "replay_complete"}},
+                {sessionId, update: {sessionUpdate: "session_info_update", title: "Saved thread title"}},
+            ],
         });
         expect(metadata.mock.calls).toEqual([[{threadId: sessionId}]]);
         expect(turns.mock.calls).toEqual([[{threadId: sessionId, cursor: null, limit: 1, sortDirection: "desc", itemsView: "notLoaded"}]]);
@@ -732,6 +735,39 @@ describe("_session/read", () => {
         expect(expectCursor(full, version).cursorId).not.toBe(cursorId);
         expect(full.updates.map(({update}) => update)).toContainEqual(expect.objectContaining({toolCallId: "cmd-2", status: "completed"}));
         expect(terminalOutput(full.updates)).toEqual([version === 1 ? "APPENDED OUTPUT\n" : "APPENDED OUTPUT\r\n"]);
+    });
+
+    it.each([1, 2] as const)("reads a renamed session with a saved cursor (ACP v%i)", async version => {
+        const {appServer, read} = await connectReader(version);
+        const thread = createThread({preview: "", name: "Original"});
+        const metadata = vi.spyOn(appServer, "threadRead").mockImplementation(async () => ({thread: {...thread}}));
+        if (version === 2) {
+            // The first scan publishes the old title. Its confirmation already sees the rename.
+            metadata.mockResolvedValueOnce({thread: {...thread}});
+            thread.name = "Renamed";
+        }
+        appServer.threadTurnsList = vi.fn().mockResolvedValue({data: [latestTurn], nextCursor: null, backwardsCursor: "turn"});
+        mockPagedItems(appServer, () => [agentMessage("a-1", "Answer")]);
+        const first = await read({type: "start"});
+        const {cursorId} = expectCursor(first, version);
+        expect(first.updates.map(({update}) => update)).toContainEqual({sessionUpdate: "session_info_update", title: "Original"});
+        thread.name = "Renamed";
+        const saved = {type: "cursor", cursorId} as const;
+        if (version === 1) {
+            await expect(read(saved)).rejects.toMatchObject(invalidCursor);
+        } else {
+            const renamed = await read(saved);
+            expect(renamed.result).toEqual({cursorId});
+            expect(renamed.updates.map(({update}) => update)).toEqual([
+                {sessionUpdate: "replay_complete"},
+                {sessionUpdate: "session_info_update", title: "Renamed"},
+            ]);
+            expect(await read(saved)).toEqual(renamed);
+            thread.name = null;
+            const cleared = await read(saved);
+            expect(cleared.result).toEqual({cursorId});
+            expect(cleared.updates.at(-1)?.update).toEqual({sessionUpdate: "session_info_update", title: null});
+        }
     });
 
     it("rejects a fork cursor and a read cursor from another session", async () => {

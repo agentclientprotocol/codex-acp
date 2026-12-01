@@ -86,6 +86,12 @@ the response arrives. If a cursor request succeeds with `cursorId`, append the n
 to the saved transcript and save the returned ID. Updates can include additions to
 recorded child sessions. A quiet poll returns the same ID.
 
+On v2 the root title is current session info. A rename keeps the history cursor and
+delivers the current title in `session_info_update` after `replay_complete`. Apply
+this update even when the response returns the same cursor. A quiet poll repeats the
+title so a client can retry after losing a response. On v1 the replayed title
+is part of the transcript, so a rename can invalidate its cursor.
+
 Earlier adapters can ignore `replayFrom` and return `{}` after a full replay. If a request
 with a saved cursor returns `{}`, replace the transcript with the full replay and clear
 the saved cursor. A cursor-aware adapter either succeeds with `cursorId` or returns an

@@ -25,7 +25,7 @@ type Stream = {
     prefixMatches: boolean;
 };
 
-/** A checkpoint names the rendered prefix of each session, including its v2 post-replay metadata. */
+/** A checkpoint names each session's rendered prefix. The v2 root title is current session info. */
 export class SessionReadSnapshot {
     readonly storage = new SessionReadStorageObservation();
     private readonly previous: Cursor | null;
@@ -55,6 +55,10 @@ export class SessionReadSnapshot {
             this.streams.set(frame.sessionId, stream);
         }
         const {saved} = stream;
+        if (stream.ended && frame.sessionId === this.sessionId && frame.update.sessionUpdate === "session_info_update") {
+            if (this.collect) this.outgoing.push({frame, send});
+            return Promise.resolve();
+        }
         const boundary = frame.update.sessionUpdate === "replay_complete";
         if (boundary) {
             stream.ended = true;
