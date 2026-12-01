@@ -813,12 +813,7 @@ export class CodexAcpClient {
             // A legacy store reads the whole history in one request.
             const legacy = (await this.codexClient.threadReadWithHistory(response.thread.id)).thread;
             thread = {...legacy, turns: []};
-            history = oneItemPage(legacy.turns.flatMap(turn => turn.items.map(item => ({
-                turnId: turn.id,
-                item,
-                startedAtMs: null,
-                completedAtMs: null,
-            }))));
+            history = legacyHistoryEntries(legacy.turns);
         }
         const codexModels = await this.fetchAvailableModels();
         const currentModelId = this.createModelId(codexModels, response.model, response.reasoningEffort).toString();
@@ -856,12 +851,7 @@ export class CodexAcpClient {
         try {
             const legacy = (await this.codexClient.threadReadWithHistory(metadata.id)).thread;
             const thread: Thread = {...legacy, turns: []};
-            const history = oneItemPage(legacy.turns.flatMap(turn => turn.items.map(item => ({
-                turnId: turn.id,
-                item,
-                startedAtMs: null,
-                completedAtMs: null,
-            }))));
+            const history = legacyHistoryEntries(legacy.turns);
             return {thread, history};
         } catch (error) {
             if (!isThreadNotMaterializedError(error)) throw error;
@@ -878,7 +868,7 @@ export class CodexAcpClient {
         if (metadata.thread.historyMode === "legacy") {
             const legacy = await this.codexClient.threadRead({threadId: sessionId, includeTurns: true});
             const turn = legacy.thread.turns[index];
-            return turn ? oneItemPage(turn.items) : null;
+            return turn ? turnItemsForReplay(legacyHistoryEntries([turn])) : null;
         }
         let first = 0;
         const pages = this.codexClient.threadTurnPages({
@@ -889,7 +879,7 @@ export class CodexAcpClient {
         });
         for await (const page of pages) {
             const turn = page[index - first];
-            if (turn) return this.codexClient.threadItemPages(sessionId, {turnId: turn.id});
+            if (turn) return turnItemsForReplay(this.codexClient.threadItemEntryPages(sessionId, {turnId: turn.id}));
             first += page.length;
         }
         return null;
@@ -925,9 +915,9 @@ export class CodexAcpClient {
         if (thread.id !== threadId) throw new Error("Subagent history metadata names a different thread");
         return {
             thread,
-            items: thread.historyMode === "legacy"
+            items: withoutDuplicateReviewText(thread.historyMode === "legacy"
                 ? legacySubagentItems(this.codexClient, threadId)
-                : paginatedSubagentItems(this.codexClient, threadId),
+                : paginatedSubagentItems(this.codexClient, threadId)),
         };
     }
 
@@ -2124,6 +2114,53 @@ async function* noItems<T>(): AsyncGenerator<T[]> {}
 
 async function* oneItemPage<T>(items: T[]): AsyncGenerator<T[]> {
     if (items.length > 0) yield items;
+}
+
+function legacyHistoryEntries(turns: Turn[]): AsyncIterable<ThreadItemEntry[]> {
+    return oneItemPage(turns.flatMap(turn => turn.items.map(item => ({
+        item, turnId: turn.id, startedAtMs: null, completedAtMs: null,
+    }))));
+}
+
+/** Codex writes the assistant result immediately after the review exit, sometimes on the next page. Older rollouts have only the exit. */
+export async function* withoutDuplicateReviewText<T extends ThreadItemEntry | RecordedSubagentEntry>(
+    pages: AsyncIterable<T[]>,
+): AsyncGenerator<T[]> {
+    let pending: {
+        entry: T;
+        turnId: string | undefined;
+        item: Extract<ThreadItem, {type: "exitedReviewMode"}>;
+    } | null = null;
+    for await (const page of pages) {
+        const entries: T[] = [];
+        for (const entry of page) {
+            if (pending !== null) {
+                const paired = "item" in entry && entry.turnId === pending.turnId
+                    && entry.item.type === "agentMessage" && (!("completed" in entry) || entry.completed)
+                    && replacesReviewText(pending.item.review, entry.item.text);
+                entries.push(paired ? {...pending.entry, item: {...pending.item, review: ""}} : pending.entry);
+                pending = null;
+            }
+            if ("item" in entry && entry.item.type === "exitedReviewMode" && entry.item.review.trim()) {
+                pending = {entry, turnId: entry.turnId, item: entry.item};
+            } else {
+                entries.push(entry);
+            }
+        }
+        if (entries.length > 0) yield entries;
+    }
+    if (pending !== null) yield [pending.entry];
+}
+
+function replacesReviewText(review: string, message: string): boolean {
+    const findings = review.trim();
+    const text = message.trim();
+    // Interrupted reviews pair Codex's empty-result placeholder with an assistant message explaining the interruption.
+    return text.length > 0 && (text === findings || findings === "Reviewer failed to output a response.");
+}
+
+async function* turnItemsForReplay(pages: AsyncIterable<ThreadItemEntry[]>): AsyncGenerator<ThreadItem[]> {
+    for await (const entries of withoutDuplicateReviewText(pages)) yield entries.map(entry => entry.item);
 }
 
 async function* legacySubagentItems(client: CodexAppServerClient, threadId: string): AsyncGenerator<RecordedSubagentEntry[]> {

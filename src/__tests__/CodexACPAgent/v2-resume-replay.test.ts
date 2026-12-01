@@ -158,6 +158,24 @@ const reviewReplayTurns: Thread["turns"] = [
             },
         ],
     },
+    // A reply in a later turn can independently repeat an earlier review's findings.
+    {
+        ...createTurn("completed", "legacy-review"),
+        itemsView: "full",
+        items: [{type: "exitedReviewMode", id: "legacy-exit", review: "Earlier finding."}],
+    },
+    {
+        ...createTurn("completed", "later-turn"),
+        itemsView: "full",
+        items: [
+            {type: "agentMessage", id: "later-reply", text: "Earlier finding.",
+                phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null},
+            {type: "exitedReviewMode", id: "interrupted-exit", review: "Reviewer failed to output a response."},
+            {type: "agentMessage", id: "interrupted-reply", text: "Review was interrupted. Please re-run /review and wait for it to complete.",
+                phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null},
+            {type: "exitedReviewMode", id: "last-exit", review: "Final finding."},
+        ],
+    },
 ];
 
 /**
@@ -306,8 +324,8 @@ describe('ACP v2 resume replay: review-mode ids, reviewer-prompt hiding, primers
         expectConformingV2SessionUpdates();
     });
 
-    it('gives review-mode chunks a stable messageId, hides only the minted-after reviewer prompt, and primes every replayed chunk', async () => {
-        const {connection, updates} = await connectV2Client({replayTurns: reviewReplayTurns});
+    it.each([false, true])('replays review findings with stable ids and hides the reviewer prompt (paginated: %s)', async paginated => {
+        const {connection, updates, codexMethods} = await connectV2Client({replayTurns: reviewReplayTurns, paginated});
         closeClient = () => connection.close();
 
         await connection.agent.request(acpV2.methods.agent.session.resume, {
@@ -322,6 +340,7 @@ describe('ACP v2 resume replay: review-mode ids, reviewer-prompt hiding, primers
             || update.sessionUpdate.endsWith("_thought_chunk")
             || update.sessionUpdate === "agent_thought"
         ));
+        expect(codexMethods().includes("thread/items/list")).toBe(paginated);
         await expect(dump(messages)).toMatchFileSnapshot('data/v2-resume-replay-review-and-hide.json');
         assertPrimerBeforeEveryChunk(updates);
     });
@@ -364,28 +383,6 @@ describe('ACP v2 resume replay: review-mode ids, reviewer-prompt hiding, primers
         }
     });
 
-    it('hides the reviewer prompt the same way when the history arrives one item per page', async () => {
-        const replay = async (paginated: boolean) => {
-            const {connection, updates, codexMethods} = await connectV2Client({replayTurns: reviewReplayTurns, paginated});
-            try {
-                await connection.agent.request(acpV2.methods.agent.session.resume, {
-                    sessionId,
-                    cwd,
-                    replayFrom: {type: "start"},
-                });
-                expect(codexMethods().includes("thread/items/list")).toBe(paginated);
-                return messageIdSequence(updates);
-            } finally {
-                connection.close();
-            }
-        };
-
-        const paged = await replay(true);
-        expect(paged).not.toContainEqual(["user_message_chunk", "reviewer-prompt"]);
-        expect(paged).toContainEqual(["user_message_chunk", "ordinary-prompt"]);
-        expect(paged).toEqual(await replay(false));
-    });
-
     it('keeps the reviewer prompt visible and replays the review body once on v1', async () => {
         const fixture = createCodexMockTestFixture();
         const agent = fixture.getCodexAcpAgent();
@@ -421,7 +418,10 @@ describe('ACP v2 resume replay: review-mode ids, reviewer-prompt hiding, primers
         expect(texts("agent_message_chunk")).toEqual([
             "Entered review mode: Review the diff\n\n", "Exited review mode.\n\n", "Review complete.",
             "OK",
-            "Entered review mode: Second review\n\n", "Exited review mode.\n\n", "Second review complete.",
+            "Entered review mode: Second review\n\n", "Exited review mode: All good\n\n", "Second review complete.",
+            "Exited review mode: Earlier finding.\n\n", "Earlier finding.",
+            "Exited review mode.\n\n", "Review was interrupted. Please re-run /review and wait for it to complete.",
+            "Exited review mode: Final finding.\n\n",
         ]);
     });
 });
