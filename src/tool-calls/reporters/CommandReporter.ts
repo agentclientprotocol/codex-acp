@@ -19,7 +19,8 @@ type CommandPermissionParams = CommandExecutionRequestApprovalParams & {
 type CommandItem = ThreadItem & {type: "commandExecution"};
 
 /**
- * Reports a Codex command execution. The output of a command goes out once.
+ * Reports a Codex command execution. The output of a command goes out once. When its chunks missed some of it, the
+ * whole output goes at the end as the final snapshot, which repeats what streamed.
  *
  * A shell command shows a terminal, and its end sends the exit code. A read, search or list command has no terminal.
  * AIR gets the output of a shell command as chunks, and the output of a read, search or list command in `rawOutput`

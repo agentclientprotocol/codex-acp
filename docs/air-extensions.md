@@ -278,7 +278,8 @@ The adapter keeps these Zed conventions for every client:
 
 The terminal id is the tool call id.
 
-The output of a command goes to the client once. The chunk channel follows the declaration of the client:
+The output of a command goes to the client once, except that the final snapshot of a command whose chunks missed
+some of its output repeats what streamed (see below). The chunk channel follows the declaration of the client:
 
 - A client that declares `terminal_output_delta` gets the output chunks of every command in `_meta.terminal_output_delta`.
 - Otherwise, a client that declares `terminal_output` gets output chunks in `_meta.terminal_output = {terminal_id, data}`
