@@ -151,10 +151,10 @@ export function execCommandResponse(callId: string, args: object): string {
 }
 
 /** The model calls a named function, optionally within a tool namespace. */
-export function functionCallResponse(callId: string, name: string, args: object, namespace?: string): string {
+export function functionCallResponse(callId: string, name: string, args: object, namespace?: string, encryptedArgs?: string[]): string {
     return wrap(nextId(), [
         {type: "response.output_item.done", output_index: 0, item: {type: "function_call", id: `fc_${callId}`, call_id: callId, name,
-            ...(namespace ? {namespace} : {}), arguments: JSON.stringify(args)}},
+            ...(namespace ? {namespace} : {}), ...(encryptedArgs ? {encrypted_function_args: encryptedArgs} : {}), arguments: JSON.stringify(args)}},
     ]);
 }
 

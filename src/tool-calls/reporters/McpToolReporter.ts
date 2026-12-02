@@ -11,14 +11,7 @@ export type McpToolCallItem = ThreadItem & {type: "mcpToolCall"};
  */
 export class McpToolReporter {
     static started(item: McpToolCallItem): ToolFacts {
-        return {
-            ...mcpIdentity(item),
-            report: "start",
-            kind: "execute",
-            title: `mcp.${item.server}.${item.tool}`,
-            status: toToolStatus(item.status),
-            ...resultFacts(item),
-        };
+        return {...facts(item, "start"), kind: "execute", status: toToolStatus(item.status)};
     }
 
     static permission(item: McpToolCallItem): PermissionToolFacts {
@@ -26,13 +19,7 @@ export class McpToolReporter {
     }
 
     static completed(item: McpToolCallItem): ToolFacts {
-        return {
-            toolCallId: item.id,
-            report: "update",
-            status: toTerminalToolStatus(item.status),
-            input: mcpInput(item),
-            ...resultFacts(item),
-        };
+        return {...facts(item, "update"), status: toTerminalToolStatus(item.status)};
     }
 
     /** MCP progress text, trimmed, for a client that is not AIR. The event handler sends no progress to AIR. */
@@ -41,14 +28,20 @@ export class McpToolReporter {
     }
 }
 
+function facts(item: McpToolCallItem, report: ToolFacts["report"]): ToolFacts {
+    const {server, tool, result, error} = item;
+    return {
+        ...mcpIdentity(item),
+        report,
+        title: `${server}: ${tool}`,
+        ...(result === null && error === null ? {} : {opaqueResult: {result, error}}),
+    };
+}
+
 function mcpIdentity(item: McpToolCallItem): Pick<ToolFacts, "toolCallId" | "input" | "mcp"> {
-    return {toolCallId: item.id, input: mcpInput(item), mcp: true};
-}
-
-function mcpInput(item: McpToolCallItem): Record<string, unknown> {
-    return {server: item.server, tool: item.tool, arguments: item.arguments};
-}
-
-function resultFacts(item: McpToolCallItem): Pick<ToolFacts, "opaqueResult"> {
-    return item.result === null && item.error === null ? {} : {opaqueResult: {result: item.result, error: item.error}};
+    return {
+        toolCallId: item.id,
+        mcp: true,
+        input: {server: item.server, tool: item.tool, arguments: item.arguments},
+    };
 }

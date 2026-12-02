@@ -21,14 +21,12 @@ export class FileCitationStream {
     // Length of the backtick run that opened the current code span or fence; 0 outside code.
     private codeRun = 0;
 
-    constructor(private readonly cwd: string) {}
-
     /**
      * Returns the text of `delta` that is safe to send now, with complete citations replaced by links.
      * Text that may still become a citation, or a backtick run that may continue, waits for the next delta.
      * Citations inside code spans and fences, or escaped with `\`, stay as written.
      */
-    push(delta: string): string {
+    push(delta: string, cwd: string): string {
         const text = this.pending + delta;
         let output = "";
         let index = 0;
@@ -62,7 +60,7 @@ export class FileCitationStream {
             if (citation === "partial") break;
 
             if (citation !== null) {
-                output += markdownFileLink(citation.path, this.cwd);
+                output += markdownFileLink(citation.path, cwd);
                 index = citation.end;
                 continue;
             }
@@ -88,8 +86,8 @@ export class FileCitationStream {
 /** Rewrites file citations in a complete agent message. */
 export function renderFileCitations(text: string, cwd: string): string {
     if (!text.includes(CITATION_NAME)) return text;
-    const stream = new FileCitationStream(cwd);
-    return stream.push(text) + stream.flush();
+    const stream = new FileCitationStream();
+    return stream.push(text, cwd) + stream.flush();
 }
 
 /**

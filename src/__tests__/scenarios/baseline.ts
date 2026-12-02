@@ -133,6 +133,7 @@ function withToolIdentities(messages: RecordedMessage[]): RecordedMessage[] {
  * - the MCP startup tool call id is unique, so it ends with a random id;
  * - the report that completes a dynamic tool call has the result of the tool in `content`.
  * - a command approval keeps the command visible in the title.
+ * - an MCP tool call shows its server and tool as `server: tool`.
  */
 function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMessage[] {
     const results = {...DYNAMIC_TOOL_RESULTS[scenario]};
@@ -146,6 +147,11 @@ function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMe
         const toolCallId = update["toolCallId"];
         const fixed: Json = {...update};
         if (/^mcp_startup\.[^.]+$/.test(toolCallId)) fixed["toolCallId"] = `${toolCallId}.<uuid>`;
+        const input = update["rawInput"] as {server: string; tool: string} | undefined;
+        if ((update["_meta"] as Json | undefined)?.["is_mcp_tool_call"] === true && input
+            && update["title"] === `mcp.${input.server}.${input.tool}`) {
+            fixed["title"] = `${input.server}: ${input.tool}`;
+        }
         const result = results[toolCallId];
         if (result !== undefined && update["status"] === "completed") {
             fixed["content"] = [{type: "content", content: {type: "text", text: result}}];
@@ -171,6 +177,7 @@ const MCP_COMMAND = {
  * Session config options put permissions and collaboration modes after the model options.
  * Initialize also advertises text-only append system prompts, client-set titles, and session options.
  * It no longer advertises `sessionCapabilities.subagents`, which the subagent RFD does not define for an Agent.
+ * It advertises the `sessionRead` extension in its `_meta`.
  * Only a command that equals the baseline `/mcp` command changes.
  */
 export function withFeatureChanges(messages: RecordedMessage[]): RecordedMessage[] {
@@ -182,7 +189,7 @@ export function withFeatureChanges(messages: RecordedMessage[]): RecordedMessage
             const session = capabilities?.["sessionCapabilities"] as Json | undefined;
             if (session) {
                 const {subagents: _subagents, ...kept} = session;
-                return {...message, params: {...params, agentCapabilities: {
+                return {...message, params: {...params, _meta: {...params["_meta"] as Json, sessionRead: {supported: true}}, agentCapabilities: {
                     ...capabilities, auth: {...capabilities?.["auth"] as Json, status: {}},
                     sessionCapabilities: {...kept, systemPrompt: {}, title: {}, options: {}},
                 }}};

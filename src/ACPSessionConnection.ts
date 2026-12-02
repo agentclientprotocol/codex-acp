@@ -12,6 +12,7 @@ import {elicitationSessionId, toV1CreateElicitationResponse, toV2CreateElicitati
 import {AcpV2ForegroundState} from "./AcpV2ForegroundState";
 import {AcpV2SessionInfo, type SessionInfoFields, type SessionMetadataPatch} from "./AcpV2SessionInfo";
 import {type AcpClientDelivery, clientNotificationSessionId, clientRequestSessionId} from "./AcpClientDelivery";
+import type {SessionReadCapture} from "./SessionReadSnapshot";
 
 /** Runtime item that waits for a permission whose client-visible tool call has a different ID. */
 export type PermissionRequestOptions = acp.SendRequestOptions & {blockedItemId?: string};
@@ -35,9 +36,13 @@ export class AcpV2Connection {
     private sendElicitationCompletion: (params: unknown) => Promise<void>;
     readonly replay: AcpV2Replay;
 
-    constructor(private readonly transportClient: AcpV2ClientConnection) {
+    constructor(private readonly transportClient: AcpV2ClientConnection, assertReplayOpen?: () => void, capture?: SessionReadCapture) {
         const client = transportClient;
-        this.replay = new AcpV2Replay(params => client.notify(acpV2.methods.client.session.update, params));
+        this.replay = new AcpV2Replay(async params => {
+            assertReplayOpen?.();
+            const send = (frame: unknown) => client.notify(acpV2.methods.client.session.update, frame as acpV2.UpdateSessionNotification);
+            await (capture ? capture(params, send) : send(params));
+        });
         this.sendElicitationCompletion = params => client.notify(acpV2.methods.client.elicitation.complete, params as acpV2.CompleteElicitationNotification);
         this.client = {
             notify: (method: string, params?: unknown) => {
@@ -73,6 +78,15 @@ export class AcpV2Connection {
             acpV2.methods.client.elicitation.complete, params as acpV2.CompleteElicitationNotification,
         ));
         this.sendElicitationCompletion = params => delivery.notify(acp.methods.client.elicitation.complete, params);
+    }
+
+    /** A preview has its own replay envelope and v2 presentation state on the same wire. */
+    forSessionRead(delivery: AcpClientDelivery, assertOpen: () => void, capture?: SessionReadCapture): AcpClientDelivery {
+        const connection = new AcpV2Connection(this.transportClient, assertOpen, capture);
+        const scopedDelivery = delivery.forSessionRead(assertOpen, connection.extensionOnlyV1View());
+        connection.registerView(scopedDelivery.asClientConnection());
+        connection.setClientDelivery(scopedDelivery);
+        return scopedDelivery;
     }
 
     /** Identifies foreground interactions; background requests do not affect session state. */
@@ -263,8 +277,9 @@ export class AcpV2Connection {
 
     async replaySessionUpdate(sessionId: string, update: AcpSessionUpdate, entities: ReplayedEntities): Promise<void> {
         const send = async (params: {sessionId: string; update: AcpSessionUpdate}) => {
+            const restartedToolCall = params.update.sessionUpdate === "tool_call";
             for (const rendered of toV2SessionUpdates(params.update)) {
-                for (const replayed of toV2ReplayUpdates(rendered, entities)) {
+                for (const replayed of toV2ReplayUpdates(rendered, entities, restartedToolCall)) {
                     await this.client.notify(acpV2.methods.client.session.update, {sessionId: params.sessionId, update: replayed});
                 }
             }

@@ -59,6 +59,47 @@
     }
   },
   {
+    "sessionId": "thread-1:subagent:worker",
+    "update": {
+      "messageId": "reply:to:thread-1",
+      "senderSessionId": "thread-1:subagent:worker",
+      "recipientSessionId": "thread-1",
+      "content": [
+        {
+          "text": "Found the cause",
+          "type": "text"
+        }
+      ],
+      "sessionUpdate": "session_message"
+    }
+  },
+  {
+    "sessionId": "thread-1:subagent:worker",
+    "update": {
+      "toolCallId": "reply",
+      "title": "sendMessage",
+      "status": "completed",
+      "content": [
+        {
+          "sessionId": "thread-1",
+          "type": "session"
+        }
+      ],
+      "rawInput": {
+        "prompt": "Found the cause",
+        "senderThreadId": "worker",
+        "receiverThreadIds": [
+          "thread-1"
+        ],
+        "agentsStates": {},
+        "model": null,
+        "reasoningEffort": null,
+        "status": "completed"
+      },
+      "sessionUpdate": "tool_call_update"
+    }
+  },
+  {
     "sessionId": "thread-1",
     "update": {
       "toolCallId": "send",

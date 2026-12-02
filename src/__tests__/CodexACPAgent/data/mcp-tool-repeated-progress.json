@@ -7,7 +7,7 @@
         "sessionUpdate": "tool_call",
         "toolCallId": "call-id",
         "kind": "execute",
-        "title": "mcp.server-name.tool-name",
+        "title": "server-name: tool-name",
         "status": "in_progress",
         "rawInput": {
           "server": "server-name",

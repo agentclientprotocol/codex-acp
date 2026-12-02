@@ -2,6 +2,7 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import type {AcpClientConnection, UpdateSessionEvent} from "./ACPSessionConnection";
 import {LastReportedEntity} from "./SessionCursors";
 import {ToolCallReports} from "./ToolCallReports";
+import type {SessionReadCapture} from "./SessionReadSnapshot";
 
 type SessionUpdateParams = {sessionId: string; update: UpdateSessionEvent};
 
@@ -25,6 +26,8 @@ export class AcpClientDelivery {
         private readonly client: AcpClientConnection,
         private readonly sessionIsClosing: (sessionId: string) => boolean = () => false,
         private readonly protocolVersion: 1 | 2 = 1,
+        private readonly assertUpdateAllowed?: () => void,
+        private readonly captureReadUpdate?: SessionReadCapture,
     ) {
         this.reports = new ToolCallReports(protocolVersion === 2);
         this.sendElicitationCompletion = params => client.notify(acp.methods.client.elicitation.complete, params as acp.CompleteElicitationNotification);
@@ -38,6 +41,13 @@ export class AcpClientDelivery {
     /** Returns this connection with the signature of the SDK connection. */
     asClientConnection(): AcpClientConnection {
         return this as unknown as AcpClientConnection;
+    }
+
+    /** A history preview owns its reports and child announcements until it finishes. */
+    forSessionRead(assertOpen: () => void, client = this.client, capture?: SessionReadCapture): AcpClientDelivery {
+        const delivery = new AcpClientDelivery(client, undefined, this.protocolVersion, assertOpen, capture);
+        delivery.reports.compareMeta = this.reports.compareMeta;
+        return delivery;
     }
 
     openSession(sessionId: string): void {
@@ -111,7 +121,10 @@ export class AcpClientDelivery {
 
     notify(method: string, params?: unknown): Promise<void> {
         if (method === acp.methods.client.session.update && isSessionUpdateParams(params)) {
-            return this.withSessionUpdate(params, prepared => this.client.notify(method, prepared));
+            const send = (prepared: unknown) => this.client.notify(method, prepared as acp.SessionNotification);
+            return this.withSessionUpdate(params, prepared => this.captureReadUpdate
+                ? this.captureReadUpdate(prepared, send)
+                : send(prepared));
         }
         return this.sendNotification(method, params);
     }
@@ -128,11 +141,14 @@ export class AcpClientDelivery {
     }
 
     async withSessionUpdate(params: SessionUpdateParams, send: (params: SessionUpdateParams) => Promise<void>, replay = false): Promise<void> {
+        this.assertUpdateAllowed?.();
         if (!this.canPublishSession(params.sessionId)) return;
         const update = this.reports.prepare(params.sessionId, params.update, replay);
         if (update === null) return;
         await send({...params, update});
         this.entities.sending(params.sessionId, update);
+        // During a v2 replay `send` resolves while the update is still held back.
+        this.reports.sent(params.sessionId, update);
         // A fresh announcement reopens a child view after its parent is resumed.
         if (update.sessionUpdate === "subagent_update") this.openSession(update.sessionId);
         if (update.sessionUpdate === "subagent_spawned") this.openSession(update.subagentSessionId);

@@ -1,7 +1,19 @@
 import {describe, expect, it} from "vitest";
 import {ToolCallReports} from "../ToolCallReports";
 
-describe("v2 tool-call status", () => {
+describe("v2 tool-call reports", () => {
+    it("resends the MCP marker after a metadata reset on a completed call", () => {
+        const reports = new ToolCallReports(true);
+        reports.compareMeta = false;
+        const update = {sessionUpdate: "tool_call_update", toolCallId: "mcp"} as const;
+        const marker = {...update, _meta: {is_mcp_tool_call: true}};
+        const completion = {...marker, status: "completed"} as const;
+        expect(reports.prepare("s", completion)).toEqual(completion);
+        expect(reports.prepare("s", completion)).toBeNull();
+        expect(reports.prepare("s", {...update, _meta: null})).toEqual({...update, _meta: null});
+        expect(reports.prepare("s", marker)).toEqual(marker);
+    });
+
     it("keeps a call from returning to pending or changing status after its final report", () => {
         const reports = new ToolCallReports(true);
         const update = {sessionUpdate: "tool_call_update", toolCallId: "call"} as const;
@@ -188,6 +200,37 @@ describe("ToolCallReports turn end", () => {
 
         expect(repeat("ended")).toEqual({sessionUpdate: "tool_call_update", toolCallId: "tool-1", title: "Run"});
         expect(repeat("other")).toBeNull();
+    });
+});
+
+describe("ToolCallReports sent reports", () => {
+    const start = {sessionUpdate: "tool_call", toolCallId: "tool-1", title: "Run", status: "in_progress"} as const;
+    const finish = {sessionUpdate: "tool_call_update", toolCallId: "tool-1", status: "completed"} as const;
+
+    it("resolves a waiter when the report of the tool call is sent on its session", async () => {
+        const reports = new ToolCallReports();
+        const waiting = reports.whenSent("s", "tool-1", AbortSignal.timeout(1000));
+        reports.sent("other", start);
+        reports.sent("s", {...start, toolCallId: "tool-2"});
+        await expect(Promise.race([waiting, Promise.resolve("waiting")])).resolves.toBe("waiting");
+
+        reports.sent("s", start);
+
+        await expect(waiting).resolves.toBe(true);
+        await expect(reports.whenSent("s", "tool-1", AbortSignal.abort())).resolves.toBe(true);
+    });
+
+    it.each([
+        ["never sent", (_reports: ToolCallReports) => {}],
+        ["finished", (reports: ToolCallReports) => { reports.sent("s", start); reports.sent("s", finish); }],
+        ["released at the turn end", (reports: ToolCallReports) => { reports.sent("s", start); reports.releaseOpen("s"); }],
+    ])("resolves false at the abort for a tool call that was %s", async (_name, arrange) => {
+        const reports = new ToolCallReports();
+        arrange(reports);
+        const abort = new AbortController();
+        const waiting = reports.whenSent("s", "tool-1", abort.signal);
+        abort.abort();
+        await expect(waiting).resolves.toBe(false);
     });
 });
 

@@ -2,6 +2,13 @@
   {
     "sessionId": "thread-1:subagent:worker",
     "update": {
+      "title": null,
+      "sessionUpdate": "session_info_update"
+    }
+  },
+  {
+    "sessionId": "thread-1:subagent:worker",
+    "update": {
       "toolCallId": "command",
       "title": "sleep 12",
       "name": "exec_command",

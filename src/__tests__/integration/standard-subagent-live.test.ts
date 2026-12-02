@@ -11,12 +11,24 @@ import {removeDirectoryWithRetry, writeCodexHomeConfig} from "../acp-test-utils"
 import {describeIntegration, INTEGRATION_MODEL_ID} from "./integration-fixture";
 import {functionCallResponse, startMockResponsesServer, textResponse} from "./mock-responses-server";
 
+function sessionMessages(entries: Array<{sessionId: string; update: acp.SessionUpdate | acpV2.SessionUpdate}>) {
+    const messages = new Map<string, (acp.SessionMessage | acpV2.SessionMessage) & {owner: string}>();
+    for (const {sessionId: owner, update} of entries) {
+        if (update.sessionUpdate !== "session_message" || typeof update.messageId !== "string") continue;
+        const id = `${owner}/${update.messageId}`;
+        if (update.recipientSessionId !== undefined) expect(messages.has(id)).toBe(false);
+        messages.set(id, {...messages.get(id), owner, ...update, messageId: update.messageId});
+    }
+    return [...messages.values()];
+}
+
 describeIntegration("integration: live standard subagents", () => {
     it.each(([1, 2] as const).flatMap(version =>
-        (["complete", "cancel", "child-cancel", "close", "terminal"] as const).map(ending => ({version, ending})),
+        (["complete", "cancel", "child-cancel", "close", "terminal", "exchange"] as const).map(ending => ({version, ending})),
     ))("keeps live child delivery and ownership through ACP v$version reattachment ($ending)", async ({version, ending}) => {
         const mock = await startMockResponsesServer();
         let delegated = false;
+        let waiting = false;
         let childRequested = false;
         let childEffort: string | undefined;
         let releaseChild!: () => void;
@@ -39,8 +51,13 @@ describeIntegration("integration: live standard subagents", () => {
             if ((request as {model?: string}).model === INTEGRATION_MODEL_ID.model && !delegated) {
                 delegated = true;
                 return functionCallResponse("delegate-once", "spawn_agent", {
-                    message: "Reply with CHILD_RESULT", task_name: "worker", fork_turns: "none",
-                }, "collaboration");
+                    message: ending === "exchange" && version === 1 ? "opaque-test-body" : "Reply with CHILD_RESULT",
+                    task_name: "worker", fork_turns: "none",
+                }, "collaboration", ending === "exchange" && version === 2 ? [] : undefined);
+            }
+            if (ending === "exchange" && name !== "/root/worker" && mock.promptRequests.includes(request) && !waiting) {
+                waiting = true;
+                return functionCallResponse("wait-once", "wait_agent", {timeout_ms: 30_000}, "collaboration");
             }
             return textResponse("CHILD_RESULT");
         });
@@ -94,6 +111,38 @@ describeIntegration("integration: live standard subagents", () => {
                 expect(updates.some(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "subagent_update")).toBe(true);
             }, {timeout: 15_000});
             const childId = updates.find(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "subagent_update")!.update.sessionId;
+            if (ending === "exchange") {
+                await vi.waitFor(() => expect(updates.some(entry => entry.update.title === "Wait for agent activity"), stderr).toBe(true));
+                releaseChild();
+                await prompt;
+                await vi.waitFor(() => expect(updates.some(entry => entry.sessionId === sessionId
+                    && entry.update.sessionUpdate === "agent_message_chunk" && entry.update.content.text === "CHILD_RESULT"), stderr).toBe(true),
+                {timeout: 15_000});
+                const live = sessionMessages(updates);
+                expect(live).toHaveLength(3);
+                const sent = live.find(m => m.owner === sessionId && m.recipientSessionId === childId)!;
+                const received = live.find(m => m.owner === childId)!;
+                expect(sent.senderSessionId).toBe(sessionId);
+                expect(received).toMatchObject({senderSessionId: sessionId, recipientSessionId: childId, senderMessageId: sent.messageId});
+                expect(sent.recipientMessageId).toBe(received.messageId);
+                const task = version === 2 ? [{type: "text", text: "Reply with CHILD_RESULT"}] : undefined;
+                expect(sent.content).toEqual(task);
+                expect(received.content).toEqual(task);
+                expect(live).toContainEqual(expect.objectContaining({owner: sessionId, senderSessionId: childId, recipientSessionId: sessionId,
+                    content: [{type: "text", text: "CHILD_RESULT"}]}));
+                expect(JSON.stringify(updates)).not.toContain("opaque-test-body");
+                const checkReplay = async () => {
+                    const boundary = updates.length;
+                    await request(version === 1 ? "session/load" : "session/resume", {
+                        sessionId, cwd, mcpServers: [], ...(version === 2 ? {replayFrom: {type: "start"}} : {}),
+                    });
+                    expect(sessionMessages(updates.slice(boundary))).toEqual(live);
+                };
+                await checkReplay();
+                await request("session/close", {sessionId});
+                await checkReplay();
+                return;
+            }
             const associationState = (entry: typeof updates[number]) =>
                 entry.sessionId === sessionId && entry.update.sessionUpdate === "subagent_update"
                 && entry.update.sessionId === childId ? entry.update.state : undefined;
@@ -210,6 +259,17 @@ describeIntegration("integration: live standard subagents", () => {
                         expect(replay.some(entry => state(entry)?.stopReason === "end_turn")).toBe(false);
                     }
                 });
+            }
+            if (ending === "child-cancel") {
+                const received = updates.find(entry => entry.sessionId === childId && entry.update.sessionUpdate === "session_message"
+                    && entry.update.recipientSessionId === childId);
+                expect(received?.update.senderSessionId).toBe(sessionId);
+                await request("session/close", {sessionId});
+                const replayStart = updates.length;
+                await load(sessionId);
+                expect(sessionMessages(updates.slice(replayStart))).toContainEqual(expect.objectContaining({
+                    owner: childId, senderSessionId: sessionId, recipientSessionId: childId, messageId: received!.update.messageId,
+                }));
             }
             expect(updates.some(entry => ["subagent_spawned", "subagent_state_update", "_subagent_update"].includes(entry.update.sessionUpdate))).toBe(false);
             expect(mock.unexpectedRequests).toBe(0);

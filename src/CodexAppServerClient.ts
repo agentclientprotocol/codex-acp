@@ -1,6 +1,7 @@
 import {type MessageConnection, RequestType} from "vscode-jsonrpc/node";
 import {AppServerConnectionLostError, ConnectionLoss} from "./app-server-recovery/ConnectionLoss";
 import {explainCodexError} from "./CodexErrorExplanations";
+import {isThreadNotMaterializedError} from "./CodexThreadErrors";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
 import {McpOauthCompletions} from "./mcp/McpOauthCompletions";
 import {McpStartupTracker} from "./mcp/McpStartupTracker";
@@ -734,6 +735,12 @@ export class CodexAppServerClient {
         return historyPages(threadId, "thread/turns/list", cursor => this.threadTurnsList({threadId, cursor, ...params}));
     }
 
+    threadLastItemPage(threadId: string, turnId: string | null = null, cursor: string | null = null): Promise<ThreadItemsListResponse> {
+        return withHistoryTimeout(this.threadItemsList({
+            threadId, turnId, cursor, limit: 1, sortDirection: "desc",
+        }), "thread/items/list", threadId);
+    }
+
     /**
      * The items of a thread, or of one turn, oldest first, in pages.
      *
@@ -752,36 +759,51 @@ export class CodexAppServerClient {
         }
     }
 
-    /** The pages of {@link threadItemPages}, with the turn of each item. */
+    /**
+     * The pages of {@link threadItemPages}, with the turn of each item.
+     * `allowUnmaterialized` permits an empty result when the initial probe finds no rollout yet.
+     */
     async *threadItemEntryPages(
         threadId: string,
-        options: {lastItemCursor?: string | null; turnId?: string} = {},
+        options: {
+            lastItemCursor?: string | null;
+            turnId?: string;
+            allowUnmaterialized?: boolean;
+            observeLastPage?: ((page: ThreadItemsListResponse) => void) | undefined;
+        } = {},
     ): AsyncGenerator<ThreadItemEntry[]> {
         const turnId = options.turnId ?? null;
-        const last = await withHistoryTimeout(this.threadItemsList({
-            threadId,
-            turnId,
-            cursor: options.lastItemCursor ?? null,
-            limit: 1,
-            sortDirection: "desc",
-        }), "thread/items/list", threadId);
-        const lastItemId = last.data[0]?.item.id;
-        if (lastItemId === undefined) return;
+        const lastItemCursor = options.lastItemCursor ?? null;
+        let last: ThreadItemsListResponse;
+        try {
+            last = await this.threadLastItemPage(threadId, turnId, lastItemCursor);
+        } catch (error) {
+            if (options.allowUnmaterialized && lastItemCursor === null && isThreadNotMaterializedError(error)) return;
+            throw error;
+        }
+        options.observeLastPage?.(last);
+        const lastEntry = last.data[0];
+        if (lastEntry === undefined) {
+            if (lastItemCursor !== null) throw new Error("Codex returned no thread history item for the resume cursor");
+            return;
+        }
+        const isLastItem = (entry: ThreadItemEntry) => entry.turnId === lastEntry.turnId && entry.item.id === lastEntry.item.id;
         const pages = historyPages(threadId, "thread/items/list", cursor => this.threadItemsList({
             threadId,
             turnId,
             cursor,
             limit: HISTORY_PAGE_ITEMS,
             sortDirection: "asc",
-        }), page => page.some(entry => entry.item.id === lastItemId));
+        }), page => page.some(isLastItem));
         for await (const page of pages) {
-            const lastIndex = page.findIndex(entry => entry.item.id === lastItemId);
+            const lastIndex = page.findIndex(isLastItem);
             if (lastIndex >= 0) {
                 yield page.slice(0, lastIndex + 1);
                 return;
             }
             yield page;
         }
+        throw new Error("Codex thread history ended before the expected last item");
     }
 
     async threadReadWithHistory(threadId: string): Promise<ThreadReadResponse> {
