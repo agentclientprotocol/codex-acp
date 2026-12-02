@@ -274,8 +274,9 @@ export class AcpV2Connection {
 
     async replaySessionUpdate(sessionId: string, update: AcpSessionUpdate, entities: ReplayedEntities): Promise<void> {
         const send = async (params: {sessionId: string; update: AcpSessionUpdate}) => {
+            const restartedToolCall = params.update.sessionUpdate === "tool_call";
             for (const rendered of toV2SessionUpdates(params.update)) {
-                for (const replayed of toV2ReplayUpdates(rendered, entities)) {
+                for (const replayed of toV2ReplayUpdates(rendered, entities, restartedToolCall)) {
                     await this.client.notify(acpV2.methods.client.session.update, {sessionId: params.sessionId, update: replayed});
                 }
             }

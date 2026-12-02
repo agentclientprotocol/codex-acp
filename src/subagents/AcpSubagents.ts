@@ -43,10 +43,12 @@ export type StandardSubagentUpdate = Omit<acpV2.SubagentUpdate, "capabilities"> 
     capabilities?: Pick<acpV2.SubagentSessionCapabilities, "cancel">;
 };
 
+export type SubagentProtocol = "hidden" | "air" | "standard";
+
 export function subagentProtocol(
     capabilities?: ClientCapabilities | null,
     version: 1 | 2 = 1,
-): "hidden" | "air" | "standard" {
+): SubagentProtocol {
     if (version === 2) return "standard";
     const subagents = capabilities?.subagents;
     const standard = typeof subagents === "object" && subagents !== null && !Array.isArray(subagents);

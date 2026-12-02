@@ -76,6 +76,7 @@ export async function forkSession(
         skippedMcpServers,
         activePermissionProfileId: response.activePermissionProfile?.id ?? null,
         rewindable: isRewindableThread(response.thread),
+        rolloutPath: response.thread.path,
         ...permissionProfileMetadata,
         ...(instructions ? {instructions} : {}),
     };

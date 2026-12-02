@@ -1,6 +1,4 @@
-import {open, type FileHandle} from "node:fs/promises";
-import {pipeline} from "node:stream/promises";
-import * as zlib from "node:zlib";
+import {openRollout, readRollout, type CodexRollout} from "./CodexRollout";
 import {parseCollaborationMode} from "./CollaborationModeConfig";
 import type {ModeKind} from "./app-server/ModeKind";
 import type {Thread} from "./app-server/v2";
@@ -14,18 +12,7 @@ type StoredSettings = {
     serviceTier?: string | null;
 };
 
-type Rollout = {file: FileHandle; compressed: boolean};
 const MAX_CACHED_THREADS = 128;
-
-async function openRollout(path: string): Promise<Rollout> {
-    const plain = path.replace(/\.zst$/, "");
-    try {
-        return {file: await open(plain, "r"), compressed: false};
-    } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-        return {file: await open(plain + ".zst", "r"), compressed: true};
-    }
-}
 
 /** thread/read omits these settings. Read the checkpoints Codex uses on a cold resume. */
 export class StoredSessionSettings {
@@ -33,7 +20,7 @@ export class StoredSessionSettings {
 
     async read(thread: Pick<Thread, "id" | "path">): Promise<StoredSettings | null> {
         if (!thread.path || !/\.jsonl(?:\.zst)?$/.test(thread.path)) return null;
-        let rollout: Rollout | undefined;
+        let rollout: CodexRollout | undefined;
         let settings: Promise<StoredSettings | null> | undefined;
         try {
             rollout = await openRollout(thread.path);
@@ -58,7 +45,7 @@ export class StoredSessionSettings {
     }
 }
 
-async function readCheckpoints({file, compressed}: Rollout, threadId: string): Promise<StoredSettings | null> {
+async function readCheckpoints(rollout: CodexRollout, threadId: string): Promise<StoredSettings | null> {
     let ownedMode: ModeKind | null = null;
     let contextMode: ModeKind | null = null;
     let ownedTier: string | null | undefined;
@@ -97,12 +84,9 @@ async function readCheckpoints({file, compressed}: Rollout, threadId: string): P
             if (belongsToThread) ownedProfile = lastProfile;
         }
     });
-    const input = file.createReadStream();
-    const consume = async (chunks: AsyncIterable<Buffer>) => {
+    await readRollout(rollout, async chunks => {
         for await (const chunk of chunks) lines.push(chunk);
-    };
-    if (compressed) await pipeline(input, zlib.createZstdDecompress(), consume);
-    else await consume(input);
+    });
     lines.end();
     const profile = ownedProfile === undefined ? lastProfile ?? undefined : ownedProfile;
     const collaborationMode = ownedMode ?? contextMode;

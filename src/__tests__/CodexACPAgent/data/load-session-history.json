@@ -280,7 +280,7 @@
         "sessionUpdate": "tool_call",
         "toolCallId": "item-mcp-1",
         "kind": "execute",
-        "title": "mcp.github.search",
+        "title": "github: search",
         "status": "completed",
         "rawInput": {
           "server": "github",
