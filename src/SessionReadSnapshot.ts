@@ -1,6 +1,6 @@
 import {createHash, type Hash} from "node:crypto";
 import {z} from "zod";
-import type {Thread, ThreadItemEntry, ThreadItemsListResponse} from "./app-server/v2";
+import type {Thread, ThreadItem, ThreadItemEntry, ThreadItemsListResponse, ThreadTurnsListResponse} from "./app-server/v2";
 import type {CursorAnchor} from "./SessionCursors";
 import {invalidSessionReadCursor} from "./SessionRead";
 
@@ -36,6 +36,11 @@ export class SessionReadSnapshot {
 
     constructor(private readonly sessionId: string, cursorId?: string, private readonly collect = true) {
         this.previous = cursorId === undefined ? null : decodeCursor(cursorId);
+    }
+
+    /** A confirmation snapshot only checks a replay. It sends nothing and gives no checkpoint to cache. */
+    get collects(): boolean {
+        return this.collect;
     }
 
     bindScope(options: unknown): void {
@@ -116,23 +121,60 @@ export class SessionReadSnapshot {
     }
 }
 
-/** Additional evidence for reusing a rendered checkpoint while the stored root is unchanged. */
-class SessionReadStorageObservation {
+/** A native child history gives items, a standard one gives entries with an item or a turn. */
+type ChildEntry = ThreadItem | {item: ThreadItem} | {turn: unknown};
+
+/** The metadata, the newest item and the newest turn of a child in storage. */
+export type SessionReadChildProbe = {thread: Thread; items: ThreadItemsListResponse; turns: ThreadTurnsListResponse};
+
+/** Additional evidence for reusing a rendered checkpoint while the stored root and children are unchanged. */
+export class SessionReadStorageObservation {
     private newestPage: ThreadItemsListResponse | null = null;
     private lastEntry: ThreadItemEntry | undefined;
     private stable = true;
+    private readonly children = new Map<string, Promise<string | null>>();
 
     readonly observeNewestPage = (page: ThreadItemsListResponse): void => { this.newestPage = page; };
 
     async *observe(entries: AsyncIterable<ThreadItemEntry[]>): AsyncGenerator<ThreadItemEntry[]> {
         for await (const page of entries) {
             this.lastEntry = page.at(-1) ?? this.lastEntry;
-            // A child can start producing history without changing the root, even if it had no
-            // rendered stream in this snapshot. Pending items can also change behind the tip.
-            this.stable &&= !page.some(({item}) => item.type === "subAgentActivity" || item.type === "collabAgentToolCall"
-                || ("status" in item && item.status === "inProgress"));
+            this.observeItems(page.map(({item}) => item));
             yield page;
         }
+    }
+
+    /**
+     * A child can produce history without a change of the root. The replay probes each child
+     * before its first read, so a later change of the child gives a different probe.
+     */
+    async probeChild(threadId: string, probe: () => Promise<SessionReadChildProbe | null>): Promise<void> {
+        // An unstable read gives no checkpoint, so it needs no probe.
+        if (this.stable && !this.children.has(threadId)) this.children.set(threadId, probe().then(found => found && sessionReadChildTip(found)));
+        await this.children.get(threadId);
+    }
+
+    async *observeChild<T extends ChildEntry>(pages: AsyncIterable<T[]>): AsyncGenerator<T[]> {
+        for await (const page of pages) {
+            this.observeItems(page.flatMap((entry: ChildEntry) => "type" in entry ? [entry] : "item" in entry ? [entry.item] : []));
+            yield page;
+        }
+    }
+
+    /** The replay read storage that a quiet poll does not check. */
+    readUncheckedStorage(): void {
+        this.stable = false;
+    }
+
+    /** The probe of each child that the replay read, or null when a child has none. */
+    async childTips(): Promise<Array<{threadId: string; tip: string}> | null> {
+        const tips = await Promise.all([...this.children].map(async ([threadId, tip]) => ({threadId, tip: await tip})));
+        return tips.every(child => child.tip !== null) ? tips as Array<{threadId: string; tip: string}> : null;
+    }
+
+    private observeItems(items: ThreadItem[]): void {
+        // Pending items can change behind the tip.
+        this.stable &&= !items.some(item => "status" in item && item.status === "inProgress");
     }
 
     scannedNewestPage(): ThreadItemsListResponse | null {
@@ -145,6 +187,10 @@ class SessionReadStorageObservation {
 export function sessionReadStorageMetadata(thread: Thread): string | null {
     return thread.historyMode === "paginated" && thread.parentThreadId === null && !thread.ephemeral
         ? hash(canonicalJson(thread)) : null;
+}
+
+export function sessionReadChildTip(probe: SessionReadChildProbe): string {
+    return hash(canonicalJson(probe));
 }
 
 export function sessionReadStorageTip(items: ThreadItemsListResponse): string | null {
