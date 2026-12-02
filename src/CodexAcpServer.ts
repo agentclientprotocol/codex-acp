@@ -92,6 +92,7 @@ import type {
     ThreadGoal,
     ThreadItem,
     ThreadItemEntry,
+    ThreadItemsListResponse,
     Turn,
     TurnStatus,
     UserInput
@@ -2139,7 +2140,9 @@ export class CodexAcpServer {
             const checkpoint = snapshot.checkpoint();
             const storageMetadata = sessionReadStorageMetadata(thread);
             let scannedPage = anchor && storageMetadata ? snapshot.storage.scannedNewestPage() : null;
-            if (checkpoint.cursorId !== previous) {
+            // The storage check covers only the root, so a replay with child updates still gets the confirmation.
+            const rootUnchanged = () => snapshot.rendersOnlyRoot() && this.sessionReadStorageUnchanged(sessionId, storageMetadata, scannedPage, signal);
+            if (checkpoint.cursorId !== previous && !await rootUnchanged()) {
                 // The storage API pins the end item but does not pin a transaction across pages.
                 // Confirm the rendered snapshot before publishing it, in case a rewind mixed pages.
                 const confirmation = new SessionReadSnapshot(sessionId, undefined, false);
@@ -2180,6 +2183,28 @@ export class CodexAcpServer {
         } catch (error) {
             assertOpen();
             throw storedSessionError(sessionId, error, this.sessionIndex.enabled);
+        }
+    }
+
+    /**
+     * The thread metadata and the newest item are the same after the replay as before its first page.
+     * Then the pages of the replay come from one stored state, so the replay needs no confirmation.
+     */
+    private async sessionReadStorageUnchanged(
+        sessionId: string, metadata: string | null, newestPage: ThreadItemsListResponse | null, signal?: AbortSignal,
+    ): Promise<boolean> {
+        if (metadata === null || newestPage === null) return false;
+        const client = this.codexAcpClient;
+        try {
+            const [thread, newest] = await withRequestCancellation(Promise.all([
+                this.runWithProcessCheck(() => client.readSessionHistoryMetadata(sessionId)),
+                this.runWithProcessCheck(() => client.appServerClient.threadLastItemPage(sessionId)),
+            ]), signal);
+            return this.codexAcpClient === client && sessionReadStorageMetadata(thread) === metadata && isDeepStrictEqual(newest, newestPage);
+        } catch (error) {
+            if (signal?.aborted) throw error;
+            // The check is optional. The confirmation replay still handles storage errors.
+            return false;
         }
     }
 
