@@ -33,8 +33,8 @@ export class CommandReporter {
     private readonly terminalCommands = new Set<string>();
     /** Terminal commands that already streamed output. */
     private readonly streamedCommands = new Set<string>();
-    /** Commands that already sent output or stdin chunks to a client that is not AIR. */
-    private readonly standardStreamedCommands = new Set<string>();
+    /** The length of the output chunks of each command. */
+    private readonly streamedOutputLengths = new Map<string, number>();
 
     /** Resume may reannounce a live terminal without replaying its original command start. */
     observeTerminal(itemId: string): void {
@@ -51,7 +51,7 @@ export class CommandReporter {
             this.terminalCommands.delete(item.id);
         }
         this.streamedCommands.delete(item.id);
-        this.standardStreamedCommands.delete(item.id);
+        this.streamedOutputLengths.delete(item.id);
         return startFacts(item);
     }
 
@@ -63,13 +63,15 @@ export class CommandReporter {
             this.nonTerminalCommands.delete(item.id);
             this.terminalCommands.delete(item.id);
             this.streamedCommands.delete(item.id);
-            this.standardStreamedCommands.delete(item.id);
+            this.streamedOutputLengths.delete(item.id);
         }
     }
 
     /** A chunk of command output. AIR gets the output of a read, search or list command at the end. */
     outputDelta(itemId: string, delta: string): ToolFacts {
-        if (delta.length > 0) this.standardStreamedCommands.add(itemId);
+        if (delta.length > 0) {
+            this.streamedOutputLengths.set(itemId, (this.streamedOutputLengths.get(itemId) ?? 0) + delta.length);
+        }
         const standard = {commandOutput: {data: delta, terminal: this.terminalCommands.has(itemId)}};
         if (this.nonTerminalCommands.has(itemId)) return {toolCallId: itemId, report: "update", standard};
         if (delta.length > 0) this.streamedCommands.add(itemId);
@@ -87,20 +89,30 @@ export class CommandReporter {
         return {toolCallId: itemId, report: "update", terminalInput: stdin, standard};
     }
 
-    /** Pass `withName` when the completion can be the first report of the tool call. */
+    /**
+     * Pass `withName` when the completion can be the first report of the tool call.
+     *
+     * The chunks can miss output that the completed item has: Codex does not stream what a command writes before
+     * Codex starts watching its output. When the chunks are shorter than the whole output, the output did not stream,
+     * and the whole output goes with the end as the final snapshot.
+     */
     completed(item: CommandItem, withName = false): ToolFacts {
         this.nonTerminalCommands.delete(item.id);
-        const streamed = this.streamedCommands.delete(item.id);
+        const output = item.aggregatedOutput ?? "";
+        const streamedLength = this.streamedOutputLengths.get(item.id) ?? 0;
+        this.streamedOutputLengths.delete(item.id);
+        const streamedWhole = streamedLength >= output.length;
+        const streamed = this.streamedCommands.delete(item.id) && streamedWhole;
         const facts = completionFacts(item, streamed, withName);
         return {
             ...facts,
             standard: {
                 content: null,
                 commandEnd: {
-                    output: item.aggregatedOutput ?? "",
+                    output,
                     exitCode: item.exitCode,
                     terminal: this.terminalCommands.delete(item.id),
-                    streamed: this.standardStreamedCommands.delete(item.id),
+                    streamed: streamedWhole,
                 },
             },
         };
