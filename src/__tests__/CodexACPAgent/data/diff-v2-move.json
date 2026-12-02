@@ -24,17 +24,6 @@
         "type": "diff"
       }
     ],
-    "rawInput": {
-      "changes": [
-        {
-          "path": "/workspace/old-name.ts",
-          "kind": {
-            "type": "update",
-            "move_path": "/workspace/new-name.ts"
-          }
-        }
-      ]
-    },
     "sessionUpdate": "tool_call_update"
   },
   {

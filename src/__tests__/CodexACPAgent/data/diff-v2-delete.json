@@ -23,16 +23,6 @@
         "type": "diff"
       }
     ],
-    "rawInput": {
-      "changes": [
-        {
-          "path": "/workspace/deleted.ts",
-          "kind": {
-            "type": "delete"
-          }
-        }
-      ]
-    },
     "sessionUpdate": "tool_call_update"
   },
   {

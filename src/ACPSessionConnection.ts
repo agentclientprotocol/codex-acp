@@ -13,6 +13,9 @@ import {AcpV2ForegroundState} from "./AcpV2ForegroundState";
 import {AcpV2SessionInfo, type SessionInfoFields, type SessionMetadataPatch} from "./AcpV2SessionInfo";
 import {type AcpClientDelivery, clientNotificationSessionId, clientRequestSessionId} from "./AcpClientDelivery";
 
+/** Runtime item that waits for a permission whose client-visible tool call has a different ID. */
+export type PermissionRequestOptions = acp.SendRequestOptions & {blockedItemId?: string};
+
 export type AcpClientConnection = Pick<acp.AgentContext, "notify" | "request">;
 
 export type AcpV2ClientConnection = Pick<acpV2.AgentContext, "notify" | "request">;
@@ -274,16 +277,16 @@ export class AcpV2Connection {
     /** Sends permission requests without mistaking one pending request for a blocked session. */
     async requestPermission(
         request: acp.RequestPermissionRequest,
-        options?: acp.SendRequestOptions,
+        {blockedItemId, ...options}: PermissionRequestOptions = {},
     ): Promise<acp.RequestPermissionResponse> {
-        return this.withUserAction(request.sessionId, request.toolCall.toolCallId, async signal => {
+        return this.withUserAction(request.sessionId, blockedItemId ?? request.toolCall.toolCallId, async signal => {
             const response = await this.client.request(
                 acpV2.methods.client.session.requestPermission,
                 toV2RequestPermissionRequest(request),
                 {...options, ...(signal && {cancellationSignal: signal}), stopWaitingOnCancel: true},
             );
             return toV1RequestPermissionResponse(response);
-        }, options?.cancellationSignal);
+        }, options.cancellationSignal);
     }
 
     /**

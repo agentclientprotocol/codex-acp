@@ -21,7 +21,6 @@ export class ElicitationReporter {
             }
             return {
                 toolCallId: nextStandaloneToolCallId(),
-                name: isToolApproval ? "mcp_tool_call" : "mcp_elicitation",
                 kind: isToolApproval ? "execute" : "other",
                 status: "pending",
                 title: isToolApproval ? "MCP tool call approval" : "Question from MCP server",
@@ -34,7 +33,6 @@ export class ElicitationReporter {
         }
         return {
             toolCallId: `elicitation-${params.elicitationId}`,
-            name: "mcp_url_authorization",
             kind: "fetch",
             status: "pending",
             title: "MCP server requests to open a URL",

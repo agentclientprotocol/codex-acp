@@ -166,7 +166,7 @@ describe("ACP tool call contract", () => {
         for (const capabilities of [AIR, ZED, ClientCapabilities.from(null)]) {
             expect(new AcpToolCallRenderer(capabilities).renderPermissionToolCall(facts))
                 .toEqual({
-                    toolCallId: "mcp-1", name: "mcp_tool_call", kind: "execute", status: "pending",
+                    toolCallId: "mcp-1", kind: "execute", status: "pending",
                     rawInput: {server: mcp.server, tool: mcp.tool, arguments: mcp.arguments},
                     _meta: {is_mcp_tool_call: true},
                 });

@@ -268,17 +268,7 @@
               "kind": "add"
             }
           }
-        ],
-        "rawInput": {
-          "changes": [
-            {
-              "path": "/test/project/Added.txt",
-              "kind": {
-                "type": "add"
-              }
-            }
-          ]
-        }
+        ]
       }
     }
   ]
@@ -291,7 +281,6 @@
       "update": {
         "sessionUpdate": "tool_call",
         "toolCallId": "item-mcp-1",
-        "name": "mcp_tool_call",
         "kind": "execute",
         "title": "mcp.github.search",
         "status": "completed",

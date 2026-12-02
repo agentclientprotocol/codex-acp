@@ -132,7 +132,7 @@ export class CommandReporter {
         ];
         return {
             toolCallId: params.itemId,
-            name: params.kind === "writeStdin" ? "write_stdin" : name ?? "exec_command",
+            name: name ?? (params.kind === "writeStdin" ? "write_stdin" : "exec_command"),
             ...(started ? {} : {kind: "execute" as const, status: "pending" as const}),
             title: network
                 ? `${network.protocol} network access to ${network.host}`

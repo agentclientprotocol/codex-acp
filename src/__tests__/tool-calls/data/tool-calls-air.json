@@ -81,7 +81,6 @@
     {
       "sessionUpdate": "tool_call",
       "toolCallId": "mcp",
-      "name": "mcp_tool_call",
       "kind": "execute",
       "title": "mcp.docs.search",
       "status": "in_progress",

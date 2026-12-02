@@ -253,9 +253,9 @@ describe("PermissionLifecycleContext", () => {
         expect(notify).not.toHaveBeenCalled();
         expect(requests[0]?.toolCall).toMatchObject({
             toolCallId: "correlated-call",
-            name: "mcp_tool_call",
             rawInput: {server: "server", tool: "tool", arguments: {}},
         });
+        expect(requests[0]?.toolCall).not.toHaveProperty("name");
         await handler.handleElicitation(approval);
 
         expect(requests.map(request => request.toolCall.toolCallId)).toEqual([

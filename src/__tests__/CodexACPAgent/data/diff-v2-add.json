@@ -23,16 +23,6 @@
         "type": "diff"
       }
     ],
-    "rawInput": {
-      "changes": [
-        {
-          "path": "/workspace/added.ts",
-          "kind": {
-            "type": "add"
-          }
-        }
-      ]
-    },
     "sessionUpdate": "tool_call_update"
   },
   {

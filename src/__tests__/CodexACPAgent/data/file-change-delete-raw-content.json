@@ -20,17 +20,7 @@
               "kind": "delete"
             }
           }
-        ],
-        "rawInput": {
-          "changes": [
-            {
-              "path": "/test/project/RawDeleteFile.kt",
-              "kind": {
-                "type": "delete"
-              }
-            }
-          ]
-        }
+        ]
       }
     }
   ]

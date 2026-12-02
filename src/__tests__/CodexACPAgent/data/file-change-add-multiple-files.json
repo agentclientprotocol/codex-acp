@@ -29,23 +29,7 @@
               "kind": "add"
             }
           }
-        ],
-        "rawInput": {
-          "changes": [
-            {
-              "path": "/test/project/FileA.kt",
-              "kind": {
-                "type": "add"
-              }
-            },
-            {
-              "path": "/test/project/FileB.kt",
-              "kind": {
-                "type": "add"
-              }
-            }
-          ]
-        }
+        ]
       }
     }
   ]

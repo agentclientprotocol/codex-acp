@@ -23,17 +23,6 @@
         "type": "diff"
       }
     ],
-    "rawInput": {
-      "changes": [
-        {
-          "path": "/workspace/edit.ts",
-          "kind": {
-            "type": "update",
-            "move_path": null
-          }
-        }
-      ]
-    },
     "sessionUpdate": "tool_call_update"
   },
   {

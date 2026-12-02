@@ -41,8 +41,8 @@ export class McpToolReporter {
     }
 }
 
-function mcpIdentity(item: McpToolCallItem): Pick<ToolFacts, "toolCallId" | "name" | "input" | "mcp"> {
-    return {toolCallId: item.id, name: "mcp_tool_call", input: mcpInput(item), mcp: true};
+function mcpIdentity(item: McpToolCallItem): Pick<ToolFacts, "toolCallId" | "input" | "mcp"> {
+    return {toolCallId: item.id, input: mcpInput(item), mcp: true};
 }
 
 function mcpInput(item: McpToolCallItem): Record<string, unknown> {

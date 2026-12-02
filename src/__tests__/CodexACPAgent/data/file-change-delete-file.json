@@ -20,17 +20,7 @@
               "kind": "delete"
             }
           }
-        ],
-        "rawInput": {
-          "changes": [
-            {
-              "path": "/test/project/OldFile.kt",
-              "kind": {
-                "type": "delete"
-              }
-            }
-          ]
-        }
+        ]
       }
     }
   ]
