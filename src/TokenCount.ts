@@ -88,6 +88,14 @@ function sameCount(a: TokenCount, b: TokenCount): boolean {
     return TOKEN_COUNT_FIELDS.every(field => a[field] === b[field]);
 }
 
+export function addTokenCounts(a: TokenCount, b: TokenCount): TokenCount {
+    return combine(a, b, (x, y) => x + y);
+}
+
+export function subtractTokenCounts(a: TokenCount, b: TokenCount): TokenCount {
+    return combine(a, b, (x, y) => x - y);
+}
+
 /**
  * Accumulates the token usage of one prompt from Codex's `thread/tokenUsage/updated` notifications.
  *

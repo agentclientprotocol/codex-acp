@@ -43,4 +43,6 @@ title generation in a separate Codex thread. The adapter sends the generated
 title in a `session_info_update` as soon as Codex saves it, even if the main
 turn is still running. If generation or saving fails, the adapter sends the
 normalized prompt text as the fallback title. A prompt that Codex never records
-produces no title.
+produces no title. The token usage of the title turn is reported in
+`_meta.quota.model_usage` (see [AIR extensions](air-extensions.md)), not in
+`PromptResponse.usage`.

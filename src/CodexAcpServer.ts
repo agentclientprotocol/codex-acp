@@ -117,11 +117,11 @@ import {
     REASONING_EFFORT_CONFIG_ID,
 } from "./ModelConfigOption";
 import type {TokenCount} from "./TokenCount";
-import {PromptTokenUsage, toPromptUsage, ZERO_TOKEN_COUNT} from "./TokenCount";
+import {addTokenCounts, PromptTokenUsage, toPromptUsage, ZERO_TOKEN_COUNT} from "./TokenCount";
 import {CodexCommands, type PromptKind} from "./CodexCommands";
 import {SteeringQueue} from "./SteeringQueue";
 import type {TurnStartReservation} from "./TurnStartReservation";
-import type {QuotaMeta} from "./QuotaMeta";
+import type {ModelTokenCount, QuotaMeta} from "./QuotaMeta";
 import {logger} from "./Logger";
 import {settledWithin} from "./StdUtils";
 import type {ToolCallReports} from "./ToolCallReports";
@@ -243,7 +243,8 @@ import {
     toAcpAuthStatus,
 } from "./AuthStatusMeta";
 import {randomUUID} from "node:crypto";
-import {TitleGenerator} from "./TitleGenerator";
+import {TITLE_MODEL, TitleGenerator} from "./TitleGenerator";
+import {TitleTokenUsage} from "./TitleTokenUsage";
 import {PromptSuggestionGenerator, promptSuggestionsEnabled, promptSuggestionsMeta} from "./PromptSuggestionGenerator";
 import {once} from "node:events";
 import {
@@ -343,6 +344,8 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
     totalTokenUsage: TokenCount | null;
     /** The token usage of the current or last prompt, which its PromptResponse reports. */
     promptTokenUsage: PromptTokenUsage | null;
+    /** The token usage of the generated session titles, which `_meta.quota` reports beside the prompt's. */
+    titleTokenUsage: TitleTokenUsage;
     /** Whether the thread may have token usage from before this session, as a loaded, resumed or forked thread. */
     threadHasHistory: boolean;
     /** Whether the session has a turn that a replay sent or that started here: the next prompt then has a cursor before it. */
@@ -1539,6 +1542,7 @@ export class CodexAcpServer {
             lastTokenUsage: null,
             totalTokenUsage: null,
             promptTokenUsage: null,
+            titleTokenUsage: new TitleTokenUsage(),
             threadHasHistory: operation !== "new",
             hasTurn: false,
             rewindable: sessionMetadata.rewindable ?? false,
@@ -4342,6 +4346,7 @@ export class CodexAcpServer {
             lastTokenUsage: null,
             totalTokenUsage: null,
             promptTokenUsage: null,
+            titleTokenUsage: new TitleTokenUsage(),
             threadHasHistory: true,
             hasTurn: false,
             rewindable: sessionMetadata.rewindable ?? false,
@@ -4804,6 +4809,7 @@ export class CodexAcpServer {
                 }
             },
             this.sessionIndex.titleWriter(sessionId),
+            usage => this.sessions.get(sessionId)?.titleTokenUsage.add(usage),
         );
     }
 
@@ -6532,17 +6538,27 @@ export class CodexAcpServer {
         };
     }
 
-    /** `_meta.quota`: the usage of the whole prompt, the same counts as {@link buildPromptUsage}. */
+    /**
+     * `_meta.quota`: `token_count` is the usage of the whole prompt, the same counts as {@link buildPromptUsage}.
+     * `model_usage` adds the usage of the session title by its model, so its rows can total more than `token_count`.
+     */
     private buildQuotaMeta(sessionState: SessionState): { quota: QuotaMeta } {
         const promptTokenUsage = sessionState.promptTokenUsage?.usage() ?? null;
 
         // Remove the "[reasoning-level]" suffix from currentModelId if present
         const modelName = sessionState.currentModelId.replace(/\[.*?]$/, '');
 
-        // FIXME: currently all tokens are reported for the current model
-        const modelUsage = (promptTokenUsage != null)
+        // FIXME: currently all tokens of the session's thread are reported for the current model
+        const modelUsage: ModelTokenCount[] = (promptTokenUsage != null)
             ? [{ model: modelName, token_count: promptTokenUsage }]
             : [];
+        // A prompt that started no model work keeps the title usage for the next prompt.
+        const titleUsage = sessionState.promptTokenUsage === null ? null : sessionState.titleTokenUsage.report();
+        if (titleUsage !== null) {
+            const row = modelUsage.find(entry => entry.model === TITLE_MODEL);
+            if (row === undefined) modelUsage.push({model: TITLE_MODEL, token_count: titleUsage});
+            else row.token_count = addTokenCounts(row.token_count, titleUsage);
+        }
 
         return {
             quota: {
@@ -6558,6 +6574,7 @@ export class CodexAcpServer {
         const startTotal = sessionState.totalTokenUsage
             ?? (sessionState.threadHasHistory ? null : ZERO_TOKEN_COUNT);
         sessionState.promptTokenUsage = new PromptTokenUsage(startTotal);
+        sessionState.titleTokenUsage.beginPrompt();
     }
 
     private buildPromptUsage(sessionState: SessionState): acp.Usage | null {

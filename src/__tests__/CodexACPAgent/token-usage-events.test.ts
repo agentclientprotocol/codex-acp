@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { ServerNotification } from '../../app-server';
 import { createCodexMockTestFixture, createTestEventHandler, createTestSessionState, type CodexMockTestFixture } from '../acp-test-utils';
-import { PromptTokenUsage, toPromptUsage, type TokenCount } from '../../TokenCount';
+import { PromptTokenUsage, toPromptUsage, toTokenCount, type TokenCount } from '../../TokenCount';
+import { TITLE_MODEL } from '../../TitleGenerator';
+import { TitleTokenUsage } from '../../TitleTokenUsage';
 import type { TokenUsageBreakdown } from '../../app-server/v2';
 import type { SessionState } from '../../CodexAcpServer';
 import { ACPSessionConnection } from '../../ACPSessionConnection';
@@ -517,6 +519,38 @@ describe('Token Usage Events', () => {
                 });
 
                 expect(quotaOf(response)).toEqual({token_count: null, model_usage: []});
+            });
+
+            it.each([
+                {model: 'model-id', rows: (turn: TokenCount, title: TokenCount) => [
+                    {model: 'model-id', token_count: turn}, {model: TITLE_MODEL, token_count: title},
+                ]},
+                {model: TITLE_MODEL, rows: (turn: TokenCount, title: TokenCount) => [
+                    {model: TITLE_MODEL, token_count: toTokenCount(breakdown(
+                        turn.totalTokens + title.totalTokens, turn.inputTokens + title.inputTokens, 0,
+                        turn.outputTokens + title.outputTokens,
+                    ))},
+                ]},
+            ])('adds each session title of a session on $model to model_usage once, in the next prompt that starts a turn', async ({model, rows}) => {
+                const turnUsage = breakdown(1000, 800, 0, 200);
+                const firstTitle = toTokenCount(breakdown(320, 300, 0, 20));
+                const lateTitle = toTokenCount(breakdown(110, 100, 0, 10));
+                const titleTokenUsage = new TitleTokenUsage();
+                titleTokenUsage.add(firstTitle);
+                const turn = [createTokenUsageNotification(sessionId, {total: turnUsage, last: turnUsage, modelContextWindow: 128000})];
+                const prompt = setupPrompts([turn, [], []], {currentModelId: `${model}[low]`, titleTokenUsage, threadHasHistory: false});
+
+                const status = await mockFixture.getCodexAcpAgent().prompt({sessionId, prompt: [{ type: 'text', text: '/status' }]});
+                const first = await prompt();
+                titleTokenUsage.add(lateTitle);
+                const second = await prompt();
+                const third = await prompt();
+
+                expect(quotaOf(status)).toEqual({token_count: null, model_usage: []});
+                expect(quotaOf(first).token_count).toEqual(toTokenCount(turnUsage));
+                expect(quotaOf(first).model_usage).toEqual(rows(toTokenCount(turnUsage), firstTitle));
+                expect(quotaOf(second).model_usage).toEqual([{model: TITLE_MODEL, token_count: lateTitle}]);
+                expect(quotaOf(third).model_usage).toEqual([]);
             });
         });
 
