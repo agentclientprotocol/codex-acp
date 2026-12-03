@@ -800,18 +800,23 @@ export class CodexAcpServer {
             : {approvals: DENY_ALL_APPROVALS, elicitations: DENY_ALL_ELICITATIONS};
     }
 
-    private routeChildApprovals(fallback: ApprovalHandler): ApprovalHandler {
+    private routeChildApprovals(fallback: ApprovalHandler, rootSessionId: string): ApprovalHandler {
         return {
-            handleCommandExecution: params => (this.childInteractions(params.threadId)?.approvals ?? fallback).handleCommandExecution(params),
-            handleFileChange: params => (this.childInteractions(params.threadId)?.approvals ?? fallback).handleFileChange(params),
-            handlePermissionsRequest: params => (this.childInteractions(params.threadId)?.approvals ?? fallback).handlePermissionsRequest(params),
+            handleCommandExecution: params => (params.threadId === rootSessionId ? fallback
+                : this.childInteractions(params.threadId)?.approvals ?? fallback).handleCommandExecution(params),
+            handleFileChange: params => (params.threadId === rootSessionId ? fallback
+                : this.childInteractions(params.threadId)?.approvals ?? fallback).handleFileChange(params),
+            handlePermissionsRequest: params => (params.threadId === rootSessionId ? fallback
+                : this.childInteractions(params.threadId)?.approvals ?? fallback).handlePermissionsRequest(params),
         };
     }
 
-    private routeChildElicitations(fallback: ElicitationHandler): ElicitationHandler {
+    private routeChildElicitations(fallback: ElicitationHandler, rootSessionId: string): ElicitationHandler {
         return {
-            handleElicitation: params => (this.childInteractions(params.threadId)?.elicitations ?? fallback).handleElicitation(params),
-            handleUserInput: params => (this.childInteractions(params.threadId)?.elicitations ?? fallback).handleUserInput(params),
+            handleElicitation: params => (params.threadId === rootSessionId ? fallback
+                : this.childInteractions(params.threadId)?.elicitations ?? fallback).handleElicitation(params),
+            handleUserInput: params => (params.threadId === rootSessionId ? fallback
+                : this.childInteractions(params.threadId)?.elicitations ?? fallback).handleUserInput(params),
         };
     }
 
@@ -895,8 +900,14 @@ export class CodexAcpServer {
         if (!(session.subagents instanceof StandardSubagentEventRouter)) return;
         const router = session.subagents;
         const includeBackground = this.protocolVersion === 1 || this.sessionIsClosing(session.sessionId);
-        const turns = router.activeTurns(includeBackground);
-        router.cancelInteractions(includeBackground ? undefined : new Set(turns.map(turn => turn.threadId)));
+        const childIds = router.childThreadIds();
+        const independentChildren = this.codexAcpClient.retainedSubagentThreadIds(session.sessionId, childIds,
+            childIds.filter(childId => this.sessionOpenGenerations.has(childId) || this.existingSessionOpens.has(childId)),
+            childId => this.sessionOpenGenerations.has(childId) || this.existingSessionOpens.has(childId));
+        const turns = router.activeTurns(includeBackground).filter(turn =>
+            !independentChildren.has(turn.threadId));
+        if (includeBackground) router.cancelInteractionsExcept(independentChildren);
+        else router.cancelInteractions(new Set(turns.map(turn => turn.threadId)));
         let failed = false;
         await Promise.all(turns.map(async turn => {
             try {
@@ -1337,12 +1348,14 @@ export class CodexAcpServer {
     /** A concurrent load or resume can take over the fork subscription. Retry cleanup when those opens settle. */
     private async releaseFailedFork(threadId: string): Promise<void> {
         if (this.sessions.has(threadId)) return;
-        const open = this.sessionOpenGenerations.get(threadId);
-        if (open) {
-            const pending = this.existingSessionOpens.get(threadId);
-            if (pending) pending.unsubscribeGeneration = open.generation;
+        const pending = this.existingSessionOpens.get(threadId);
+        if (pending) {
+            pending.unsubscribeGeneration = this.sessionOpenGenerations.get(threadId)?.generation
+                ?? this.getSessionGeneration(threadId);
             return;
         }
+        const open = this.sessionOpenGenerations.get(threadId);
+        if (open) return;
         this.beginSessionCloseFence(threadId);
         try {
             // A dead app-server holds nothing to close.
@@ -1838,8 +1851,8 @@ export class CodexAcpServer {
                 await baselineEventHandler.handleSessionScopedNotification(event);
                 await this.trackCodexTurnCompletion(sessionState, event, baselineEventHandler);
             },
-            this.routeChildApprovals(DENY_ALL_APPROVALS),
-            this.routeChildElicitations(DENY_ALL_ELICITATIONS),
+            this.routeChildApprovals(DENY_ALL_APPROVALS, sessionId),
+            this.routeChildElicitations(DENY_ALL_ELICITATIONS, sessionId),
             this.subagentProtocol,
             () => {},
             async childThreadId => {
@@ -2577,21 +2590,38 @@ export class CodexAcpServer {
         logger.log("Closing session...", {sessionId: params.sessionId});
         if (!this.hasLocalSession(params.sessionId)) {
             if (this.readingSessions.has(params.sessionId)) this.bumpSessionGeneration(params.sessionId);
-            this.finishSessionDelivery(params.sessionId, []);
+            if (!this.codexAcpClient.hasOtherSubagentOwner(params.sessionId, params.sessionId)) {
+                this.finishSessionDelivery(params.sessionId, []);
+            }
             return {};
         }
         let closeGeneration: number | null = null;
         const sessionState = this.sessions.get(params.sessionId);
-        const childSessions = [
+        const discoveredChildSessions = [
             ...this.subagentAssociations.forRoot(params.sessionId).map(child => child.sessionId),
             ...this.codexAcpClient.subagentThreadIds(params.sessionId),
         ];
+        const reservedChildOpens = new Set(discoveredChildSessions.filter(childId =>
+            this.sessionOpenGenerations.has(childId) || this.existingSessionOpens.has(childId)));
+        const pendingChildOpens = new Set(discoveredChildSessions.filter(childId => this.existingSessionOpens.has(childId)));
+        for (const childId of reservedChildOpens) {
+            const pending = this.existingSessionOpens.get(childId);
+            if (pending) pending.unsubscribeGeneration = this.sessionOpenGenerations.get(childId)?.generation
+                ?? this.getSessionGeneration(childId);
+        }
+        const independentlyOwnedChildren = this.codexAcpClient.retainedSubagentThreadIds(params.sessionId,
+            discoveredChildSessions, reservedChildOpens,
+            childId => this.sessionOpenGenerations.has(childId) || this.existingSessionOpens.has(childId));
+        const rootHasOtherOwner = () => this.codexAcpClient.hasOtherSubagentOwner(params.sessionId, params.sessionId);
+        const childSessions = discoveredChildSessions.filter(childId => !independentlyOwnedChildren.has(childId));
         this.beginSessionCloseFence(params.sessionId);
 
         try {
             this.clientDelivery.cancelSessionRequests(params.sessionId);
             for (const child of this.subagentAssociations.forRoot(params.sessionId)) {
-                this.clientDelivery.cancelSessionRequests(child.sessionId);
+                if (!independentlyOwnedChildren.has(child.sessionId)) {
+                    this.clientDelivery.cancelSessionRequests(child.sessionId);
+                }
             }
             // Same as `session/cancel`: drop every v2 prompt still queued for this session first.
             this.cancelQueuedV2Prompts(params.sessionId);
@@ -2611,14 +2641,34 @@ export class CodexAcpServer {
             if (disconnected) {
                 disconnected.discardSessionSubscription(params.sessionId);
             } else if (this.recovery === null || this.recovery.isReady() && (!sessionState || this.recovery.sessionIsLive(sessionState))) {
-                await this.runWithProcessCheck(() => this.codexAcpClient.closeSession(params.sessionId));
+                await this.runWithProcessCheck(() => this.codexAcpClient.closeSession(params.sessionId, {
+                    acquireDescendantCloseFence: childId => {
+                        const open = this.sessionOpenGenerations.get(childId);
+                        const pending = this.existingSessionOpens.get(childId);
+                        if (open || pending) {
+                            if (pending) pending.unsubscribeGeneration = open?.generation ?? this.getSessionGeneration(childId);
+                            return {state: "retained"};
+                        }
+                        this.beginSessionCloseFence(childId);
+                        return {state: "acquired", release: () => this.endSessionCloseFence(childId)};
+                    },
+                    isDescendantOpenReserved: childId => this.sessionOpenGenerations.has(childId)
+                        || this.existingSessionOpens.has(childId),
+                }));
             } else {
                 // The thread is not loaded in a running app-server: nothing to close there, and no restart for it.
                 logger.log("Session closed without an app-server call: its app-server is gone", {sessionId: params.sessionId});
             }
             closeGeneration = this.bumpSessionGeneration(params.sessionId);
             if (sessionState) {
-                if (sessionState.subagents instanceof StandardSubagentEventRouter) await sessionState.subagents.finishOutstanding("disconnected");
+                if (sessionState.subagents instanceof StandardSubagentEventRouter) {
+                    const currentChildren = sessionState.subagents.childThreadIds();
+                    const independentChildren = this.codexAcpClient.retainedSubagentThreadIds(params.sessionId,
+                        currentChildren,
+                        currentChildren.filter(childId => this.sessionOpenGenerations.has(childId) || this.existingSessionOpens.has(childId)),
+                        childId => this.sessionOpenGenerations.has(childId) || this.existingSessionOpens.has(childId));
+                    await sessionState.subagents.finishOutstanding("disconnected", independentChildren);
+                }
                 await sessionState.asyncTasks.finishAll("stopped");
             }
             await this.reportCodexTurnState(params.sessionId, {state: "idle", stopReason: "cancelled"});
@@ -2642,12 +2692,32 @@ export class CodexAcpServer {
                     sessionState.asyncTasks.clear();
                     this.availableCommands.cancelPendingSkillsPublish(sessionState);
                 }
-                this.finishSessionDelivery(params.sessionId, [
+                const childrenToSeal = [
                     ...childSessions,
-                    ...this.subagentAssociations.forRoot(params.sessionId).map(child => child.sessionId),
-                ]);
+                    ...this.subagentAssociations.forRoot(params.sessionId).map(child => child.sessionId)
+                        .filter(childId => !independentlyOwnedChildren.has(childId)
+                            && !this.sessionOpenGenerations.has(childId)),
+                ];
+                const finalChildCandidates = [...new Set([
+                    ...childrenToSeal,
+                    ...(sessionState?.subagents instanceof StandardSubagentEventRouter
+                        ? sessionState.subagents.childThreadIds() : []),
+                ])];
+                const finalRetainedChildren = this.codexAcpClient.retainedSubagentThreadIds(params.sessionId,
+                    finalChildCandidates,
+                    finalChildCandidates.filter(childId => this.sessionOpenGenerations.has(childId) || this.existingSessionOpens.has(childId)),
+                    childId => this.sessionOpenGenerations.has(childId) || this.existingSessionOpens.has(childId));
+                if (!rootHasOtherOwner()) this.finishSessionDelivery(params.sessionId,
+                    finalChildCandidates.filter(childId => !finalRetainedChildren.has(childId)));
             }
             this.endSessionCloseFence(params.sessionId);
+            for (const childId of reservedChildOpens) {
+                const pending = this.existingSessionOpens.get(childId);
+                if (pending) pending.unsubscribeGeneration ??= this.getSessionGeneration(childId);
+                else if (!pendingChildOpens.has(childId) && !this.sessions.has(childId)) {
+                    await this.releaseFailedFork(childId);
+                }
+            }
         }
 
         return {};
@@ -5949,8 +6019,8 @@ export class CodexAcpServer {
                     }
                     await this.trackCodexTurnCompletion(sessionState, event, promptEventHandler);
                 },
-                this.routeChildApprovals(approvalHandler),
-                this.routeChildElicitations(elicitationHandler),
+                this.routeChildApprovals(approvalHandler, sessionState.sessionId),
+                this.routeChildElicitations(elicitationHandler, sessionState.sessionId),
                 this.subagentProtocol,
                 observeInteraction,
                 childThreadId => promptEventHandler.waitForNativeSubagentSession(childThreadId),

@@ -861,7 +861,7 @@ describe("CodexACPAgent - loadSession", () => {
         await expect(agent.loadSession({sessionId: "session-1", cwd: "/test/project", mcpServers: []}))
             .rejects.toThrow("History unavailable");
 
-        expect(closeSpy).toHaveBeenCalledWith("session-1");
+        expect(closeSpy).toHaveBeenCalledWith("session-1", expect.objectContaining({acquireDescendantCloseFence: expect.any(Function)}));
         expect(() => agent.getSessionState("session-1")).toThrow();
     });
 

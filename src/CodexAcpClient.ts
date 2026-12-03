@@ -170,6 +170,15 @@ const SUPPORTED_GATEWAY_PROTOCOLS: Record<acp.LlmProtocol, WireApi> = {
  * API for accessing the Codex App Server using ACP requests.
  * Converts ACP requests into corresponding app-server operations.
  */
+export type DescendantCloseReservation = {state: "acquired"; release(): void} | {state: "retained"};
+
+export type CloseSessionOptions = {
+    /** Return retained when another session owns the child or an open is already reserved. */
+    acquireDescendantCloseFence?: (threadId: string) => DescendantCloseReservation;
+    /** Treat a registered root subscription as a reservation until its session open settles. */
+    isDescendantOpenReserved?: (threadId: string) => boolean;
+};
+
 export class CodexAcpClient {
     private readonly codexClient: CodexAppServerClient;
     private readonly config: JsonObject;
@@ -184,6 +193,7 @@ export class CodexAcpClient {
     private authenticationTail = Promise.resolve();
     private pendingAccountUpdated: Promise<AccountUpdatedNotification> | null = null;
     private readonly sessionNotificationQueues = new Map<string, Promise<void>>();
+    private readonly sessionCloses = new Map<string, Promise<void>>();
     private readonly subagents: CodexSubagentSubscriptions;
     private readonly storedSessionSettings = new StoredSessionSettings();
     private skillExtraRoots: string[] = [];
@@ -942,6 +952,19 @@ export class CodexAcpClient {
 
     subagentThreadIds(rootSessionId: string): string[] { return this.subagents.childThreadIds(rootSessionId); }
 
+    retainedSubagentThreadIds(
+        rootSessionId: string,
+        candidates: Iterable<string>,
+        additionalRetained: Iterable<string> = [],
+        isRootOpenReserved?: (sessionId: string) => boolean,
+    ): Set<string> {
+        return this.subagents.retainedThreadIds(rootSessionId, candidates, additionalRetained, isRootOpenReserved);
+    }
+
+    hasOtherSubagentOwner(threadId: string, closingRootSessionId: string): boolean {
+        return this.subagents.hasOtherOwner(threadId, closingRootSessionId);
+    }
+
     readSubagentThread(threadId: string): Promise<Thread | null> { return this.subagents.readChildThread(threadId); }
 
     private liveThreadOptions(threadId: string, fallback?: LiveSessionOptions): LiveSessionOptions | undefined {
@@ -1142,15 +1165,76 @@ export class CodexAcpClient {
         }
     }
 
-    async closeSession(sessionId: string): Promise<void> {
-        const children = this.subagents.verifiedChildThreadIds(sessionId);
-        // Unsubscribe only detaches. Codex can keep the runtime and its processes alive until a later unload.
-        for (const threadId of [...children, sessionId]) {
-            await this.stopBackgroundTerminals(threadId);
+    async closeSession(
+        sessionId: string,
+        options: CloseSessionOptions = {},
+    ): Promise<void> {
+        const existing = this.sessionCloses.get(sessionId);
+        if (existing) return await existing;
+        const closing = this.closeSessionOnce(sessionId, options);
+        this.sessionCloses.set(sessionId, closing);
+        try {
+            await closing;
+        } finally {
+            if (this.sessionCloses.get(sessionId) === closing) this.sessionCloses.delete(sessionId);
         }
-        await this.codexClient.threadUnsubscribe({threadId: sessionId});
-        this.codexClient.clearThreadHandlers(sessionId);
-        this.subagents.clear(sessionId);
+    }
+
+    private async closeSessionOnce(
+        sessionId: string,
+        options: CloseSessionOptions,
+    ): Promise<void> {
+        const captured = this.subagents.capture(sessionId);
+        const rootHasOtherOwner = () => this.subagents.hasOtherOwner(sessionId, sessionId);
+        // Unsubscribe only detaches. Codex can keep the runtime and its processes alive until a later unload.
+        const preservedChildren = new Set<string>();
+        while (true) {
+            while (true) {
+                const verifiedChildren = this.subagents.verifiedChildThreadIds(sessionId);
+                const retainedChildren = this.subagents.retainedThreadIds(sessionId, verifiedChildren, preservedChildren,
+                    options.isDescendantOpenReserved);
+                const children = verifiedChildren.reverse()
+                    .filter(threadId => !retainedChildren.has(threadId));
+                if (children.length === 0) break;
+                for (const threadId of children) {
+                    if (!this.subagents.isCurrent(sessionId, captured)) return;
+                    const otherClose = this.sessionCloses.get(threadId);
+                    if (otherClose) {
+                        await otherClose;
+                        continue;
+                    }
+                    const reservation = options.acquireDescendantCloseFence?.(threadId);
+                    if (options.acquireDescendantCloseFence && reservation?.state === "retained") {
+                        preservedChildren.add(threadId);
+                        continue;
+                    }
+                    try {
+                        await this.stopBackgroundTerminals(threadId);
+                        await this.codexClient.threadUnsubscribe({threadId});
+                        if (!this.subagents.commitChildRelease(sessionId, captured, threadId)) return;
+                        if (!this.subagents.hasOtherOwner(threadId, sessionId)) this.codexClient.clearThreadHandlers(threadId);
+                    } finally {
+                        if (reservation?.state === "acquired") reservation.release();
+                    }
+                }
+            }
+            if (!rootHasOtherOwner()) await this.stopBackgroundTerminals(sessionId);
+            const currentChildren = this.subagents.verifiedChildThreadIds(sessionId);
+            const retainedChildren = this.subagents.retainedThreadIds(sessionId, currentChildren, preservedChildren,
+                options.isDescendantOpenReserved);
+            const lateFinalOwners = currentChildren.some(threadId => !retainedChildren.has(threadId));
+            if (lateFinalOwners) continue;
+            if (!this.subagents.isCurrent(sessionId, captured)) return;
+            if (!rootHasOtherOwner()) await this.codexClient.threadUnsubscribe({threadId: sessionId});
+            if (!this.subagents.isCurrent(sessionId, captured)) return;
+            const discoveredDuringRootReleaseChildren = this.subagents.verifiedChildThreadIds(sessionId);
+            const retainedDuringRootRelease = this.subagents.retainedThreadIds(sessionId,
+                discoveredDuringRootReleaseChildren, preservedChildren, options.isDescendantOpenReserved);
+            const discoveredDuringRootRelease = discoveredDuringRootReleaseChildren.some(threadId =>
+                !retainedDuringRootRelease.has(threadId));
+            if (!discoveredDuringRootRelease) break;
+        }
+        this.subagents.clearCaptured(sessionId, captured);
     }
 
     private async stopBackgroundTerminals(threadId: string): Promise<void> {
