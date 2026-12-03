@@ -23,8 +23,8 @@ function connect(version: 1 | 2) {
 }
 
 const KNOWN_MODELS = [
-    {id: "gpt-6.2-sol", name: "GPT-6.2-Sol"},
-    {id: "gpt-5.5", name: "GPT-5.5"},
+    {id: "gpt-6.2-sol", name: "6.2 Sol"},
+    {id: "gpt-5.5", name: "5.5"},
     {id: "codex-mini", name: "Codex Mini"},
 ];
 
@@ -55,11 +55,11 @@ describe.each([1, 2] as const)("_providers/models over ACP v%i", version => {
         expect(response).toEqual({
             knownModels: KNOWN_MODELS,
             knownCandidates: [
-                {id: "openai/gpt-5.5", name: "GPT-5.5", knownId: "gpt-5.5"},
-                {id: "gpt-6.2-sol", name: "GPT-6.2-Sol", knownId: "gpt-6.2-sol"},
+                {id: "openai/gpt-5.5", name: "5.5", knownId: "gpt-5.5"},
+                {id: "gpt-6.2-sol", name: "6.2 Sol", knownId: "gpt-6.2-sol"},
                 {id: "CODEX-MINI-20260101", name: "Codex Mini", knownId: "codex-mini"},
                 // The Codex record `gpt-5.5-copy` runs the model `gpt-5.5`.
-                {id: "gpt-5.5-copy", name: "GPT-5.5", knownId: "gpt-5.5"},
+                {id: "gpt-5.5-copy", name: "5.5", knownId: "gpt-5.5"},
             ],
         });
         const knownIds = response.knownModels.map((model: {id: string}) => model.id);

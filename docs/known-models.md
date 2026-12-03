@@ -38,11 +38,11 @@ AIR sends `_providers/models` after `initialize`, with no session:
 ```json
 {
   "knownModels": [
-    {"id": "gpt-6.2-sol", "name": "GPT-6.2-Sol"},
-    {"id": "gpt-5.5", "name": "GPT-5.5"}
+    {"id": "gpt-6.2-sol", "name": "6.2 Sol"},
+    {"id": "gpt-5.5", "name": "5.5"}
   ],
   "knownCandidates": [
-    {"id": "openai/gpt-5.5", "name": "GPT-5.5", "knownId": "gpt-5.5"}
+    {"id": "openai/gpt-5.5", "name": "5.5", "knownId": "gpt-5.5"}
   ]
 }
 ```
@@ -57,7 +57,7 @@ The adapter reads the Codex models from the app-server of the ACP process:
 - It sends `model/list` with no `modelProvider` and no `includeHidden`, and it follows `nextCursor` to the last page.
 - The list is the Codex `model/list` as it is. It is not narrowed to a gateway listing.
 
-In `knownModels`, `id` is the `model` of a record, and `name` is its `displayName`. Each `id` occurs once. The first
+In `knownModels`, `id` is the `model` of a record, and `name` is its `displayName` as the session `model` option shows it. Each `id` occurs once. The first
 record of an `id` gives the `name`.
 
 In `knownCandidates`:

@@ -1,5 +1,6 @@
 import type {Model} from "./app-server/v2";
 import {normalizeModelId} from "./GatewayModelDiscovery";
+import {formatModelDisplayName} from "./ModelConfigOption";
 
 /** The parameters of `_providers/models`. The adapter ignores the other fields. */
 export interface KnownModelsRequest {
@@ -31,7 +32,7 @@ export interface KnownModelsResponse {
  * the name of its entry of `knownModels`.
  */
 export function knownModelsResponse(codexModels: readonly Model[], candidates: readonly string[]): KnownModelsResponse {
-    const knownModels = distinct(codexModels.map(model => ({id: model.model, name: model.displayName})));
+    const knownModels = distinct(codexModels.map(model => ({id: model.model, name: formatModelDisplayName(model.displayName)})));
     return {
         knownModels,
         knownCandidates: distinct(candidates.flatMap((candidate): KnownCandidate[] => {
