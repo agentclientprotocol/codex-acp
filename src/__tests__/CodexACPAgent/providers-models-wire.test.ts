@@ -48,18 +48,18 @@ describe.each([1, 2] as const)("_providers/models over ACP v%i", version => {
             ]);
         });
 
-    it("gives each candidate once that matches a Codex model, with the id and the name of its known model", async () => {
+    it("gives each candidate once that matches a Codex model, with the id of its known model", async () => {
         const {request, backend} = await connect(version);
         const candidates = ["openai/gpt-5.5", "gpt-6.2-sol", "unknown-model", "gpt-6.2-sol", "CODEX-MINI-20260101", "gpt-5.5-copy"];
         const response = await request(PROVIDERS_MODELS_METHOD, {candidateModels: candidates});
         expect(response).toEqual({
             knownModels: KNOWN_MODELS,
             knownCandidates: [
-                {id: "openai/gpt-5.5", name: "5.5", knownId: "gpt-5.5"},
-                {id: "gpt-6.2-sol", name: "6.2 Sol", knownId: "gpt-6.2-sol"},
-                {id: "CODEX-MINI-20260101", name: "Codex Mini", knownId: "codex-mini"},
+                {id: "openai/gpt-5.5", knownId: "gpt-5.5"},
+                {id: "gpt-6.2-sol", knownId: "gpt-6.2-sol"},
+                {id: "CODEX-MINI-20260101", knownId: "codex-mini"},
                 // The Codex record `gpt-5.5-copy` runs the model `gpt-5.5`.
-                {id: "gpt-5.5-copy", name: "5.5", knownId: "gpt-5.5"},
+                {id: "gpt-5.5-copy", knownId: "gpt-5.5"},
             ],
         });
         const knownIds = response.knownModels.map((model: {id: string}) => model.id);

@@ -210,7 +210,7 @@ describe("app-server recovery", () => {
         await fixture.kill();
         await expect(fixture.agent.listKnownModels({candidateModels: ["openai/gpt-test"]})).resolves.toEqual({
             knownModels: [{id: "gpt-test", name: "GPT Test"}],
-            knownCandidates: [{id: "openai/gpt-test", name: "GPT Test", knownId: "gpt-test"}],
+            knownCandidates: [{id: "openai/gpt-test", knownId: "gpt-test"}],
         });
         expect(fixture.servers).toHaveLength(2);
 

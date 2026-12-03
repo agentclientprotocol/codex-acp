@@ -14,7 +14,8 @@ export interface KnownModel {
 }
 
 /** A candidate of the `_providers/models` answer that Codex knows. */
-export interface KnownCandidate extends KnownModel {
+export interface KnownCandidate {
+    id: string;
     /** The `id` of the entry of `knownModels` whose settings Codex uses for the candidate. */
     knownId: string;
 }
@@ -28,8 +29,7 @@ export interface KnownModelsResponse {
 /**
  * Makes the answer of `_providers/models` from the Codex models of `model/list`.
  * `knownModels` gives each Codex model once, in the order of `model/list`.
- * `knownCandidates` gives each candidate once that matches a Codex model, with the id and the name of its entry of
- * `knownModels`.
+ * `knownCandidates` gives each candidate once that matches a Codex model, with the id of its entry of `knownModels`.
  */
 export function knownModelsResponse(codexModels: readonly Model[], candidates: readonly string[]): KnownModelsResponse {
     // The first record of a `model` gives its entry; a map keeps the order of `model/list`.
@@ -46,7 +46,7 @@ export function knownModelsResponse(codexModels: readonly Model[], candidates: r
         knownModels: [...entries.values()],
         knownCandidates: distinct(candidates.flatMap((candidate): KnownCandidate[] => {
             const known = knownModelOf(candidate, records);
-            return known === null ? [] : [{id: candidate, name: known.name, knownId: known.id}];
+            return known === null ? [] : [{id: candidate, knownId: known.id}];
         })),
     };
 }

@@ -42,7 +42,7 @@ AIR sends `_providers/models` after `initialize`, with no session:
     {"id": "gpt-5.5", "name": "5.5"}
   ],
   "knownCandidates": [
-    {"id": "openai/gpt-5.5", "name": "5.5", "knownId": "gpt-5.5"}
+    {"id": "openai/gpt-5.5", "knownId": "gpt-5.5"}
   ]
 }
 ```
@@ -50,7 +50,7 @@ AIR sends `_providers/models` after `initialize`, with no session:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `knownModels` | array of `{id, name}` | The models of the app-server `model/list`, in its order. |
-| `knownCandidates` | array of `{id, name, knownId}` | The candidates that match a Codex model. |
+| `knownCandidates` | array of `{id, knownId}` | The candidates that match a Codex model. |
 
 `knownModels` lists the models that Codex shows in its model list:
 
@@ -67,7 +67,6 @@ In `knownCandidates`:
 - `id` is the candidate exactly as AIR sent it.
 - `knownId` is the `id` of the entry of `knownModels` whose settings Codex uses for the candidate. It is always an
   `id` of `knownModels`.
-- `name` is the `name` of that entry of `knownModels`.
 - The order is the order of `candidateModels`. Each candidate occurs once. A candidate without a match is not in the
   answer.
 
