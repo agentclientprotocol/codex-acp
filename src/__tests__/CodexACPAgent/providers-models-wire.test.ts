@@ -1,17 +1,8 @@
-import {afterEach, describe, expect, it, vi} from "vitest";
+import {describe, expect, it} from "vitest";
 import {ResponseError} from "vscode-jsonrpc/node";
-import * as acp from "@agentclientprotocol/sdk/unstable";
-import * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
-import {createAcpAgentRouter} from "../../AcpAgentRouter";
 import {PROVIDERS_MODELS_METHOD} from "../../AcpExtensions";
-import {CodexAcpServer} from "../../CodexAcpServer";
-import {CodexAcpClient} from "../../CodexAcpClient";
-import {CodexAppServerClient} from "../../CodexAppServerClient";
-import {createMockConnections} from "./test-utils";
+import {connectAirClient} from "./test-utils";
 import {createTestModel} from "../acp-test-utils";
-
-const cleanup: (() => void)[] = [];
-afterEach(() => cleanup.splice(0).reverse().forEach(dispose => dispose()));
 
 const FIRST_PAGE = [
     createTestModel({id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol"}),
@@ -22,37 +13,13 @@ const SECOND_PAGE = [
     createTestModel({id: "codex-mini", displayName: "Codex Mini"}),
 ];
 
-async function connect(version: 1 | 2) {
-    const mocks = createMockConnections();
-    mocks.mockCodexConnection.sendRequest.mockImplementation(async (method: string, params: any) => {
-        if (method === "initialize") return {};
-        if (method === "model/list") {
-            return params.cursor === "page-2"
-                ? {data: SECOND_PAGE, nextCursor: null}
-                : {data: FIRST_PAGE, nextCursor: "page-2"};
-        }
-        return {};
+function connect(version: 1 | 2) {
+    return connectAirClient(version, async (method, params) => {
+        if (method !== "model/list") return {};
+        return params.cursor === "page-2"
+            ? {data: SECOND_PAGE, nextCursor: null}
+            : {data: FIRST_PAGE, nextCursor: "page-2"};
     });
-    const appServer = new CodexAppServerClient(mocks.mockCodexConnection);
-    const client = new CodexAcpClient(appServer);
-    vi.spyOn(client, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-    vi.spyOn(client, "getAgentConfiguredModelProvider").mockResolvedValue("openai");
-    vi.spyOn(client, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
-    const router = createAcpAgentRouter(connection => new CodexAcpServer(connection, client));
-    const incoming = new TransformStream<Uint8Array, Uint8Array>();
-    const outgoing = new TransformStream<Uint8Array, Uint8Array>();
-    router.connect(acp.ndJsonStream(outgoing.writable, incoming.readable));
-    const protocol = version === 1 ? acp : acpV2;
-    const connection = protocol.client({name: "models-test"}).connect(acp.ndJsonStream(incoming.writable, outgoing.readable));
-    cleanup.push(() => connection.close());
-    // The request and the answer have the same shape on both ACP protocol versions.
-    const request = (method: string, params?: unknown) => (connection.agent.request as any)(method, params);
-    const air = {_meta: {jetbrains: {air: {version: 1, capabilities: []}}}};
-    const initialize = await request("initialize", version === 1
-        ? {protocolVersion: 1, clientCapabilities: air}
-        : {protocolVersion: 2, info: {name: "models-test", version: "1"}, capabilities: air});
-    mocks.mockCodexConnection.sendRequest.mockClear();
-    return {request, initialize, backend: mocks.mockCodexConnection.sendRequest};
 }
 
 const KNOWN_MODELS = [

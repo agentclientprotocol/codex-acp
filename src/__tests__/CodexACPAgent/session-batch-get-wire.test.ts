@@ -1,43 +1,12 @@
-import {afterEach, describe, expect, it, vi} from "vitest";
-import * as acp from "@agentclientprotocol/sdk/unstable";
-import * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
-import {createAcpAgentRouter} from "../../AcpAgentRouter";
-import {CodexAcpServer} from "../../CodexAcpServer";
-import {CodexAcpClient} from "../../CodexAcpClient";
-import {CodexAppServerClient} from "../../CodexAppServerClient";
+import {describe, expect, it} from "vitest";
 import {SESSION_BATCH_GET_METHOD} from "../../SessionIndex";
-import {createMockConnections} from "./test-utils";
+import {connectAirClient} from "./test-utils";
 
-const cleanup: (() => void)[] = [];
-afterEach(() => cleanup.splice(0).reverse().forEach(dispose => dispose()));
-
-async function connect(version: 1 | 2, capabilities: string[]) {
-    const mocks = createMockConnections();
-    mocks.mockCodexConnection.sendRequest.mockImplementation(async (method: string, params: any) => {
-        if (method === "initialize") return {};
+function connect(version: 1 | 2, capabilities: string[]) {
+    return connectAirClient(version, async (method, params) => {
         if (method === "thread/read") throw Object.assign(new Error(`invalid thread id: ${params.threadId}`), {code: -32600});
         return {};
-    });
-    const appServer = new CodexAppServerClient(mocks.mockCodexConnection);
-    const client = new CodexAcpClient(appServer);
-    vi.spyOn(client, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-    vi.spyOn(client, "getAgentConfiguredModelProvider").mockResolvedValue("openai");
-    vi.spyOn(client, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
-    const router = createAcpAgentRouter(connection => new CodexAcpServer(connection, client));
-    const incoming = new TransformStream<Uint8Array, Uint8Array>();
-    const outgoing = new TransformStream<Uint8Array, Uint8Array>();
-    router.connect(acp.ndJsonStream(outgoing.writable, incoming.readable));
-    const protocol = version === 1 ? acp : acpV2;
-    const connection = protocol.client({name: "batch-test"}).connect(acp.ndJsonStream(incoming.writable, outgoing.readable));
-    cleanup.push(() => connection.close());
-    // The extension and response shape are identical on both ACP protocol versions.
-    const request = (method: string, params?: unknown) => (connection.agent.request as any)(method, params);
-    const air = {_meta: {jetbrains: {air: {version: 1, capabilities}}}};
-    const initialize = await request("initialize", version === 1
-        ? {protocolVersion: 1, clientCapabilities: air}
-        : {protocolVersion: 2, info: {name: "batch-test", version: "1"}, capabilities: air});
-    mocks.mockCodexConnection.sendRequest.mockClear();
-    return {request, initialize, backend: mocks.mockCodexConnection.sendRequest};
+    }, capabilities);
 }
 
 describe.each([1, 2] as const)("_session/batch_get over ACP v%i", version => {
