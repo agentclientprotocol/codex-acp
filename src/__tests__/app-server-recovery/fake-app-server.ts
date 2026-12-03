@@ -115,6 +115,13 @@ export class FakeConnection {
         this.pending.splice(index, 1)[0]!.resolve(value);
     }
 
+    /** Rejects the first pending request of `method`. */
+    reject(method: string, error: Error): void {
+        const index = this.pending.findIndex(request => request.method === method);
+        if (index < 0) throw new Error(`No pending ${method}`);
+        this.pending.splice(index, 1)[0]!.reject(error);
+    }
+
     hasPending(method: string): boolean {
         return this.pending.some(request => request.method === method);
     }

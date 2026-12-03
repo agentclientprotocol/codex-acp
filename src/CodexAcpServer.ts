@@ -1097,25 +1097,19 @@ export class CodexAcpServer {
     }
 
     async listHooks(cwd: string): Promise<HooksListEntry> {
-        if (this.providerUpdate !== null) await this.waitForProviderUpdate();
-        const appServer = this.ensureAppServer();
-        if (appServer) await appServer;
+        await this.readyForSessionlessRead();
         return await this.runWithProcessCheck(() => listCodexHooks(this.codexAcpClient.appServerClient, cwd));
     }
 
     /** Answers `_providers/models` from the running app-server; see `docs/known-models.md`. */
     async listKnownModels(params: KnownModelsRequest): Promise<KnownModelsResponse> {
-        if (this.providerUpdate !== null) await this.waitForProviderUpdate();
-        const appServer = this.ensureAppServer();
-        if (appServer) await appServer;
+        await this.readyForSessionlessRead();
         return await this.runWithProcessCheck(async () =>
             knownModelsResponse(await this.codexAcpClient.fetchCodexModels(), params.candidateModels ?? []));
     }
 
     async trustHooks(cwd: string, hooks: CodexHookIdentity[]): Promise<{trusted: boolean}> {
-        if (this.providerUpdate !== null) await this.waitForProviderUpdate();
-        const appServer = this.ensureAppServer();
-        if (appServer) await appServer;
+        await this.readyForSessionlessRead();
         return {trusted: await this.runWithProcessCheck(() => trustCodexHooks(this.codexAcpClient.appServerClient, cwd, hooks))};
     }
 
@@ -3077,6 +3071,16 @@ export class CodexAcpServer {
         const supervisor = this.codexProcessState?.supervisor;
         return supervisor !== undefined
             && !isDeepStrictEqual(supervisor.current.providerStartupConfig, this.codexAcpClient.providerStartupConfig());
+    }
+
+    /**
+     * Waits for a provider update to end and starts a dead app-server again. A request without a session needs the
+     * update to be over, not to succeed: a session that failed to resume does not concern it.
+     */
+    private async readyForSessionlessRead(): Promise<void> {
+        if (this.providerUpdate !== null) await this.providerUpdate.catch(() => {});
+        const appServer = this.ensureAppServer();
+        if (appServer) await appServer;
     }
 
     /**

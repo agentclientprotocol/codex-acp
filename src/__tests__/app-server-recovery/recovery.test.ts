@@ -242,6 +242,30 @@ describe("app-server recovery", () => {
         expect(fixture.servers).toHaveLength(2);
     });
 
+    it("lists the known models and the hooks after a provider update that failed to resume a session", async () => {
+        const fixture = createRecoveryFixture();
+        await openSession(fixture);
+        fixture.answers.set("hooks/list", () => ({data: [{cwd: "/work", hooks: [], warnings: [], errors: []}]}));
+        fixture.answers.set("thread/resume", () => undefined);
+        const update = fixture.agent.setProvider({providerId: "openai", apiType: "openai", baseUrl: "https://gateway.example/v1"});
+        const failed = expect(update).rejects.toThrow("Failed to resume");
+        await vi.waitFor(() => expect(fixture.servers.length === 2 && fixture.current().rpc.hasPending("thread/resume")).toBe(true));
+
+        const reads = Promise.all([
+            fixture.agent.listKnownModels({}),
+            fixture.agent.listHooks("/work"),
+            fixture.agent.trustHooks("/work", []),
+        ]);
+        fixture.current().rpc.reject("thread/resume", new Error("resume failed"));
+        await failed;
+        await expect(reads).resolves.toEqual([
+            {knownModels: [{id: "gpt-test", name: "GPT Test"}], knownCandidates: []},
+            {cwd: "/work", hooks: [], warnings: [], errors: []},
+            {trusted: true},
+        ]);
+        expect(fixture.servers).toHaveLength(2);
+    });
+
     it("starts one app-server for concurrent requests", async () => {
         const fixture = createRecoveryFixture();
         await openSession(fixture);

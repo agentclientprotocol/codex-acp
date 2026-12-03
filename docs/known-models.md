@@ -31,7 +31,7 @@ AIR sends `_providers/models` after `initialize`, with no session:
 - The request needs no `providers/set`, no session, and no sign-in.
 - The request does not change the routing, and it does not restart a running app-server. When the app-server has
   exited, the request starts it again, as the other requests do.
-- When a `providers/set` runs, the request waits for it to finish.
+- When a `providers/set` runs, the request waits for it to finish. It answers even when that `providers/set` fails.
 
 ## Answer
 
@@ -88,4 +88,5 @@ and its `model`.
 | --- | --- |
 | The parameters are not an object, or `candidateModels` is present, not `null`, and not an array of strings. | `invalid_params` (`-32602`). The adapter sends no `model/list`. |
 | The Codex process exited during the request, or it could not be started again. | The error of an exited Codex process, as for the other requests, for example the code `1001`. |
+| A `providers/set` that ran at the same time failed, for example because a session could not be resumed. | No error. The adapter answers from the app-server that runs after it. |
 | The `model/list` request failed. | `internal_error` (`-32603`). The `details` of the error data hold the error of the app-server. |
