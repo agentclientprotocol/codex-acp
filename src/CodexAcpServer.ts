@@ -1101,7 +1101,11 @@ export class CodexAcpServer {
         return await this.runWithProcessCheck(() => listCodexHooks(this.codexAcpClient.appServerClient, cwd));
     }
 
-    /** Answers `_providers/models` from the running app-server; see `docs/known-models.md`. */
+    /**
+     * Answers `_providers/models` from the running app-server; see `docs/known-models.md`.
+     * It reads every page of `model/list` with no `modelProvider` and no `includeHidden`, so hidden models are left out,
+     * and it does not narrow the list to a gateway listing.
+     */
     async listKnownModels(params: KnownModelsRequest): Promise<KnownModelsResponse> {
         await this.readyForSessionlessRead();
         return await this.runWithProcessCheck(async () =>

@@ -52,19 +52,21 @@ AIR sends `_providers/models` after `initialize`, with no session:
 | `knownModels` | array of `{id, name}` | The models of the app-server `model/list`, in its order. |
 | `knownCandidates` | array of `{id, name, knownId}` | The candidates that match a Codex model. |
 
-The adapter reads the Codex models from the app-server of the ACP process:
+`knownModels` lists the models that Codex shows in its model list:
 
-- It sends `model/list` with no `modelProvider` and no `includeHidden`, and it follows `nextCursor` to the last page.
-- The list is the Codex `model/list` as it is. It is not narrowed to a gateway listing.
-
-In `knownModels`, `id` is the `model` of a record, and `name` is its `displayName` as the session `model` option shows it. Each `id` occurs once. The first
-record of an `id` gives the `name`.
+- Each entry is a model that Codex can run. `id` is the model name that Codex runs, and `name` is the name that the
+  session `model` option shows for it. Each `id` occurs once.
+- Hidden Codex models, such as `codex-auto-review`, are not in the list, even though Codex can run them. A candidate
+  that names a hidden model gets no match.
+- The list is the one Codex gives for the current sign-in and provider. It is not narrowed to the models of a
+  gateway. It can change after a sign-in, a sign-out or a `providers/set`, so the client should ask again after
+  those.
 
 In `knownCandidates`:
 
 - `id` is the candidate exactly as AIR sent it.
-- `knownId` is the `id` of the entry of `knownModels` whose settings Codex uses for the candidate. It is the `model`
-  of the matched Codex model. It is always an `id` of `knownModels`.
+- `knownId` is the `id` of the entry of `knownModels` whose settings Codex uses for the candidate. It is always an
+  `id` of `knownModels`.
 - `name` is the `name` of that entry of `knownModels`.
 - The order is the order of `candidateModels`. Each candidate occurs once. A candidate without a match is not in the
   answer.
@@ -73,14 +75,9 @@ AIR can send `knownId` as the `behavesAs` of a model list entry.
 
 ## Match rule
 
-The adapter matches a candidate with `knownModelOf` in `src/KnownModels.ts`. The names of a Codex model are its `id`
-and its `model`.
-
-1. The match is the first Codex model with a name that is equal to the candidate.
-2. Else, the match is the first Codex model with a name that has the same `normalizeModelId` form as the candidate.
-   This form is in lowercase, and it has no vendor prefix and no date suffix. For example, `openai/gpt-5.5` and
-   `gpt-5.5-2026-01-01` have the form `gpt-5.5`.
-3. Else, the candidate has no match.
+A candidate matches the first Codex model whose `id` or `model` is equal to it. Else, it matches the first Codex
+model with the same id in lowercase, without a vendor prefix and without a date suffix. For example,
+`openai/gpt-5.5` and `GPT-5.5-2026-01-01` both match `gpt-5.5`. Else, the candidate has no match.
 
 ## Errors
 
