@@ -22,6 +22,7 @@ It describes only this adapter.
 - [Recommended config values](#recommended-config-values)
 - [Model reasoning efforts](#model-reasoning-efforts)
 - [Async tasks](#async-tasks)
+- [Session state report](#session-state-report)
 - [Agent file-change report](#agent-file-change-report)
 - [Session failure](#session-failure)
 - [Native subagent sessions](#native-subagent-sessions)
@@ -144,7 +145,8 @@ The `initialize` response carries the agent side of the extension only when the 
           "rawInputRendering",
           "planContentDelta",
           "codexHooks",
-          "knownModels"
+          "knownModels",
+          "sessionState"
         ]
       }
     }
@@ -169,6 +171,7 @@ A client that is not AIR gets no `jetbrains` key and no `goal` key in the `initi
 | `planContentDelta` | Streams a Markdown plan as appended text in `plan_update`. | [Plan content delta and plan review](#plan-content-delta-and-plan-review) |
 | `recommendedValue` | Adds the Codex recommendation to the model and effort selectors. | [Recommended config values](#recommended-config-values) |
 | `asyncTasks` | Publishes background terminal commands as async tasks. | [Async tasks](#async-tasks) |
+| `sessionState` | Sends the state of the session at each turn, the work that still runs while the session is idle, and the loss of the session. ACP v1 only. | [Session state report](#session-state-report) |
 | `agentFileChangeReport` | Accepts a report request on `session/prompt` and sends the changed file list. | [Agent file-change report](#agent-file-change-report) |
 | `sessionFailure` | Sends warnings and errors as typed transcript records. | [Session failure](#session-failure) |
 | `nativeSubagentSessions` | Reports a Codex subagent as a native ACP child session. | [Native subagent sessions](#native-subagent-sessions) |
@@ -235,6 +238,7 @@ The adapter sends these keys only to AIR. "AIR" in the gate column means that th
 | `recommendedValue` | `model` and `reasoning_effort` config options, `_meta.jetbrains.air` | option value string | `recommendedValue` |
 | `reasoningEfforts` | entry of the `model` config option, `_meta.jetbrains.air` | `{values, recommended?}` | AIR |
 | `asyncTasks` | `tool_call_update._meta.jetbrains.air` | `{backgrounded: true}` | `asyncTasks` |
+| `sessionState` | `session_info_update._meta.jetbrains.air` | `{state, background?}` | `sessionState` |
 | `agentFileChangeReportRequest` | `session/prompt` request `_meta.jetbrains.air` (client to agent) | `{version: 1, requestId}` | `agentFileChangeReport` |
 | `agentFileChangeReport` | `session_info_update._meta.jetbrains.air` | report object | `agentFileChangeReport` |
 | `sessionFailure` | `session_info_update._meta.jetbrains.air` or `PromptResponse._meta.jetbrains.air` | failure record | `sessionFailure` |
@@ -868,6 +872,73 @@ The client sends `_session/async_task/stop`:
 
 The adapter resolves the process id and calls `thread/backgroundTerminals/terminate`.
 It returns `{ "stopped": true }` after app-server accepts the termination.
+
+## Session state report
+
+Codex can work in a session after the prompt response.
+A command can outlive its turn, a subagent can still run, and Codex starts the turns of an active goal itself.
+ACP v1 has no update for the state of the agent in a session, and none for the work that still runs.
+ACP v2 has both in `state_update`, which the adapter sends to every v2 client. See [background work](background-work.md).
+
+When an ACP v1 client declares `sessionState`, the adapter sends the state of the session in a `session_info_update`:
+
+```json
+{
+  "sessionId": "<session>",
+  "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+      "jetbrains": {
+        "air": {
+          "version": 1,
+          "sessionState": {
+            "state": "idle",
+            "background": [
+              { "type": "shell", "title": "npm run build" },
+              { "type": "subagent", "title": "Worker" },
+              { "type": "goal", "title": "Make the test suite pass" }
+            ]
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+- The update has no `title` and no `updatedAt`. A `null` there would clear the value.
+- `state` is `running`, `idle`, or `ended`.
+- `running` comes when a turn of the session starts, and `idle` when the turn ends. A turn that Codex starts itself brings both too.
+  A prompt that takes several turns brings both for each turn. A prompt that starts no turn, such as `/status`, brings none.
+  A turn that waits for an answer of the client, such as a permission request, stays `running`.
+- The `idle` update of a turn comes before the response of the prompt that started the turn.
+- `background` comes only with `idle`. It lists the work that still runs or is scheduled in the session while no turn runs.
+  `[]` means that the adapter knows no such work.
+- An item has a `type` and a `title`. Both are display text. The client must not branch on `type`.
+  - `shell` is a command of the session's thread that outlived its turn. The title is the command.
+    The commands come from the process inventory of [Async tasks](#async-tasks), also when the client did not declare `asyncTasks`.
+  - `subagent` is a subagent whose turn runs, or a spawned subagent whose first turn has not started.
+    The title is the name from the agent path, or `Subagent` when no activity item named the path.
+  - `goal` is the goal of the thread while its status is `active`. The title is the objective.
+    Codex continues an active goal in turns that it starts itself.
+- Each update replaces the previous one. The adapter sends no update that is equal to the previous one.
+  Before its first update, a session is `idle` with no background work.
+- A change of the list while the session is `idle` brings a new `idle` update.
+  Codex starts no turn when a command or a subagent ends, so no other update would report the change.
+- `ended` means that the adapter lost the thread of the session:
+  the app-server process ended and the adapter did not stop it, or Codex closed or unloaded the thread and the client did not close the session.
+  The adapter can observe no work of the session then, and a command that outlives the app-server starts nothing in Codex.
+  The update has no `background`. A later turn of the session brings `running` again: the next prompt starts the app-server again.
+- A session that the client closes ends with an `idle` update that has an empty list, unless the session is in that state already.
+- A provider update restarts the app-server. That ends the turn, the commands and the subagents of each open session,
+  and the session brings an `idle` update without them.
+- A client without the capability gets no such update. An ACP v2 client gets none either, and the agent does not list the capability there.
+
+The list has these limits:
+
+- A command that a subagent left running is not listed. The list has only the commands of the session's own thread.
+- A subagent that gets a follow-up task while it is idle is listed from the start of its turn, which Codex starts a few milliseconds after the tool call.
+- An `active` goal is listed also while Codex does not continue it, for example after an interrupted turn.
 
 ## Agent file-change report
 

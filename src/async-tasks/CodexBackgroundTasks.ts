@@ -70,6 +70,8 @@ export class CodexBackgroundTasks {
         private readonly session: ACPSessionConnection,
         private readonly standard = false,
         private readonly standardChildren = false,
+        /** Called when a command starts or ends, for a reader of {@link running}. */
+        private readonly onChange?: () => void,
     ) {}
 
     async handleNotification(
@@ -91,7 +93,7 @@ export class CodexBackgroundTasks {
         }
         // The list includes processes still serving their initial tool call. At a turn boundary
         // a surviving process is known to be detached. Publish its terminal before reporting idle.
-        if (this.reportsStandard(sessionId) && notification.method === "turn/completed"
+        if ((this.reportsStandard(sessionId) || this.onChange !== undefined) && notification.method === "turn/completed"
             && notification.params.turn.status !== "inProgress") {
             await this.reconcile(threadId, sessionId);
         } else if (this.enabled && (notification.method === "turn/completed"
@@ -126,6 +128,12 @@ export class CodexBackgroundTasks {
             task.reportedExit = this.standard;
             await this.finish(task, item.status === "completed" ? "completed" : "failed");
         }
+    }
+
+    /** The commands of `threadId` that still run. */
+    running(threadId: string): string[] {
+        return [...this.tasks.values()].filter(task => task.threadId === threadId && !isTerminalState(task.state))
+            .map(task => stripShellPrefix(task.name));
     }
 
     refresh(threadId: string = this.rootSessionId, sessionId: string = this.rootSessionId): void {
@@ -301,7 +309,8 @@ export class CodexBackgroundTasks {
 
         // A new foreground turn may start while the RPC is in flight. Its processes are
         // visible to the list before their start events are delivered on our notification lane.
-        const discoverDetached = discover && this.appServer.runningTurnId?.(threadId) === undefined;
+        const idle = this.appServer.runningTurnId?.(threadId) === undefined;
+        const discoverDetached = discover && idle;
         const liveTaskIds = new Set<string>();
         const listedTaskIds = new Set(snapshot.terminals.map(terminal => wireTaskId(this.rootSessionId, threadId, terminal.itemId)));
         for (const [taskId, taskThreadId] of [...this.ended]) {
@@ -321,12 +330,14 @@ export class CodexBackgroundTasks {
         for (const task of [...this.tasks.values()]) {
             if (!this.queryIsCurrent(snapshot.generation)) return;
             if (task.threadId === threadId
-                && (task.publication === "published" || task.standardPublished || this.standard && discoverDetached)
+                && (task.publication === "published" || task.standardPublished || this.standard && discoverDetached
+                    || this.onChange !== undefined && idle)
                 && (task.state === "running" || task.state === "stopping")
                 && !liveTaskIds.has(task.itemId)) {
                 await this.finish(task, "stopped");
             }
         }
+        if (this.onChange !== undefined && idle && this.hasRunningTask(threadId)) this.schedulePoll();
     }
 
     private async syncUntilCurrent(threadId: string, pending: PendingSync): Promise<void> {
@@ -428,13 +439,19 @@ export class CodexBackgroundTasks {
         if (this.poll !== undefined || !this.canQueryAppServer()) return;
         this.poll = setTimeout(() => {
             this.poll = undefined;
-            const scopes = new Map([...this.tasks.values()].filter(task => task.standardPublished
+            const scopes = new Map([...this.tasks.values()].filter(task => this.rechecks(task)
                 && !isTerminalState(task.state)).map(task => [task.threadId, task.sessionId]));
             if (scopes.size === 0) return;
             void Promise.all([...scopes].map(([threadId, sessionId]) => this.reconcile(threadId, sessionId, false)))
-                .then(() => { if ([...this.tasks.values()].some(task => task.standardPublished)) this.schedulePoll(); });
+                .then(() => { if ([...this.tasks.values()].some(task => this.rechecks(task))) this.schedulePoll(); });
         }, LIVE_POLL_MS);
         this.poll.unref();
+    }
+
+    /** Codex can end a process that outlived its turn with no exit event, so the inventory lists the thread again. */
+    private rechecks(task: Task): boolean {
+        return task.standardPublished
+            || this.onChange !== undefined && this.appServer.runningTurnId?.(task.threadId) === undefined;
     }
 
     private remember(
@@ -469,12 +486,14 @@ export class CodexBackgroundTasks {
             standardSend: Promise.resolve(),
         };
         this.tasks.set(asyncTaskId, task);
+        this.onChange?.();
         return task;
     }
 
     private async finish(task: Task, state: TerminalState): Promise<void> {
         if (task.state === "running" || task.state === "stopping") {
             task.state = state;
+            this.onChange?.();
         } else if (task.state !== state) {
             return;
         }
@@ -528,7 +547,7 @@ export class CodexBackgroundTasks {
     }
 
     private isActive(): boolean {
-        return (this.enabled || this.standard) && !this.disposed;
+        return (this.enabled || this.standard || this.onChange !== undefined) && !this.disposed;
     }
 
     private reportsStandard(sessionId: string): boolean {

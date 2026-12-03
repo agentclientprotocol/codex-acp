@@ -31,6 +31,10 @@ type SessionSubscription = {
     current: Subscription;
     children: Set<string>;
     childParents: Map<string, string>;
+    /** The agent path that Codex gave a child, when an activity item named it. */
+    childPaths: Map<string, string>;
+    /** The children that a spawn named and whose first turn has not started. */
+    starting: Set<string>;
 };
 
 /** Discovers child threads and keeps their output/interaction boundary negotiated. */
@@ -46,7 +50,10 @@ export class CodexSubagentSubscriptions {
             return;
         }
 
-        const session = {current: subscription, children: new Set<string>(), childParents: new Map<string, string>()};
+        const session = {
+            current: subscription, children: new Set<string>(), childParents: new Map<string, string>(),
+            childPaths: new Map<string, string>(), starting: new Set<string>(),
+        };
         this.sessions.set(subscription.rootSessionId, session);
         this.client.onServerNotification(subscription.rootSessionId, (event) => {
             // Register synchronously: app-server may emit child output directly
@@ -81,6 +88,18 @@ export class CodexSubagentSubscriptions {
 
     childThreadIds(rootSessionId: string): string[] {
         return [...this.sessions.get(rootSessionId)?.children ?? []];
+    }
+
+    /**
+     * The children of a session that work: a turn of the child runs, or a spawn named the child and its first
+     * turn has not started. Each entry is the agent path of the child, or `null` when no activity item named it.
+     */
+    workingChildren(rootSessionId: string): Array<string | null> {
+        const session = this.sessions.get(rootSessionId);
+        if (!session) return [];
+        return [...session.children]
+            .filter(id => session.starting.has(id) || this.client.runningTurnId?.(id) !== undefined)
+            .map(id => session.childPaths.get(id) ?? null);
     }
 
     async readChildThread(threadId: string): Promise<Thread | null> {
@@ -149,14 +168,18 @@ export class CodexSubagentSubscriptions {
             : item.type === "subAgentActivity" && item.kind !== "interrupted" && !isRootAgentPath(item.agentPath)
                 ? [item.agentThreadId]
                 : [];
+        const spawn = item.type === "collabAgentToolCall" || item.type === "subAgentActivity" && item.kind === "started";
         for (const childSessionId of childSessionIds) {
             if (childSessionId.trim() === "") continue;
-            if (childSessionId === session.current.rootSessionId
-                || childSessionId === event.params.threadId
-                || session.children.has(childSessionId)) {
-                continue;
+            if (childSessionId === session.current.rootSessionId || childSessionId === event.params.threadId) continue;
+            // Codex starts the first turn of a child after the spawn, and that can be after the turn of its parent ended.
+            if (!session.children.has(childSessionId) && this.attachChild(session, childSessionId)
+                && spawn && this.client.runningTurnId?.(childSessionId) === undefined) {
+                session.starting.add(childSessionId);
             }
-            this.attachChild(session, childSessionId);
+            if (item.type === "subAgentActivity" && session.children.has(childSessionId)) {
+                session.childPaths.set(childSessionId, item.agentPath);
+            }
         }
     }
 
@@ -166,6 +189,7 @@ export class CodexSubagentSubscriptions {
         session.children.add(childSessionId);
         this.client.onServerNotification(childSessionId, event => {
             if ((event.params as {threadId?: unknown}).threadId !== childSessionId) return;
+            if (event.method === "turn/started" || event.method === "thread/closed") session.starting.delete(childSessionId);
             this.discover(session, event);
             session.current.observeWorkEnd?.(event);
             if (session.current.subagentProtocol !== "hidden") session.current.dispatch(event);
@@ -178,6 +202,8 @@ export class CodexSubagentSubscriptions {
     private detachChild(session: SessionSubscription, childSessionId: string): void {
         if (this.sessions.get(session.current.rootSessionId) !== session || !session.children.delete(childSessionId)) return;
         session.childParents.delete(childSessionId);
+        session.childPaths.delete(childSessionId);
+        session.starting.delete(childSessionId);
         if (!this.sessions.has(childSessionId)) this.client.clearThreadHandlers(childSessionId);
     }
 
