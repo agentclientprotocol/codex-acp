@@ -1,11 +1,10 @@
 import {describe, expect, it} from "vitest";
 import {SESSION_BATCH_GET_METHOD} from "../../SessionIndex";
-import {connectAirClient} from "./test-utils";
+import {connectAirSession} from "./v2-prompt-harness";
 
 function connect(version: 1 | 2, capabilities: string[]) {
-    return connectAirClient(version, async (method, params) => {
-        if (method === "thread/read") throw Object.assign(new Error(`invalid thread id: ${params.threadId}`), {code: -32600});
-        return {};
+    return connectAirSession(version, {
+        "thread/read": async params => { throw Object.assign(new Error(`invalid thread id: ${params.threadId}`), {code: -32600}); },
     }, capabilities);
 }
 

@@ -1,7 +1,7 @@
 import {describe, expect, it} from "vitest";
 import {ResponseError} from "vscode-jsonrpc/node";
 import {PROVIDERS_MODELS_METHOD} from "../../AcpExtensions";
-import {connectAirClient} from "./test-utils";
+import {connectAirSession} from "./v2-prompt-harness";
 import {createTestModel} from "../acp-test-utils";
 
 const FIRST_PAGE = [
@@ -14,11 +14,10 @@ const SECOND_PAGE = [
 ];
 
 function connect(version: 1 | 2) {
-    return connectAirClient(version, async (method, params) => {
-        if (method !== "model/list") return {};
-        return params.cursor === "page-2"
+    return connectAirSession(version, {
+        "model/list": async params => params.cursor === "page-2"
             ? {data: SECOND_PAGE, nextCursor: null}
-            : {data: FIRST_PAGE, nextCursor: "page-2"};
+            : {data: FIRST_PAGE, nextCursor: "page-2"},
     });
 }
 
