@@ -68,6 +68,7 @@ import {
 } from "./AirExtension";
 import type {SubagentEventRouter} from "./subagents/SubagentEventRouter";
 import {StandardSubagentEventRouter} from "./subagents/StandardSubagentEventRouter";
+import {CodexSubagentEventRouter} from "./subagents/CodexSubagentEventRouter";
 import type {SubagentState} from "./subagents/AcpSubagents";
 import {mergeRateLimitSnapshot} from "./RateLimitsMap";
 import {AGENT_FILE_CHANGE_REPORT_MAX_DIFF_BYTES} from "./AgentFileChangeReport";
@@ -544,13 +545,19 @@ export class CodexEventHandler {
     }
 
     async finishOutstandingNativeSubagents(state: SubagentState): Promise<void> {
-        await this.finishOutstandingCompactions(state === "cancelled" ? "cancelled" : "failed");
-        await this.subagents.finishOutstanding(state);
+        const background = this.subagents instanceof CodexSubagentEventRouter
+            ? this.subagents.backgroundSessionIds() : undefined;
+        await this.finishOutstandingCompactions(state === "cancelled" ? "cancelled" : "failed", undefined, background);
+        await this.subagents.finishOutstanding(state, "foreground");
     }
 
-    async finishOutstandingCompactions(status: "failed" | "cancelled", sessionId?: string): Promise<void> {
+    async finishOutstandingCompactions(
+        status: "failed" | "cancelled",
+        sessionId?: string,
+        excluded?: ReadonlySet<string>,
+    ): Promise<void> {
         if (!this.supportsCompaction) return;
-        for (const {sessionId: targetSessionId, update} of this.sessionState.compactions.finishOutstanding(status, sessionId)) {
+        for (const {sessionId: targetSessionId, update} of this.sessionState.compactions.finishOutstanding(status, sessionId, excluded)) {
             await this.session.update(update, targetSessionId);
         }
     }
@@ -605,6 +612,7 @@ export class CodexEventHandler {
     /** Subagent threads report their own turn diffs; the root turn's file-change report must include them. */
     private recordChildTurnDiff(params: TurnDiffUpdatedNotification): void {
         if (this.disposed || !this.collectTurnDiffs) return;
+        if (this.subagents instanceof CodexSubagentEventRouter && this.subagents.isBackgroundThread(params.threadId)) return;
         const key = `${params.threadId}\n${params.turnId}`;
         // A child turn stays with the root turn it started under, even if its diff updates arrive later.
         const rootTurnId = this.childTurnDiffs.get(key)?.rootTurnId
