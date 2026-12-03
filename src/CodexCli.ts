@@ -1,9 +1,10 @@
 import type {ChildProcess, SpawnOptions} from "node:child_process";
 import {spawn} from "node:child_process";
 import {createRequire} from "node:module";
+import crossSpawn from "cross-spawn";
 
 export function runCodexCli(codexPath: string | undefined, args: Array<string>): Promise<number> {
-    const child = spawnCodexCli(codexPath, args);
+    const child = spawnCodex(codexPath, args, {env: process.env, stdio: "inherit"});
 
     return new Promise((resolve, reject) => {
         child.on("error", reject);
@@ -17,15 +18,12 @@ export function runCodexCli(codexPath: string | undefined, args: Array<string>):
     });
 }
 
-function spawnCodexCli(codexPath: string | undefined, args: Array<string>): ChildProcess {
-    const options: SpawnOptions = {
-        env: process.env,
-        stdio: "inherit",
-    };
-
-    if (codexPath) {
-        return spawn(codexPath, args, {...options, shell: process.platform === "win32"});
+/** Starts Codex: a custom `codexPath`, or the bundled Codex without one. */
+export function spawnCodex(codexPath: string | undefined, args: Array<string>, options: SpawnOptions): ChildProcess {
+    if (!codexPath) {
+        const bundledCodexPath = createRequire(import.meta.url).resolve("@openai/codex/bin/codex.js");
+        return spawn(process.execPath, [bundledCodexPath, ...args], options);
     }
-    const bundledCodexPath = createRequire(import.meta.url).resolve("@openai/codex/bin/codex.js");
-    return spawn(process.execPath, [bundledCodexPath, ...args], options);
+    // On Windows, cross-spawn quotes the path and arguments and runs `.cmd` shims through cmd.exe.
+    return process.platform === "win32" ? crossSpawn(codexPath, args, options) : spawn(codexPath, args, options);
 }
