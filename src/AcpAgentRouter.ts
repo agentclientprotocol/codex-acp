@@ -12,7 +12,7 @@ import {AcpResponseDelivery} from "./AcpResponseDelivery";
 import {isAbsoluteProtocolPath} from "./PathUtils";
 import {storedSessionError} from "./CodexThreadErrors";
 import {
-    GOAL_CONTROL_METHOD, LEGACY_SET_SESSION_MODEL_METHOD,
+    GOAL_CONTROL_METHOD, LEGACY_SET_SESSION_MODEL_METHOD, PROVIDERS_MODELS_METHOD,
     SESSION_STEERING_METHOD,
 } from "./AcpExtensions";
 import {ASYNC_TASK_STOP_METHOD} from "./async-tasks/AsyncTaskExtension";
@@ -35,6 +35,11 @@ import {
 const emptyExtensionParamsParser = z.preprocess(
     (params) => params ?? {},
     z.object({}).passthrough()
+);
+
+const providersModelsParamsParser = z.preprocess(
+    (params) => params ?? {},
+    z.object({candidateModels: z.array(z.string()).nullish()}).passthrough()
 );
 
 const legacySetSessionModelParamsParser = z.object({
@@ -231,6 +236,7 @@ function createRouter(
         .onRequest(acp.methods.agent.providers.list, (ctx) => getAgent().listProviders(ctx.params))
         .onRequest(acp.methods.agent.providers.set, (ctx) => getAgent().setProvider(ctx.params))
         .onRequest(acp.methods.agent.providers.disable, (ctx) => getAgent().disableProvider(ctx.params))
+        .onRequest(PROVIDERS_MODELS_METHOD, providersModelsParamsParser, (ctx) => getAgent().listKnownModels(ctx.params))
         .onRequest(acp.methods.agent.session.prompt, (ctx) => getAgent(ctx.params).prompt(ctx.params, ctx.signal))
         .onNotification(acp.methods.agent.session.cancel, (ctx) => getAgent().cancel(ctx.params))
         .onRequest("authentication/status", emptyExtensionParamsParser, (ctx) => getAgent().extMethod("authentication/status", ctx.params))
@@ -294,6 +300,7 @@ function createRouter(
         .onRequest(acpV2.methods.agent.providers.list, (ctx) => getAgent().listProviders(ctx.params))
         .onRequest(acpV2.methods.agent.providers.set, (ctx) => getAgent().setProvider(ctx.params))
         .onRequest(acpV2.methods.agent.providers.disable, (ctx) => getAgent().disableProvider(ctx.params))
+        .onRequest(PROVIDERS_MODELS_METHOD, providersModelsParamsParser, (ctx) => getAgent().listKnownModels(ctx.params))
         .onRequest(SESSION_STEERING_METHOD, sessionSteerParamsParser, (ctx) => getAgent(ctx.params).extMethod(SESSION_STEERING_METHOD, ctx.params))
         .onRequest(SESSION_READ_METHOD, sessionReadParamsParser, (ctx) => getAgentForPaths({sessionId: ctx.params.sessionId, cwd: ctx.params.cwd ?? null}).readSession(ctx.params, ctx.signal))
         .onRequest(GOAL_CONTROL_METHOD, goalControlParamsParser, (ctx) => getAgent(ctx.params).extMethod(GOAL_CONTROL_METHOD, ctx.params))
