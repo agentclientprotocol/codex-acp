@@ -1097,7 +1097,7 @@ export class CodexAcpServer {
     }
 
     async listHooks(cwd: string): Promise<HooksListEntry> {
-        await this.readyForSessionlessRead();
+        await this.readyForSessionlessRequest();
         return await this.runWithProcessCheck(() => listCodexHooks(this.codexAcpClient.appServerClient, cwd));
     }
 
@@ -1107,13 +1107,13 @@ export class CodexAcpServer {
      * and it does not narrow the list to a gateway listing.
      */
     async listKnownModels(params: KnownModelsRequest): Promise<KnownModelsResponse> {
-        await this.readyForSessionlessRead();
+        await this.readyForSessionlessRequest();
         return await this.runWithProcessCheck(async () =>
             knownModelsResponse(await this.codexAcpClient.fetchCodexModels(), params.candidateModels ?? []));
     }
 
     async trustHooks(cwd: string, hooks: CodexHookIdentity[]): Promise<{trusted: boolean}> {
-        await this.readyForSessionlessRead();
+        await this.readyForSessionlessRequest();
         return {trusted: await this.runWithProcessCheck(() => trustCodexHooks(this.codexAcpClient.appServerClient, cwd, hooks))};
     }
 
@@ -3081,7 +3081,7 @@ export class CodexAcpServer {
      * Waits for a provider update to end and starts a dead app-server again. A request without a session needs the
      * update to be over, not to succeed: a session that failed to resume does not concern it.
      */
-    private async readyForSessionlessRead(): Promise<void> {
+    private async readyForSessionlessRequest(): Promise<void> {
         if (this.providerUpdate !== null) await this.providerUpdate.catch(() => {});
         const appServer = this.ensureAppServer();
         if (appServer) await appServer;
