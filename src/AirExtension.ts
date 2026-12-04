@@ -52,6 +52,7 @@ export const AIR_HISTORY_TAIL_KEY = "historyTail";
 export const AIR_HISTORY_CURSOR_KEY = "historyCursor";
 export const AIR_CUSTOM_ANSWER_KEY = "customAnswer";
 export const AIR_CUSTOM_ANSWER_FIELDS_KEY = "customAnswerFields";
+export const AIR_KNOWN_MODELS_KEY = "knownModels";
 /**
  * The root `_meta` spelling of {@link AIR_CUSTOM_ANSWER_KEY} that released AIR versions read.
  * Remove it when the ACP registry no longer serves AIR versions that read only this spelling.

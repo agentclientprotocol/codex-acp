@@ -11,6 +11,7 @@
     "planContentDelta",
     "codexHooks",
     "historyTail",
+    "knownModels",
     "sessionIndex",
     "sessionBatchGet",
     "sessionArchive",
@@ -29,7 +30,8 @@
     "rawInputRendering",
     "planContentDelta",
     "codexHooks",
-    "historyTail"
+    "historyTail",
+    "knownModels"
   ],
   "plain": null
 }
