@@ -4825,6 +4825,7 @@ export class CodexAcpServer {
                 }
             },
             this.sessionIndex.titleWriter(sessionId),
+            () => this.codexAcpClient.auxiliaryThreadConfig(),
         );
     }
 

@@ -157,6 +157,12 @@ The adapter restarts the Codex app-server when it dies (for example, killed for 
   are not in the process arguments. Codex 0.166 and later refuse input for a thread whose provider is not the one of
   its app-server, so a `providers/set`, `providers/disable` or `authenticate` that changes the provider restarts the
   app-server even when no session is open.
+- Every thread that the adapter starts for a `providers/set` or `gateway` auth gateway, the title thread included,
+  gets `features.unbounded_connection_retries = false`.
+  Codex otherwise retries a refused connection to the gateway without a limit ("Reconnecting... waiting for network"),
+  and the prompt never ends. With the bounded retries the turn fails after `stream_max_retries` attempts (about 25
+  seconds by default) with "Connection failed: error sending request", and the next prompt connects again. The
+  feature in `CODEX_CONFIG` takes precedence.
 - After `CODEX_ACP_APP_SERVER_CRASH_LIMIT` crashes in the crash window the adapter stops restarting it and says so,
   with the stderr of the last crash.
   A session that the app-server died opening twice in 30 minutes is not opened again for the rest of that time, so

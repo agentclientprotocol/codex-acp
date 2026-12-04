@@ -111,3 +111,21 @@ describe("TitleGenerator prompt", () => {
         expect(text.endsWith(`User's first message:\n${"a".repeat(3_999)}`)).toBe(true);
     });
 });
+
+describe("TitleGenerator thread config", () => {
+    it.each([
+        ["the config it is given", {features: {unbounded_connection_retries: false}}, {config: {features: {unbounded_connection_retries: false}}}],
+        ["no config without one", null, {}],
+    ])("starts the title thread with %s", async (_name, config, expected) => {
+        const threadStart = vi.fn().mockRejectedValue(new Error("stop after capturing config"));
+        const generator = new TitleGenerator(
+            {threadStart} as unknown as CodexAppServerClient, "thread-id", "/test/cwd", () => "unset", async () => {},
+            undefined, () => config,
+        );
+
+        generator.onUserMessage("hello");
+        await generator.waitForIdle(5_000);
+
+        expect(threadStart).toHaveBeenCalledWith({cwd: "/test/cwd", ephemeral: true, ...expected});
+    });
+});
