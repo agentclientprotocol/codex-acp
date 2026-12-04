@@ -483,10 +483,10 @@ describe("CodexACPAgent - an unavailable account read", () => {
         });
     });
 
-    it("fails the load with the error of a refused token, as before", async () => {
+    it("fails the load with auth_required when the read finds a revoked token", async () => {
         const fixture = fixtureWithSession();
         const appServer = fixture.getCodexAppServerClient();
-        appServer.accountRead = vi.fn().mockRejectedValue(new ResponseError(-32603, "workspace routing discovery unauthorized (401)"));
+        appServer.accountRead = vi.fn().mockRejectedValue(unauthorized());
         await initialize(fixture);
 
         await expect(fixture.getCodexAcpAgent().loadSession({sessionId: SESSION_ID, cwd: "/test/project", mcpServers: []}))
