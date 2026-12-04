@@ -317,6 +317,8 @@ type HistoryReplayState = {
     subagents: SubagentEventRouter;
     delivery?: AcpClientDelivery;
     strictChildHistory?: boolean;
+    /** A read collects the `disconnected` states of native children here and sends them after the history. */
+    currentState?: Array<() => Promise<void>>;
     asyncTasks?: CodexBackgroundTasks;
     availableModels?: Array<Model>;
     currentModelId?: string;
@@ -2256,6 +2258,7 @@ export class CodexAcpServer {
             subagents,
             delivery,
             strictChildHistory: snapshot !== undefined,
+            ...(snapshot ? {currentState: []} : {}),
         };
         const history = snapshot && read.thread.historyMode === "paginated" ? snapshot.storage.observe(read.history) : read.history;
         const readHistory = () => this.streamThreadHistory(sessionId, read.thread, history, replayState, isOpen);
@@ -2268,6 +2271,8 @@ export class CodexAcpServer {
         } else {
             await readHistory();
         }
+        const {currentState} = replayState;
+        if (snapshot && currentState) await snapshot.currentState(async () => { for (const send of currentState) await send(); });
         assertOpen();
         return {anchor: delivery.entities.after(sessionId), thread: read.thread, title: replayState.sessionTitle};
     }
@@ -4620,11 +4625,14 @@ export class CodexAcpServer {
         }
         for (const child of announced.values()) {
             if (child.terminal) continue;
-            await session.update({
+            const report = () => session.update({
                 sessionUpdate: "subagent_state_update",
                 subagentSessionId: child.sessionId,
                 state: "disconnected",
             });
+            // A later root item must not move this state, so a read sends it after the history.
+            if (sessionState.currentState) sessionState.currentState.push(report);
+            else await report();
         }
     }
 
