@@ -1,6 +1,7 @@
 [
   {
     "excludeTurns": true,
+    "deferGoalContinuation": true,
     "config": {
       "features": {
         "cwd_relative_turn_diffs": false

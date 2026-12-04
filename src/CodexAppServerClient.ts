@@ -693,7 +693,7 @@ export class CodexAppServerClient {
         return await this.sendRequest({ method: "thread/resume", params: params });
     }
 
-    async threadFork(params: ThreadForkParams): Promise<ExperimentalThreadForkResponse> {
+    async threadFork(params: ExperimentalThreadForkParams): Promise<ExperimentalThreadForkResponse> {
         return await this.sendRequest({ method: "thread/fork", params: params });
     }
 
@@ -1463,6 +1463,11 @@ type ExperimentalThreadPermissions = {
 export type ExperimentalThreadStartResponse = ThreadStartResponse & ExperimentalThreadPermissions;
 export type ExperimentalThreadResumeResponse = ThreadResumeResponse & ExperimentalThreadPermissions;
 export type ExperimentalThreadForkResponse = ThreadForkResponse & ExperimentalThreadPermissions;
+
+export type ExperimentalThreadForkParams = ThreadForkParams & {
+    /** Inherit the current goal without starting automatic continuation until an explicit turn. */
+    deferGoalContinuation?: boolean;
+};
 
 export type ExperimentalTurnStartParams = TurnStartParams & {
     permissions?: string | null;
