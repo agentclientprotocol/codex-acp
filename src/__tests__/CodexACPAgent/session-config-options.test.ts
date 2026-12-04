@@ -542,6 +542,44 @@ describe("Session config options", () => {
         expect(codexAcpAgent.getSessionState("session-id").currentModelId).toBe("fast-model[high]");
     });
 
+    it("persists the selected model to the Codex thread so compaction uses it", async () => {
+        const {fast, slow} = buildModels();
+        const {codexAcpAgent, fixture} = await createSession("fast-model[high]", [fast, slow]);
+        const settingsUpdate = vi.spyOn(fixture.getCodexAppServerClient(), "threadSettingsUpdate")
+            .mockResolvedValue(undefined);
+
+        await codexAcpAgent.setSessionConfigOption({
+            sessionId: "session-id",
+            configId: MODEL_CONFIG_ID,
+            value: "slow-model",
+        });
+
+        expect(settingsUpdate).toHaveBeenCalledWith({
+            threadId: "session-id",
+            model: "slow-model",
+            effort: "low",
+        });
+    });
+
+    it("persists a reasoning effort change to the Codex thread", async () => {
+        const {fast} = buildModels();
+        const {codexAcpAgent, fixture} = await createSession("fast-model[medium]", [fast]);
+        const settingsUpdate = vi.spyOn(fixture.getCodexAppServerClient(), "threadSettingsUpdate")
+            .mockResolvedValue(undefined);
+
+        await codexAcpAgent.setSessionConfigOption({
+            sessionId: "session-id",
+            configId: REASONING_EFFORT_CONFIG_ID,
+            value: "high",
+        });
+
+        expect(settingsUpdate).toHaveBeenCalledWith({
+            threadId: "session-id",
+            model: "fast-model",
+            effort: "high",
+        });
+    });
+
     it("refreshes the cached model list when unstable_setSessionModel picks a freshly fetched model", async () => {
         const fixture = createCodexMockTestFixture();
         const codexAcpAgent = fixture.getCodexAcpAgent();

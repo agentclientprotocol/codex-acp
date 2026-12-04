@@ -3476,6 +3476,9 @@ export class CodexAcpServer {
 
     private async applySessionConfigOption(sessionState: SessionState, params: acp.SetSessionConfigOptionRequest): Promise<void> {
         await this.updateSessionConfig(sessionState, () => this.changeConfigOption(sessionState, params));
+        if (params.configId === MODEL_CONFIG_ID || params.configId === REASONING_EFFORT_CONFIG_ID) {
+            await this.persistModelAndEffortToThread(sessionState);
+        }
     }
 
     private async applyInitialConfigOptions(
@@ -3638,6 +3641,25 @@ export class CodexAcpServer {
         sessionState.currentModelSupportsFast = modelSupportsFast(model);
     }
 
+    /**
+     * Keep the Codex thread's model/effort in sync with the ACP selection.
+     *
+     * `thread/compact/start` carries only a thread id, so compaction uses the
+     * model stored on the thread. Ordinary turns pass `model` on `turn/start`
+     * and therefore already follow the ACP selection; without this write-back
+     * a compaction silently falls back to the model from config.toml, which
+     * may be retired or unavailable. See #336.
+     */
+    private async persistModelAndEffortToThread(sessionState: SessionState): Promise<void> {
+        if (this.recovery !== null && !this.recovery.sessionIsLive(sessionState)) return;
+        const {model, effort} = ModelId.fromString(sessionState.currentModelId);
+        await this.runWithProcessCheck(() => this.codexAcpClient.appServerClient.threadSettingsUpdate({
+            threadId: sessionState.sessionId,
+            model,
+            effort: effort as ReasoningEffort,
+        }));
+    }
+
     async unstable_setSessionModel(params: LegacySetSessionModelRequest): Promise<LegacySetSessionModelResponse> {
         this.assertInstructionsReady(params.sessionId);
         logger.log("Set session model requested", {
@@ -3670,6 +3692,7 @@ export class CodexAcpServer {
             this.applyModelAndEffort(sessionState, model, reasoningEffort);
             (sessionState.localConfigOverrides ??= new Set()).add(MODEL_CONFIG_ID).add(REASONING_EFFORT_CONFIG_ID);
         });
+        await this.persistModelAndEffortToThread(sessionState);
 
         return {};
     }
