@@ -1425,6 +1425,12 @@ export class CodexAcpClient {
         return providerStartupConfig(this.modelProvider, this.config, this.gatewayConfig);
     }
 
+    /** The config of a thread that the adapter starts without the session config, such as the title thread. */
+    auxiliaryThreadConfig(): JsonObject | null {
+        const retryFeatures = this.gatewayConfig !== null ? gatewayConnectionRetryFeatures(this.config) : null;
+        return retryFeatures === null ? null : {features: retryFeatures};
+    }
+
     private async getResumeModelProvider(): Promise<string> {
         // Prefer an explicit/gateway provider, then the provider persisted in Codex config.
         // Keep OpenAI as the final fallback for ChatGPT-authenticated sessions without a configured provider.
@@ -2084,10 +2090,34 @@ function mergeGatewayConfig(config: JsonObject, gatewayConfig: GatewayConfig | n
         }
 
         newConfig["model_providers"][gatewayConfig.modelProvider] = gatewayConfig.config;
-        return newConfig;
+        return boundGatewayConnectionRetries(newConfig);
     } else {
         return config;
     }
+}
+
+const UNBOUNDED_CONNECTION_RETRIES_FEATURE = "unbounded_connection_retries";
+
+/**
+ * Codex retries a refused connection without a limit ("Reconnecting... waiting for network"), so a prompt to a gateway
+ * that is gone never ends. The client runs the gateway, so the turn uses the bounded retries and then fails instead.
+ * Set per thread: the `features` table of the thread config replaces a `-c features.*` app-server override.
+ * `null` when the session config sets the feature itself.
+ */
+function gatewayConnectionRetryFeatures(config: JsonObject): JsonObject | null {
+    const features = isJsonObject(config["features"]) ? config["features"] : {};
+    if (UNBOUNDED_CONNECTION_RETRIES_FEATURE in features
+        || `features.${UNBOUNDED_CONNECTION_RETRIES_FEATURE}` in config) {
+        return null;
+    }
+    return {[UNBOUNDED_CONNECTION_RETRIES_FEATURE]: false};
+}
+
+function boundGatewayConnectionRetries(config: JsonObject): JsonObject {
+    const retryFeatures = gatewayConnectionRetryFeatures(config);
+    if (retryFeatures === null) return config;
+    const features = isJsonObject(config["features"]) ? config["features"] : {};
+    return {...config, features: {...features, ...retryFeatures}};
 }
 
 /**
