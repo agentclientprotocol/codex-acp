@@ -734,7 +734,7 @@ describe('session/prompt over ACP v2', () => {
         await expect(dump(error)).toMatchFileSnapshot('data/prompt-v2-unsupported-content.json');
     });
 
-    it('completes /goal resume with no continuation turn when no runtime turn is observed', async () => {
+    it('starts an explicit /goal resume turn when automatic continuation is deferred', async () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
         const goal = createThreadGoal({objective: "Resumed objective"});
@@ -743,12 +743,16 @@ describe('session/prompt over ACP v2', () => {
         const response = client.sendPrompt([{type: "text", text: "/goal resume"}]);
         const {messageId} = await response;
         client.emit({method: "thread/goal/updated", params: {threadId: sessionId, turnId: null, goal}});
-        // Codex reports no active runtime turn for this goal within the grace window. Codex
-        // auto-continues active goals itself, so codex-acp starts no turn of its own here.
+        // A fork can retain a goal while deferring automatic continuation until an explicit turn.
+        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1), {timeout: 3000});
+        client.emit(turnStarted());
+        client.emit(turnCompleted());
         await client.promptRunFinished();
         await settle();
 
-        expect(client.turnStartParams).toEqual([]);
+        expect(client.turnStartParams).toEqual([{threadId: sessionId, input: [
+            {type: "text", text: "Resume pursuing the current goal.", text_elements: []},
+        ]}]);
         expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
         await expect(dump(client.transcript, messageId)).toMatchFileSnapshot('data/prompt-v2-goal-resume-no-continuation.json');
     }, 10000);

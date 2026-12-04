@@ -25,6 +25,28 @@
     }
   },
   {
+    "codexRequest": "turn/start",
+    "params": {
+      "threadId": "thread-1",
+      "input": [
+        {
+          "type": "text",
+          "text": "Resume pursuing the current goal.",
+          "text_elements": []
+        }
+      ]
+    }
+  },
+  {
+    "codexResponse": "turn/start"
+  },
+  {
+    "codexNotification": "turn/started"
+  },
+  {
+    "codexNotification": "turn/completed"
+  },
+  {
     "sessionUpdate": {
       "stopReason": "end_turn",
       "background": [],
