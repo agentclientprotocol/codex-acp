@@ -1,14 +1,11 @@
 import * as rpc from "vscode-jsonrpc/node";
 import type {Message} from "vscode-jsonrpc/node";
 import type {MessageConnection} from "vscode-jsonrpc/node";
-import {spawn, type ChildProcessWithoutNullStreams} from "node:child_process";
-import {createRequire} from "node:module";
-import crossSpawn from "cross-spawn";
+import type {ChildProcessWithoutNullStreams} from "node:child_process";
 
+import {spawnCodex} from "./CodexCli";
 import {createJSONRPCReader, createJSONRPCWriter} from "./StdUtils";
 import {logger} from "./Logger";
-
-const require = createRequire(import.meta.url);
 
 export interface CodexConnection {
     readonly connection: MessageConnection
@@ -39,16 +36,7 @@ export function startCodexConnection(
 ): CodexConnection {
     const spawnEnv = env ?? process.env;
 
-    let codex: ChildProcessWithoutNullStreams;
-    if (codexPath) {
-        // cross-spawn runs `.cmd` shims through cmd.exe with correct escaping for the TOML hook override.
-        codex = process.platform === "win32"
-            ? crossSpawn(codexPath, appServerStartupArgs, {env: spawnEnv}) as ChildProcessWithoutNullStreams
-            : spawn(codexPath, appServerStartupArgs, {env: spawnEnv});
-    } else {
-        const bundledCodexPath = require.resolve("@openai/codex/bin/codex.js");
-        codex = spawn(process.execPath, [bundledCodexPath, ...appServerStartupArgs], {env: spawnEnv});
-    }
+    const codex = spawnCodex(codexPath, appServerStartupArgs, {env: spawnEnv}) as ChildProcessWithoutNullStreams;
 
     attachLogs(codex);
     // A write to a process that is dying fails with EPIPE. Without a listener that error would end the adapter.
