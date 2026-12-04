@@ -1246,7 +1246,7 @@ export class CodexAcpServer {
                 logger.log("Authentication completed");
             } else {
                 logger.log("Authentication required but no default auth request provided, return to IDE");
-                throw RequestError.authRequired();
+                throw RequestError.authRequired(undefined, requirement.reason);
             }
             return null;
         }
@@ -1691,9 +1691,8 @@ export class CodexAcpServer {
      * A newer status, from any source, also makes it old. An old answer changes nothing.
      *
      * - A read that found no login needed sets the account of the session and pushes the auth status.
-     * - A read that found that the agent needs a login (`auth_required`), or that failed because the login
-     *   does not work ({@link isAccountReadAuthFailureError}, for example a revoked token), clears the account
-     *   and pushes the `none` status at once, with no second read. The client then shows a login request,
+     * - A read that found that the agent needs a login (`auth_required`) clears the account and pushes
+     *   the `none` status at once, with no second read. The client then shows a login request,
      *   as it does for an `auth_required` error of the load.
      * - A read that failed because another client logged in or out reads the account again and pushes it.
      * - An unavailable read changes nothing.
@@ -1727,7 +1726,7 @@ export class CodexAcpServer {
             },
             async error => {
                 if (!answerIsCurrent()) return;
-                if (isAuthRequiredError(error) || isAccountReadAuthFailureError(error)) {
+                if (isAuthRequiredError(error)) {
                     logger.log("A late account read found that the agent needs a login", {error: String(error)});
                     this.lastAccountRead = {account: null, requiresOpenaiAuth: true};
                     sessionState.account = null;
