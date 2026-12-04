@@ -23,6 +23,7 @@ import {CodexSessionCompactions} from "../CodexSessionCompactions";
 import {CodexSessionToolCalls} from "../CodexSessionToolCalls";
 import {AUTH_STATUS_UPDATE_METHOD} from "../AuthStatusMeta";
 import {ClientCapabilities} from "../tool-calls/ClientCapabilities";
+import {TitleTokenUsage} from "../TitleTokenUsage";
 
 export type MethodCallEvent = { method: string; args: any[] };
 
@@ -436,6 +437,7 @@ export function createTestSessionState(overrides?: Partial<SessionState>): Sessi
         lastTokenUsage: null,
         totalTokenUsage: null,
         promptTokenUsage: null,
+        titleTokenUsage: new TitleTokenUsage(),
         threadHasHistory: true,
         hasTurn: false,
         rewindable: false,

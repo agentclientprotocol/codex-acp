@@ -1,6 +1,7 @@
 import type { CodexAppServerClient } from "./CodexAppServerClient";
-import type { Turn } from "./app-server/v2";
+import type { Turn, TurnCompletedNotification } from "./app-server/v2";
 import {settledWithin} from "./StdUtils";
+import {toTokenCount, type TokenCount} from "./TokenCount";
 
 // Use cheap model to generate a title
 export const TITLE_MODEL = "gpt-5.6-luna";
@@ -49,6 +50,7 @@ export class TitleGenerator {
         private readonly getSessionTitleSource: () => string,
         private readonly publishFallback: (promptText: string) => Promise<void>,
         private readonly serializeTitleWrite: SerializeTitleWrite = runTitleWriteNow,
+        private readonly reportUsage: (usage: TokenCount) => void = () => {},
     ) {}
 
     /**
@@ -127,16 +129,27 @@ export class TitleGenerator {
             ephemeral: true,
         });
 
-        const turnResult = await this.client.runTurn({
-            threadId: epThread.id,
-            input: [{
-                type: "text",
-                text: `${SYSTEM_PROMPT}\n\nUser's first message:\n${titleSource(userPromptText)}`,
-                text_elements: [],
-            }],
-            outputSchema: TITLE_OUTPUT_SCHEMA,
-            model: TITLE_MODEL,
+        // Codex reports the usage of the title turn only on its thread, whose total is the whole title turn.
+        let usage: TokenCount | null = null;
+        this.client.onServerNotification(epThread.id, notification => {
+            if (notification.method === "thread/tokenUsage/updated") usage = toTokenCount(notification.params.tokenUsage.total);
         });
+        let turnResult: TurnCompletedNotification;
+        try {
+            turnResult = await this.client.runTurn({
+                threadId: epThread.id,
+                input: [{
+                    type: "text",
+                    text: `${SYSTEM_PROMPT}\n\nUser's first message:\n${titleSource(userPromptText)}`,
+                    text_elements: [],
+                }],
+                outputSchema: TITLE_OUTPUT_SCHEMA,
+                model: TITLE_MODEL,
+            });
+        } finally {
+            this.client.clearThreadHandlers(epThread.id);
+            if (usage !== null) this.reportUsage(usage);
+        }
 
         const title = turnResult.turn.status === "completed" ? extractTitle(turnResult.turn) : null;
         if (title === null) throw new Error("Codex returned no usable session title");

@@ -1,10 +1,20 @@
 import {describe, expect, it, vi} from "vitest";
 import {TitleGenerator} from "../TitleGenerator";
 import type {CodexAppServerClient} from "../CodexAppServerClient";
+import type {ServerNotification} from "../app-server";
+import type {TokenUsageBreakdown} from "../app-server/v2";
+import {toTokenCount, type TokenCount} from "../TokenCount";
 import {deferred} from "./acp-test-utils";
 
-function createGenerator(client: Partial<CodexAppServerClient>, publishFallback: (text: string) => Promise<void> = async () => {}) {
-    return new TitleGenerator(client as CodexAppServerClient, "thread-id", "/test/cwd", () => "unset", publishFallback);
+function createGenerator(
+    client: Partial<CodexAppServerClient>,
+    publishFallback: (text: string) => Promise<void> = async () => {},
+    reportUsage?: (usage: TokenCount) => void,
+) {
+    return new TitleGenerator(
+        {onServerNotification: vi.fn(), clearThreadHandlers: vi.fn(), ...client} as CodexAppServerClient,
+        "thread-id", "/test/cwd", () => "unset", publishFallback, undefined, reportUsage,
+    );
 }
 
 describe("TitleGenerator.waitForIdle", () => {
@@ -109,5 +119,47 @@ describe("TitleGenerator prompt", () => {
 
         const text: string = runTurn.mock.calls[0]![0].input[0].text;
         expect(text.endsWith(`User's first message:\n${"a".repeat(3_999)}`)).toBe(true);
+    });
+});
+
+describe("TitleGenerator usage", () => {
+    const breakdown = (inputTokens: number, outputTokens: number): TokenUsageBreakdown => ({
+        totalTokens: inputTokens + outputTokens,
+        inputTokens,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+        outputTokens,
+        reasoningOutputTokens: 0,
+    });
+    const usageUpdate = (total: TokenUsageBreakdown): ServerNotification => ({
+        method: "thread/tokenUsage/updated",
+        params: {threadId: "ephemeral", turnId: "title-turn", tokenUsage: {total, last: total, modelContextWindow: null}},
+    });
+
+    it.each([
+        {name: "the usage of a completed title turn", status: "completed", totals: [breakdown(300, 20)], reported: [[toTokenCount(breakdown(300, 20))]]},
+        {name: "the last total of a failed title turn", status: "failed", totals: [breakdown(300, 0), breakdown(300, 0)], reported: [[toTokenCount(breakdown(300, 0))]]},
+        {name: "nothing for a title turn without usage", status: "failed", totals: [], reported: []},
+    ])("reports $name from the thread of the title", async ({status, totals, reported}) => {
+        const reportUsage = vi.fn<(usage: TokenCount) => void>();
+        let handler: ((notification: ServerNotification) => void) | undefined;
+        const clearThreadHandlers = vi.fn();
+        const generator = createGenerator({
+            threadStart: vi.fn().mockResolvedValue({thread: {id: "ephemeral"}}),
+            onServerNotification: vi.fn((threadId: string, callback: (notification: ServerNotification) => void) => {
+                if (threadId === "ephemeral") handler = callback;
+            }),
+            clearThreadHandlers,
+            runTurn: vi.fn(async () => {
+                for (const total of totals) handler!(usageUpdate(total));
+                return {turn: {status, items: []}};
+            }),
+        } as unknown as Partial<CodexAppServerClient>, async () => {}, reportUsage);
+
+        generator.onUserMessage("first prompt");
+        await generator.waitForIdle(1_000);
+
+        expect(reportUsage.mock.calls).toEqual(reported);
+        expect(clearThreadHandlers).toHaveBeenCalledWith("ephemeral");
     });
 });
