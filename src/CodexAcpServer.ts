@@ -6366,6 +6366,7 @@ export class CodexAcpServer {
                 eventHandler.recordSyntheticTerminalFailure(
                     isProcessExit ? "transport_lost" : "internal_error",
                     sessionState.currentTurnId,
+                    err,
                 );
                 const failureResponse = this.terminalFailurePromptResponse(
                     sessionState,
