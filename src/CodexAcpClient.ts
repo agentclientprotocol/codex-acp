@@ -27,7 +27,7 @@ import type {
 import type {ServiceTier} from "./app-server/ServiceTier";
 import type {JsonValue} from "./app-server/serde_json/JsonValue";
 import {ModelId} from "./ModelId";
-import {AgentMode} from "./AgentMode";
+import {AgentMode, type ModeRequirements} from "./AgentMode";
 import path from "node:path";
 import {isDeepStrictEqual} from "node:util";
 import {logger} from "./Logger";
@@ -1386,7 +1386,10 @@ export class CodexAcpClient {
     }
 
     private async readWorkspaceConfig(projectPath: string, additionalDirectories: string[]) {
-        const permissionProfiles = await this.fetchPermissionProfiles(projectPath);
+        const [permissionProfiles, modeRequirements] = await Promise.all([
+            this.fetchPermissionProfiles(projectPath),
+            this.readModeRequirements(),
+        ]);
         const effectiveConfig = await this.codexClient.configRead({includeLayers: true, cwd: projectPath});
         const readOption = workspaceOptionReader(effectiveConfig, [projectPath, ...additionalDirectories], expandConfigTables(this.config, "features"));
         // A layer's sandbox_mode selects legacy permissions and supersedes a lower layer's named profile.
@@ -1398,11 +1401,29 @@ export class CodexAcpClient {
         // Thread responses retain per-turn overrides; profile modes use the configured approval defaults.
         const permissionProfileMetadata = {
             permissionProfiles,
+            modeRequirements,
             defaultPermissionProfileId,
             ...(effectiveConfig?.config?.approval_policy != null && {approvalPolicy: effectiveConfig.config.approval_policy}),
             ...(effectiveConfig?.config?.approvals_reviewer != null && {approvalsReviewer: effectiveConfig.config.approvals_reviewer}),
         };
         return {effectiveConfig, readOption, permissionProfileMetadata};
+    }
+
+    private async readModeRequirements(): Promise<ModeRequirements | null> {
+        let requirements;
+        try {
+            requirements = (await this.codexClient.configRequirementsRead())?.requirements;
+        } catch (error) {
+            // Without the requirements every mode stays offered, as before they were read.
+            logger.log("Could not read Codex config requirements", {error: String(error)});
+            return null;
+        }
+        if (!requirements) return null;
+        return {
+            allowedApprovalPolicies: requirements.allowedApprovalPolicies,
+            allowedApprovalsReviewers: requirements.allowedApprovalsReviewers ?? null,
+            allowedSandboxModes: requirements.allowedSandboxModes,
+        };
     }
 
     private async fetchPermissionProfiles(projectPath: string): Promise<PermissionProfileSummary[]> {
@@ -1835,6 +1856,7 @@ export type SessionConfig = {
     approvalPolicy?: AskForApproval,
     approvalsReviewer?: ApprovalsReviewer,
     permissionProfiles?: PermissionProfileSummary[],
+    modeRequirements?: ModeRequirements | null,
 }
 
 function buildPromptItems(prompt: acp.ContentBlock[]): UserInput[] {

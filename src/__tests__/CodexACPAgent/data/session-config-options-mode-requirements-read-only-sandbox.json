@@ -1,0 +1,49 @@
+{
+  "modes": {
+    "availableModes": [
+      {
+        "id": "read-only",
+        "name": "Read-only",
+        "description": "Requires approval to edit files and access the internet."
+      },
+      {
+        "id": "permission-profile:team-default",
+        "name": "team-default",
+        "description": "Use the team-default Codex permission profile."
+      }
+    ],
+    "currentModeId": "read-only"
+  },
+  "modeOption": {
+    "id": "mode",
+    "name": "Mode",
+    "description": "Approval and sandboxing preset for the session",
+    "category": "mode",
+    "type": "select",
+    "currentValue": "read-only",
+    "options": [
+      {
+        "group": "sandbox-modes",
+        "name": "Sandbox Modes",
+        "options": [
+          {
+            "value": "read-only",
+            "name": "Read-only",
+            "description": "Requires approval to edit files and access the internet."
+          }
+        ]
+      },
+      {
+        "group": "permission-profiles",
+        "name": "Permission Profiles",
+        "options": [
+          {
+            "value": "permission-profile:team-default",
+            "name": "team-default",
+            "description": "Use the team-default Codex permission profile."
+          }
+        ]
+      }
+    ]
+  }
+}
