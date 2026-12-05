@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.14.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.13.0...v2.14.0) (2026-12-05)
+
+
+### Features
+
+* answer _providers/models with the known Codex models (IJAI-7608) ([#828](https://github.com/agentclientprotocol/codex-acp/issues/828)) ([dc65c0e](https://github.com/agentclientprotocol/codex-acp/commit/dc65c0e2fb02d43ab98cb34dbb15c6cbff255c56))
+
+
+### Bug Fixes
+
+* end gateway turns when the gateway refuses connections (IJAI-6685) ([#846](https://github.com/agentclientprotocol/codex-acp/issues/846)) ([0810647](https://github.com/agentclientprotocol/codex-acp/commit/081064778e57de696765fdc2260abb8aa2d3bd0a))
+* respect managed approval requirements in modes and AIR failure titles (IJAI-7269) ([#848](https://github.com/agentclientprotocol/codex-acp/issues/848)) ([c2fa0a4](https://github.com/agentclientprotocol/codex-acp/commit/c2fa0a4225df83c690daeff03b7834e93af54914))
+* update codex to 0.173.0 ([#837](https://github.com/agentclientprotocol/codex-acp/issues/837)) ([02280f2](https://github.com/agentclientprotocol/codex-acp/commit/02280f2189f37d647b4e7785a109d30a511698b6))
+* update codex to 0.174.0 ([#844](https://github.com/agentclientprotocol/codex-acp/issues/844)) ([15bfd62](https://github.com/agentclientprotocol/codex-acp/commit/15bfd62234d005aa6f381fa70255b07852b3db81))
+
 ## [2.13.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.12.1...v2.13.0) (2026-12-02)
 
 
