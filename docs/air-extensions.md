@@ -954,9 +954,10 @@ They are not assistant text and not temporary banners.
 
 ### Activation
 
-The extension is active when the client declares `sessionFailure`.
+The extension is active when the client declares `sessionFailure`, on ACP v1 or v2.
 Without it, the adapter keeps the legacy behavior:
 JSON-RPC errors, `Warning:` and `Config warning:` text chunks, and `session_info_update._meta.codex.error`.
+With it, a failed prompt is reported as described in [Prompt failures](#prompt-failures).
 
 A client can also declare the ACP `clientCapabilities.session.notices`.
 Then a `warning`, `configWarning`, or `deprecationNotice` notification goes out as an ACP `notice` session update.
@@ -1005,10 +1006,21 @@ It does not go out as a `sessionFailure` record. Errors still use `sessionFailur
 
 ### Delivery
 
-- A terminal failure of the running turn goes on the `PromptResponse._meta` with `stopReason: end_turn`.
-  The response keeps `_meta.quota` next to it.
+- A terminal failure of the running turn ends the prompt, see [Prompt failures](#prompt-failures).
 - A retry warning, a failure of another turn, a failure after the prompt ended, and a notice go in a `session_info_update`.
 - A warning does not end a turn.
+
+### Prompt failures
+
+A prompt fails when its turn fails, or when an app-server request of the prompt fails, for example a rejected `turn/start`.
+
+| Protocol | Failure | The client gets |
+| --- | --- | --- |
+| v1 | any | A `PromptResponse` with `stopReason: end_turn` and the record in `_meta.jetbrains.air`, next to `_meta.quota`. The request does not fail. |
+| v2 | before the user message is inserted | The `session/prompt` request fails. The error message is the record's title. The code is the code of the app-server error, `1001` for an app-server exit, and `-32603` for an unexpected adapter error. The record is not sent. |
+| v2 | after the user message is inserted | A `state_update` with `state: idle` and `stopReason: error`. Its `error.message` is the record's title, and its `_meta.jetbrains.air` holds the record. |
+
+An ACP request error, such as `authRequired` or invalid params, ends the prompt with that error on both versions and sends no record.
 
 ### Categories and actions
 
@@ -1020,7 +1032,7 @@ It does not go out as a `sessionFailure` record. Errors still use `sessionFailur
 | `contextWindowExceeded`, `sessionBudgetExceeded` | `limit` | `new_session` |
 | `cyberPolicy`, `misalignmentPolicyViolation`, `badRequest` | `request` | none |
 | `serverOverloaded` | `service` | `retry` |
-| `internalServerError`, an unexpected adapter error | `service` | `retry`, `new_session` |
+| `internalServerError`, an app-server request that Codex rejects, an unexpected adapter error | `service` | `retry`, `new_session` |
 | `threadRollbackFailed`, `sandboxError`, `activeTurnNotSteerable`, `other`, unknown | `service` | `retry` |
 | `warning`, `configWarning`, `deprecationNotice` notifications | `unknown` | none |
 
@@ -1038,6 +1050,7 @@ The client must not infer actions from the category.
 ### Title and details
 
 The title is the Codex error or warning message.
+An app-server request that Codex rejects, such as a `turn/start` with settings that managed requirements disallow, uses the message of the rejection.
 An app-server exit uses `Connection to Codex was lost.`
 An unexpected adapter error uses `Codex encountered an internal error.`
 A notice with details puts `summary — details` in the title when that fits in 240 characters.

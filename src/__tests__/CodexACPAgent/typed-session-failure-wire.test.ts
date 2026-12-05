@@ -1,5 +1,6 @@
 import {describe, expect, it, vi} from "vitest";
 import * as acp from "@agentclientprotocol/sdk/unstable";
+import {ResponseError} from "vscode-jsonrpc";
 import {CodexAppServerClient} from "../../CodexAppServerClient";
 import {CodexAcpClient} from "../../CodexAcpClient";
 import {CodexAcpServer} from "../../CodexAcpServer";
@@ -79,6 +80,50 @@ describe("typed session failures over ACP transport", () => {
         });
         expect(JSON.stringify(response)).not.toContain("secret process stderr");
         expect(JSON.stringify(response)).not.toContain("raw transport rejection");
+        expect(fixture.updates).toEqual([]);
+    });
+
+    const rejectedSettings = "invalid thread settings override: invalid value for `approvals_reviewer`: "
+        + "`AutoReview` is not in the allowed set [User] (set by enterprise-managed requirements)";
+    it.each([
+        {failure: "an app-server rejection", error: new ResponseError(-32600, rejectedSettings), title: rejectedSettings},
+        {failure: "an unexpected adapter error", error: new Error("raw adapter error"), title: "Codex encountered an internal error."},
+    ])("titles the prompt failure of $failure with its readable message", async ({error, title}) => {
+        const fixture = createWireFixture();
+        await fixture.initialize();
+        const sessionState = createTestSessionState({sessionId: "wire-turn-start-failure", account: {type: "apiKey"}});
+        vi.spyOn(fixture.server, "getSessionState").mockReturnValue(sessionState);
+        vi.spyOn(fixture.appServer, "turnStart").mockRejectedValue(error);
+
+        const response = await fixture.client.request(acp.methods.agent.session.prompt, {
+            sessionId: sessionState.sessionId,
+            prompt: [{type: "text", text: "trigger turn/start failure"}],
+        });
+
+        expect(response).toMatchObject({
+            stopReason: "end_turn",
+            _meta: {
+                jetbrains: {
+                    air: {
+                        sessionFailure: {category: "service", severity: "error", title, actions: ["retry", "new_session"]},
+                    },
+                },
+            },
+        });
+        expect(JSON.stringify(response)).not.toContain("raw adapter error");
+    });
+
+    it("rejects the prompt with an ACP request error instead of a record", async () => {
+        const fixture = createWireFixture();
+        await fixture.initialize();
+        const sessionState = createTestSessionState({sessionId: "wire-request-error", account: {type: "apiKey"}});
+        vi.spyOn(fixture.server, "getSessionState").mockReturnValue(sessionState);
+        vi.spyOn(fixture.appServer, "turnStart").mockRejectedValue(acp.RequestError.invalidParams(undefined, "bad prompt"));
+
+        await expect(fixture.client.request(acp.methods.agent.session.prompt, {
+            sessionId: sessionState.sessionId,
+            prompt: [{type: "text", text: "trigger request error"}],
+        })).rejects.toMatchObject({code: -32602});
         expect(fixture.updates).toEqual([]);
     });
 
