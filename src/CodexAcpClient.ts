@@ -942,6 +942,8 @@ export class CodexAcpClient {
 
     subagentThreadIds(rootSessionId: string): string[] { return this.subagents.childThreadIds(rootSessionId); }
 
+    workingSubagents(rootSessionId: string): Array<string | null> { return this.subagents.workingChildren(rootSessionId); }
+
     readSubagentThread(threadId: string): Promise<Thread | null> { return this.subagents.readChildThread(threadId); }
 
     private liveThreadOptions(threadId: string, fallback?: LiveSessionOptions): LiveSessionOptions | undefined {

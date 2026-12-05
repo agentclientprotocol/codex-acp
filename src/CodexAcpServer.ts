@@ -265,6 +265,7 @@ import {
     AIR_KNOWN_MODELS_KEY,
     AIR_SESSION_FAILURE_KEY,
     AIR_SESSION_REWIND_KEY,
+    AIR_SESSION_STATE_KEY,
     clientSupportsAirCapability,
     isAirClient,
     JETBRAINS_META_KEY,
@@ -275,6 +276,7 @@ import {SessionIndexService} from "./SessionIndexService";
 import type {SessionIndexTitleState} from "./SessionIndexTitles";
 import {ASYNC_TASK_STOP_METHOD} from "./async-tasks/AsyncTaskExtension";
 import {CodexBackgroundTasks} from "./async-tasks/CodexBackgroundTasks";
+import {AirSessionState, type AirBackgroundWork} from "./AirSessionState";
 import {clientSupportsCompaction, CodexSessionCompactions, createCompactionUpdate} from "./CodexSessionCompactions";
 import {CodexSessionToolCalls} from "./CodexSessionToolCalls";
 import {
@@ -374,6 +376,8 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
     subagents: SubagentEventRouter;
     subagentTransition?: Promise<void>;
     asyncTasks: CodexBackgroundTasks;
+    /** Set for an AIR client on ACP v1 that declared the session state report. */
+    airSessionState?: AirSessionState | undefined;
     compactions: CodexSessionCompactions;
     toolCallReports: ToolCallReports;
     /**
@@ -919,8 +923,12 @@ export class CodexAcpServer {
     }
 
     private observeSubagentWorkEnd(sessionId: string, event: ServerNotification): void {
-        const router = this.sessions.get(sessionId)?.subagents;
-        if (router instanceof StandardSubagentEventRouter) router.observeWorkEnd(event);
+        const session = this.sessions.get(sessionId);
+        if (session?.subagents instanceof StandardSubagentEventRouter) session.subagents.observeWorkEnd(event);
+        if ((event.method === "turn/started" || event.method === "turn/completed" || event.method === "thread/closed")
+            && event.params.threadId !== sessionId) {
+            void session?.airSessionState?.backgroundChanged();
+        }
     }
 
     async initialize(
@@ -1065,6 +1073,7 @@ export class CodexAcpServer {
                 AIR_CODEX_HOOKS_KEY,
                 ...(this.supportsSessionRewind() ? [AIR_SESSION_REWIND_KEY] : []),
                 AIR_KNOWN_MODELS_KEY,
+                AIR_SESSION_STATE_KEY,
                 ...this.sessionIndex.agentCapabilities(),
             ]
             : [
@@ -1541,6 +1550,7 @@ export class CodexAcpServer {
         }
         const sessionMcpServers = this.resolveSessionMcpServers(requestedMcpServers, operation === "resume");
         if (this.setupResponseOrdering && operation !== "resume") this.clientDelivery.beginSessionSetup(sessionId);
+        const airSessionState = this.createAirSessionState(sessionId);
         const sessionState: SessionState = {
             sessionId: sessionId,
             ...this.createSessionOptionState(sessionMetadata, operation === "resume" ? this.sessions.get(sessionId) : undefined),
@@ -1569,7 +1579,8 @@ export class CodexAcpServer {
             sessionTitle: sessionMetadata.sessionTitle ?? sessionMetadata.sessionPreviewTitle ?? null,
             sessionTitleSource: sessionMetadata.sessionTitle ? "explicit" : operation === "resume" ? "unknown" : "unset",
             subagents: this.createSubagentRouter(sessionId, false, sessionMetadata.rolloutPath),
-            asyncTasks: this.createAsyncTasks(sessionId),
+            asyncTasks: this.createAsyncTasks(sessionId, airSessionState),
+            airSessionState,
             compactions: new CodexSessionCompactions(),
             toolCallReports: this.clientDelivery.reports,
             openToolCalls: new CodexSessionToolCalls(),
@@ -1756,7 +1767,7 @@ export class CodexAcpServer {
         return a === b;
     }
 
-    private createAsyncTasks(sessionId: string): CodexBackgroundTasks {
+    private createAsyncTasks(sessionId: string, airSessionState?: AirSessionState): CodexBackgroundTasks {
         const existing = this.sessions.get(sessionId)?.asyncTasks;
         if (this.protocolVersion === 2 && existing) return existing;
         return new CodexBackgroundTasks(
@@ -1766,7 +1777,30 @@ export class CodexAcpServer {
             new ACPSessionConnection(this.connection, sessionId),
             this.protocolVersion === 2,
             this.usesStandardSubagents(),
+            airSessionState ? () => void airSessionState.backgroundChanged() : undefined,
         );
+    }
+
+    private createAirSessionState(sessionId: string): AirSessionState | undefined {
+        if (this.protocolVersion !== 1 || !clientSupportsAirCapability(this.clientCapabilities, AIR_SESSION_STATE_KEY)) {
+            return undefined;
+        }
+        return new AirSessionState(new ACPSessionConnection(this.connection, sessionId), () => this.airBackgroundWork(sessionId));
+    }
+
+    /** The work of a session that still runs or is scheduled while no turn of the session runs. */
+    private airBackgroundWork(sessionId: string): AirBackgroundWork[] {
+        const session = this.sessions.get(sessionId);
+        // A close stops the work of the session, and nothing continues a goal that is still active.
+        if (!session || this.sessionIsClosing(sessionId)) return [];
+        const goal = session.currentGoal;
+        return [
+            ...session.asyncTasks.running(sessionId).map(command => ({type: "shell", title: command})),
+            ...this.codexAcpClient.workingSubagents(sessionId)
+                .map(path => ({type: "subagent", title: path === null ? "Subagent" : nameFromAgentPath(path, "Subagent")})),
+            // Codex continues an active goal in turns that it starts itself.
+            ...(goal?.status === "active" ? [{type: "goal", title: goal.objective}] : []),
+        ];
     }
 
     private installSessionState(
@@ -1888,13 +1922,15 @@ export class CodexAcpServer {
      */
     private async trackCodexForegroundWork(sessionState: SessionState, event: ServerNotification): Promise<void> {
         const v2 = AcpV2Connection.of(this.connection);
-        if (v2 && (event.method === "thread/closed" || event.method === "thread/archived"
+        const threadLost = (event.method === "thread/closed" || event.method === "thread/archived"
             || event.method === "thread/status/changed" && event.params.status.type === "notLoaded")
-            && event.params.threadId === sessionState.sessionId && !this.sessionIsClosing(sessionState.sessionId)) {
+            && event.params.threadId === sessionState.sessionId && !this.sessionIsClosing(sessionState.sessionId);
+        if (v2 && threadLost) {
             sessionState.codexReportedRunningTurnId = null;
             await this.reportCodexTurnState(sessionState.sessionId, {state: "unknown"});
             this.releaseRuntimeTurn(sessionState.sessionId);
         }
+        if (threadLost) await sessionState.airSessionState?.report("ended");
         // Active with no waits means Codex is running, even when no item is currently streaming.
         // Nonempty flags only count pending requests; they do not prove aggregate blocking.
         if (event.method === "thread/status/changed" && event.params.threadId === sessionState.sessionId
@@ -1961,7 +1997,8 @@ export class CodexAcpServer {
 
     /**
      * Prompt-owned workflows may span several runtime turns; their caller reports the final idle.
-     * Runtime starts report running independently of insertion. v1 has no foreground-state updates.
+     * Runtime starts report running independently of insertion. v1 has no foreground-state updates:
+     * there an AIR client that declared the session state report gets the state of each runtime turn.
      */
     private async reportCodexTurnState(sessionId: string, state: acpV2.StateUpdate): Promise<void> {
         if (this.v2PromptsInFlight.has(sessionId) && state.state === "idle" && !this.sessionIsClosing(sessionId)) {
@@ -1970,6 +2007,9 @@ export class CodexAcpServer {
         if (state.state === "idle") this.finishSteerLandings(sessionId, state.stopReason === "cancelled");
         const session = new ACPSessionConnection(this.connection, sessionId);
         if (session.protocolVersion !== 2) {
+            if (state.state === "running" || state.state === "idle") {
+                await this.sessions.get(sessionId)?.airSessionState?.report(state.state);
+            }
             return;
         }
         try {
@@ -2953,9 +2993,9 @@ export class CodexAcpServer {
                 // would otherwise leave the session wedged at `running` forever (an R13 MUST
                 // violation) and `isSessionBusy` stuck true. Drain the old client's queue first so
                 // an already-buffered `turn/completed` still clears this normally; only a turn
-                // genuinely orphaned by the restart gets force-closed. No-op on v1 (no state
-                // channel) and while a v2 prompt is in flight for the session (its own `idle`
-                // closes the state). This must happen before this session's tracker is registered
+                // genuinely orphaned by the restart gets force-closed. No-op on v1 without the AIR
+                // session state report and while a v2 prompt is in flight for the session (its own
+                // `idle` closes the state). This must happen before this session's tracker is registered
                 // and it's resumed: Codex can auto-start a continuation turn within a few ms of
                 // `thread/resume`'s response, and that turn's own `running` would otherwise be
                 // mistaken for the cut-off one and cancelled instead.
@@ -2971,6 +3011,8 @@ export class CodexAcpServer {
                     await this.reportCodexTurnState(session.sessionId, {state: "idle", stopReason: "cancelled"});
                     this.releaseRuntimeTurn(session.sessionId);
                 }
+                // The subagents of the session worked in the process that the restart replaced.
+                void session.airSessionState?.backgroundChanged();
 
                 session.asyncTasks.setAppServer(replacement.appServerClient);
                 session.titleGen?.rebindAppServer(replacement.appServerClient);
@@ -3156,6 +3198,7 @@ export class CodexAcpServer {
                             .catch(error => logger.error("Failed to report child observability loss", error));
                         session.subagents = this.createSubagentRouter(session.sessionId);
                     }
+                    void session.airSessionState?.report("ended");
                     session.asyncTasks.finishAll("failed").catch(error => {
                         logger.error("Failed to finish background terminal tasks after the Codex process exited", error);
                     });
@@ -4224,6 +4267,7 @@ export class CodexAcpServer {
             return;
         }
         sessionState.currentGoal = snapshot;
+        void sessionState.airSessionState?.goalChanged();
         await publishGoalSessionInfo(new ACPSessionConnection(this.connection, sessionState.sessionId),
             snapshot, sessionState.clientCapabilities.airClient);
     }
@@ -4355,6 +4399,7 @@ export class CodexAcpServer {
         }
         const sessionMcpServers = this.resolveSessionMcpServers(requestedMcpServers, true);
         const savedTitle = normalizeSessionTitle(thread.name);
+        const airSessionState = this.createAirSessionState(sessionId);
         const sessionState: SessionState = {
             sessionId: sessionId,
             ...this.createSessionOptionState(sessionMetadata, this.sessions.get(sessionId)),
@@ -4383,7 +4428,8 @@ export class CodexAcpServer {
             sessionTitle: savedTitle,
             sessionTitleSource: savedTitle === null ? "unset" : "explicit",
             subagents: this.createSubagentRouter(sessionId, true, sessionMetadata.rolloutPath),
-            asyncTasks: this.createAsyncTasks(sessionId),
+            asyncTasks: this.createAsyncTasks(sessionId, airSessionState),
+            airSessionState,
             compactions: new CodexSessionCompactions(),
             toolCallReports: this.clientDelivery.reports,
             openToolCalls: new CodexSessionToolCalls(),

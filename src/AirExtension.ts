@@ -36,6 +36,7 @@ export const AIR_CODEX_HOOKS_KEY = "codexHooks";
 export const AIR_CONTENT_DELTA_KEY = "contentDelta";
 export const AIR_SUBAGENT_KEY = "subagent";
 export const AIR_SESSION_REWIND_KEY = "sessionRewind";
+export const AIR_SESSION_STATE_KEY = "sessionState";
 export const AIR_CUSTOM_ANSWER_KEY = "customAnswer";
 export const AIR_CUSTOM_ANSWER_FIELDS_KEY = "customAnswerFields";
 export const AIR_KNOWN_MODELS_KEY = "knownModels";

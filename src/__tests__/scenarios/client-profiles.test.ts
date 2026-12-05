@@ -762,7 +762,9 @@ describe("AIR", () => {
         expect(air(message!["_meta"])).toEqual({version: 1, phase: "final_answer"});
         expect(updates("air", "goal-update").filter(update => update["_meta"] !== undefined).map(update => air(update["_meta"])))
             .toEqual([
+                {version: 1, sessionState: {state: "idle", background: [{type: "goal", title: "Ship it"}]}},
                 {version: 1, goal: expect.objectContaining({objective: "Ship it", status: "active"})},
+                {version: 1, sessionState: {state: "idle", background: []}},
                 {version: 1, goal: null},
             ]);
         const newSession = response("air", "command-output-stdin", "session/new");
