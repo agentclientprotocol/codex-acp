@@ -109,11 +109,13 @@ describe("Approval Events", () => {
 
     describe("command approvals", () => {
         it.each([
-            ["unifiedExecStartup", "exec_command"],
-            ["unifiedExecInteraction", "write_stdin"],
-            ["agent", undefined],
-            ["userShell", undefined],
-        ] as const)("uses only a known tool name for %s command approvals", async (source, name) => {
+            ["unifiedExecStartup", "exec_command", {}],
+            ["unifiedExecInteraction", "write_stdin", {}],
+            ["agent", "exec_command", {}],
+            ["userShell", "exec_command", {}],
+            ["unifiedExecStartup", "write_stdin", {kind: "writeStdin", approvalId: "stdin-approval"}],
+            ["unifiedExecStartup", "exec_command", {kind: "writeStdin"}],
+        ] as const)("uses a stable operation name for %s command approvals", async (source, name, overrides: Partial<CommandParams>) => {
             const prompt = setupSessionWithPendingPrompt();
             fixture.sendServerNotification({
                 method: "item/started",
@@ -139,12 +141,21 @@ describe("Approval Events", () => {
                 },
             });
             await fixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
-            fixture.clearAcpConnectionDump();
             fixture.setPermissionResponse({outcome: {outcome: "selected", optionId: ApprovalOptionId.AllowOnce}});
 
-            await fixture.sendServerRequest("item/commandExecution/requestApproval", commandParams(["accept", "cancel"]));
+            await fixture.sendServerRequest("item/commandExecution/requestApproval", commandParams(["accept", "cancel"], overrides));
 
-            expect(permissionRequest().toolCall.name).toBe(name);
+            const toolCall = permissionRequest().toolCall;
+            expect(toolCall).toMatchObject({toolCallId: overrides.approvalId ?? "command-item", name});
+            if (overrides.approvalId) {
+                expect(toolCall.status).toBe("pending");
+                const updates = fixture.getAcpConnectionEvents([]).flatMap(event =>
+                    event.method === "sessionUpdate" ? [event.args[0]?.update] : []
+                );
+                expect(updates.filter(update => update?.toolCallId === "command-item")).toEqual([
+                    expect.objectContaining({sessionUpdate: "tool_call", name: "exec_command"}),
+                ]);
+            }
             await finish(prompt);
         });
 
@@ -182,6 +193,7 @@ describe("Approval Events", () => {
             // The request carries the title that the tool call already shows, so the client keeps it.
             expect(permissionRequest().toolCall).toEqual({
                 toolCallId: "command-item",
+                name: "exec_command",
                 title: "npm test",
                 rawInput: {command: "npm test", cwd: "/workspace"},
             });
@@ -208,6 +220,7 @@ describe("Approval Events", () => {
                 sessionId,
                 toolCall: {
                     toolCallId: "command-item",
+                    name: "exec_command",
                     kind: "execute",
                     status: "pending",
                     title: "Run command with file reads",
@@ -734,6 +747,7 @@ describe("Approval Events", () => {
             // The file change already started, so the request keeps its status and kind.
             expect(permissionRequest().toolCall).toEqual({
                 toolCallId: "file-item",
+                name: "apply_patch",
                 title: "Editing files",
                 locations: [{path: "/workspace/a.ts"}, {path: "/workspace/b.ts"}],
             });

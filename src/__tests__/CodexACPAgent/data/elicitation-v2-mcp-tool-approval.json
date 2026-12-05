@@ -6,7 +6,17 @@
     "subject": {
       "toolCall": {
         "toolCallId": "mcp-write-1",
-        "kind": "execute"
+        "kind": "execute",
+        "rawInput": {
+          "server": "docs",
+          "tool": "write",
+          "arguments": {
+            "text": "Draft"
+          }
+        },
+        "_meta": {
+          "is_mcp_tool_call": true
+        }
       },
       "type": "tool_call"
     },
