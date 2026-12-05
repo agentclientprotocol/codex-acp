@@ -234,7 +234,7 @@ describe("_session/read", () => {
         expectConformingV2SessionUpdates();
     });
 
-    async function connectReader(version: 1 | 2, subagents = false, onUpdate?: (notification: Notification) => Promise<void>) {
+    async function connectReader(version: 1 | 2, subagents: boolean | "native" = false, onUpdate?: (notification: Notification) => Promise<void>) {
         const updates: Notification[] = [];
         const h = connectTestRouter(notification => {
             // Read capabilities are extensions the SDK can strip when decoding cursor updates.
@@ -249,7 +249,8 @@ describe("_session/read", () => {
             method: string, params: unknown, options?: acp.SendRequestOptions,
         ) => Promise<unknown>;
         const initialized = await request("initialize", version === 1 ? {
-            protocolVersion: 1, clientCapabilities: {session: {cursors: {}}, ...(subagents ? {subagents: {}} : {})},
+            protocolVersion: 1, clientCapabilities: {session: {cursors: {}}, ...(subagents === true ? {subagents: {}} : {}),
+                ...(subagents === "native" ? {_meta: {jetbrains: {air: {version: 1, capabilities: ["nativeSubagentSessions"]}}}} : {})},
         } : {protocolVersion: 2, info: {name: "test-client", version: "1"}});
         expect(initialized).toHaveProperty("_meta.sessionRead", {supported: true});
         return {
@@ -637,6 +638,64 @@ describe("_session/read", () => {
         const {cursorId} = expectCursor(await read({type: "start"}), 2);
         entries[entries.length - 2] = appendedCommand;
         await expect(read({type: "cursor", cursorId})).rejects.toMatchObject(invalidCursor);
+    });
+
+    it.each([
+        ["a native subagent session", 1, "native"],
+        ["a standard subagent on ACP v1", 1, true],
+        ["a standard subagent on ACP v2", 2, true],
+    ] as const)("polls a quiet cursor with %s without a full replay", async (_label, version, subagents) => {
+        const {appServer, read} = await connectReader(version, subagents);
+        const childId = "019c6e27-e55b-73d1-87d8-4e01f1f75044";
+        const start: ThreadItemEntry = {...sampleEntries[4]!, item: subagents === "native" ? {
+            type: "subAgentActivity", id: "activity-child", kind: "started", agentThreadId: childId, agentPath: "/root/worker",
+            model: null, reasoningEffort: null,
+        } : {
+            type: "collabAgentToolCall", id: "spawn-child", tool: "spawnAgent", status: "completed", senderThreadId: sessionId,
+            receiverThreadIds: [childId], prompt: "Check the workspace", model: null, reasoningEffort: null, agentsStates: {},
+        }};
+        const root = [...sampleEntries, start, agentMessage("anchor", "ROOT ANCHOR")];
+        const childTurn: Turn = {...latestTurn, id: "child-turn"};
+        const child = [{...agentMessage("child-a-1", "CHILD HISTORY"), turnId: childTurn.id}];
+        let childName = "Worker";
+        appServer.threadRead = vi.fn(async ({threadId}) => ({thread: threadId === childId
+            ? createThread({id: childId, sessionId: childId, parentThreadId: sessionId, agentRole: "worker", name: childName})
+            : createThread()}));
+        appServer.threadTurnsList = vi.fn(async ({threadId}) => ({
+            data: threadId === childId ? [childTurn] : [latestTurn], nextCursor: null, backwardsCursor: null,
+        }));
+        const items = mockPagedItems(appServer, threadId => threadId === childId ? child : root);
+        const fullReplays = () => items.mock.calls.filter(([params]) => params.threadId === sessionId && params.sortDirection === "asc").length;
+        const {cursorId} = expectCursor(await read({type: "start"}), version);
+        items.mockClear();
+
+        const quiet = await read({type: "cursor", cursorId});
+        expect(quiet.result).toEqual({cursorId});
+        expect(transcript(quiet.updates)).toEqual([]);
+        expect(fullReplays()).toBe(0);
+
+        child.push({...agentMessage("child-a-2", "CHILD APPEND"), turnId: childTurn.id});
+        const delta = await read({type: "cursor", cursorId});
+        const next = expectCursor(delta, version).cursorId;
+        expect(next).not.toBe(cursorId);
+        expect(agentTexts(delta.updates)).toEqual([[expect.any(String), "CHILD APPEND"]]);
+        expect(fullReplays()).toBeGreaterThan(0);
+
+        // The newest turn of a child can change without a new item.
+        expect((await read({type: "cursor", cursorId: next})).result).toEqual({cursorId: next});
+        items.mockClear();
+        childTurn.status = "interrupted";
+        await read({type: "cursor", cursorId: next}).catch(() => undefined);
+        expect(fullReplays()).toBeGreaterThan(0);
+
+        // A rename of a child changes its metadata without a new item.
+        const latest = await read({type: "start"});
+        const saved = expectCursor(latest, version).cursorId;
+        expect((await read({type: "cursor", cursorId: saved})).result).toEqual({cursorId: saved});
+        items.mockClear();
+        childName = "Renamed worker";
+        await read({type: "cursor", cursorId: saved}).catch(() => undefined);
+        expect(fullReplays()).toBeGreaterThan(0);
     });
 
     it("checks a recorded subagent whose history was empty when the cursor was saved", async () => {
