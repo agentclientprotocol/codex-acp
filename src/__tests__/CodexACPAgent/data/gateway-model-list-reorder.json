@@ -1,0 +1,18 @@
+[
+  {
+    "sessionId": "thread-1",
+    "currentValue": "openai/gpt-5.5",
+    "values": [
+      "mistral/devstral-3",
+      "openai/gpt-5.5"
+    ]
+  },
+  {
+    "sessionId": "thread-2",
+    "currentValue": "openai/gpt-5.5",
+    "values": [
+      "mistral/devstral-3",
+      "openai/gpt-5.5"
+    ]
+  }
+]

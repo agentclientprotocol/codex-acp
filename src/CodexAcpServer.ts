@@ -17,6 +17,7 @@ import {attributeMcpRequest} from "./mcp/McpRequestAttribution";
 import {getRequestedMcpServerNames, McpSessionStartup, parseMcpStartupAwaitTimeoutMs} from "./mcp/McpSessionStartup";
 import {
     CodexAcpClient,
+    type GatewayConfig,
     type JsonObject,
     OPENAI_PROVIDER_ID,
     type SessionMetadata,
@@ -123,6 +124,7 @@ import {SteeringQueue} from "./SteeringQueue";
 import type {TurnStartReservation} from "./TurnStartReservation";
 import type {QuotaMeta} from "./QuotaMeta";
 import {logger} from "./Logger";
+import {modelListCatalog, readBundledModelCatalog, writeModelCatalog} from "./ModelCatalog";
 import {settledWithin} from "./StdUtils";
 import type {ToolCallReports} from "./ToolCallReports";
 import {AcpClientDelivery} from "./AcpClientDelivery";
@@ -262,6 +264,7 @@ import {
     AIR_GOAL_KEY,
     AIR_EXTENSION_VERSION_KEY,
     AIR_META_KEY,
+    AIR_MODEL_LIST_KEY,
     AIR_KNOWN_MODELS_KEY,
     AIR_SESSION_FAILURE_KEY,
     AIR_SESSION_REWIND_KEY,
@@ -1064,6 +1067,7 @@ export class CodexAcpServer {
                 AIR_PLAN_CONTENT_DELTA_KEY,
                 AIR_CODEX_HOOKS_KEY,
                 ...(this.supportsSessionRewind() ? [AIR_SESSION_REWIND_KEY] : []),
+                AIR_MODEL_LIST_KEY,
                 AIR_KNOWN_MODELS_KEY,
                 ...this.sessionIndex.agentCapabilities(),
             ]
@@ -1072,6 +1076,7 @@ export class CodexAcpServer {
                 AIR_AGENT_FILE_CHANGE_REPORT_KEY,
                 AIR_CUSTOM_INSTRUCTIONS_KEY,
                 AIR_RECOMMENDED_CONFIG_VALUE_KEY,
+                AIR_MODEL_LIST_KEY,
                 AIR_KNOWN_MODELS_KEY,
                 ...this.sessionIndex.agentCapabilities(),
             ];
@@ -2880,17 +2885,70 @@ export class CodexAcpServer {
             return { };
         }
         this.appliedProviderRequest = request;
-        if (this.codexAcpClient.hasProviderRouting(gatewayConfig) && !this.providerUpdateFailed) {
+        gatewayConfig.modelCatalog = await this.writeModelCatalogFile(gatewayConfig);
+        // A newer request can apply while the catalog is written.
+        if (this.appliedProviderRequest !== request) return { };
+        const sameRouting = this.codexAcpClient.hasProviderRouting(gatewayConfig);
+        if (sameRouting && this.codexAcpClient.hasModelListRevision(gatewayConfig) && !this.providerUpdateFailed) {
             // The same routing again needs no restart. A restart would lose every session that Codex has not
             // persisted yet (no model turn). An update in flight that applies this routing still has to finish.
             logger.log("providers/set unchanged: the app-server is not restarted");
             await this.waitForProviderUpdate();
             return { };
         }
+        if (sameRouting && this.codexAcpClient.hasModelCatalog(gatewayConfig) && !this.providerUpdateFailed) {
+            // A new revision with the same catalog: Codex reads nothing new, so the app-server stays. An update in
+            // flight installs its own routing, so this one applies after it. The failure of that update belongs to
+            // its own request; after one, this request restarts the app-server below.
+            logger.log("providers/set: a new model list revision with the same catalog; the sessions take the new models", {
+                revision: gatewayConfig.modelListRevision,
+            });
+            if (this.providerUpdate !== null) await this.providerUpdate.catch(() => {});
+            if (this.appliedProviderRequest !== request) return { };
+            if (!this.providerUpdateFailed) {
+                this.codexAcpClient.setProvider(gatewayConfig);
+                try {
+                    await this.refreshSessionModels();
+                } catch (error) {
+                    // The revision is applied now, so the same request again would be unchanged. Restart instead.
+                    this.providerUpdateFailed = true;
+                    throw error;
+                }
+                return { };
+            }
+        }
+        if (sameRouting) {
+            logger.log("providers/set: a new model catalog of the same routing", {
+                revision: gatewayConfig.modelListRevision,
+            });
+        }
         this.codexAcpClient.setProvider(gatewayConfig);
         // The restarted app-server takes the listing too and does not list the models again.
         await this.enqueueProviderUpdate((client) => client.setProvider(gatewayConfig));
         return { };
+    }
+
+    /**
+     * Writes the model catalog file for the model list of `gatewayConfig` and returns its path, see
+     * `GatewayConfig.modelCatalog`. A `model_catalog_json` of the Codex config wins. When the bundled catalog cannot be
+     * read, Codex uses its fallback metadata for each model of the model list that it does not know, as without a catalog.
+     */
+    private async writeModelCatalogFile(gatewayConfig: GatewayConfig): Promise<string | null> {
+        const modelList = gatewayConfig.modelList;
+        const state = this.codexProcessState;
+        if (modelList === null || state?.config?.["model_catalog_json"] !== undefined) return null;
+        try {
+            const catalog = modelListCatalog(await readBundledModelCatalog(state?.codexPath), modelList);
+            if (catalog === null) return null;
+            const file = writeModelCatalog(catalog);
+            logger.log("The app-server gets the model catalog of the model list", {file});
+            return file;
+        } catch (error) {
+            logger.log("[WARN] The bundled model catalog of Codex cannot be read; the model list gets no catalog", {
+                error: error instanceof Error ? error.message : String(error),
+            });
+            return null;
+        }
     }
 
     async disableProvider(params: acp.DisableProviderRequest): Promise<acp.DisableProviderResponse> {
@@ -3003,7 +3061,7 @@ export class CodexAcpServer {
                     session.asyncTasks.refresh();
                     settleTrackerReady(session);
                     logger.log("Resumed session after provider restart", {sessionId: session.sessionId});
-                    if (resumed) await this.applyResumedModels(session, replacement, resumed);
+                    if (resumed) await this.applySessionModels(session, replacement, (resumed as SessionMetadata).models);
                 } catch (error) {
                     settleTrackerReady(null);
                     if (error instanceof ThreadRefusedError || error instanceof SessionReplacedError
@@ -3169,7 +3227,7 @@ export class CodexAcpServer {
                     mcpServers: session.mcpServers ?? [],
                 }, onSubscribed, session.instructions);
                 // A session the provider restart failed to resume gets the models of the routing here.
-                await this.applyResumedModels(session, client, metadata);
+                await this.applySessionModels(session, client, metadata.models);
                 return {collaborationMode: metadata.collaborationMode};
             },
             applyCollaborationMode: (session, client) =>
@@ -3616,15 +3674,31 @@ export class CodexAcpServer {
     }
 
     /**
-     * Takes the models of a session that a provider restart resumed: the provider decides which models there are.
-     * The session keeps its model when it can, the way a resumed thread keeps its own; see `createModelId`.
+     * Gives each open session the models of the current routing in place, with a `config_option_update` for each one
+     * whose options change. A new model list with the same catalog needs no app-server restart; see `setProvider`.
      */
-    private async applyResumedModels(sessionState: SessionState, client: CodexAcpClient, resumed: SessionMetadata): Promise<void> {
+    private async refreshSessionModels(): Promise<void> {
+        if (this.sessions.size === 0) return;
+        const appServer = this.ensureAppServer();
+        if (appServer) await appServer;
+        const client = this.codexAcpClient;
+        const models = await this.runWithProcessCheck(() => client.fetchAvailableModels(), client);
+        for (const session of this.sessions.values()) {
+            await this.applySessionModels(session, client, models);
+        }
+    }
+
+    /**
+     * Takes the models of a session after a provider change: of a session that a provider restart resumed, or of an
+     * open session for a new model list with the same catalog. The provider decides which models there are. The
+     * session keeps its model when it can, the way a resumed thread keeps its own; see `createModelId`.
+     */
+    private async applySessionModels(sessionState: SessionState, client: CodexAcpClient, models: Model[]): Promise<void> {
         await this.updateSessionConfig(sessionState, () => {
             const {model, effort} = ModelId.fromString(sessionState.currentModelId);
-            sessionState.availableModels = resumed.models;
-            sessionState.currentModelId = client.createModelId(resumed.models, model, effort as ReasoningEffort).toString();
-            const currentModel = this.findCurrentModel(resumed.models, sessionState.currentModelId);
+            sessionState.availableModels = models;
+            sessionState.currentModelId = client.createModelId(models, model, effort as ReasoningEffort).toString();
+            const currentModel = this.findCurrentModel(models, sessionState.currentModelId);
             sessionState.supportedReasoningEfforts = currentModel?.supportedReasoningEfforts ?? [];
             sessionState.supportedInputModalities = currentModel?.inputModalities ?? ["text", "image"];
             sessionState.currentModelSupportsFast = modelSupportsFast(currentModel);
@@ -3655,7 +3729,8 @@ export class CodexAcpServer {
         if (!model) throw new Error(`Unknown model ${params.modelId}`);
 
         let reasoningEffort: ReasoningEffort;
-        if (requestedEffort) {
+        // A model without effort options takes its default effort; see `createModelState`.
+        if (requestedEffort && model.supportedReasoningEfforts.length > 0) {
             const matchedEffort = findSupportedEffort(model.supportedReasoningEfforts, requestedEffort);
             if (!matchedEffort) {
                 throw new Error(`Unsupported reasoning effort ${requestedEffort} for model ${requestedModelName}`);
@@ -4248,13 +4323,18 @@ export class CodexAcpServer {
 
     private createModelState(availableModels: Model[], selectedModelId: string): LegacySessionModelState {
         const allowedModels = availableModels
-            .flatMap((model) =>
-                model.supportedReasoningEfforts.map((effort) => ({
+            .flatMap((model) => {
+                // A model of the model list that Codex does not know can have no effort options. Offer it with its default effort.
+                const hasEfforts = model.supportedReasoningEfforts.length > 0;
+                const efforts = hasEfforts
+                    ? model.supportedReasoningEfforts
+                    : [{reasoningEffort: model.defaultReasoningEffort, description: ""}];
+                return efforts.map((effort) => ({
                     modelId: ModelId.fromComponents(model, effort.reasoningEffort).toString(),
                     name: `${formatModelDisplayName(model.displayName)} (${effort.reasoningEffort})`,
-                    description: `${model.description} ${effort.description}`,
-                }))
-            );
+                    description: hasEfforts ? `${model.description} ${effort.description}` : model.description,
+                }));
+            });
         return {
             availableModels: allowedModels,
             currentModelId: selectedModelId,

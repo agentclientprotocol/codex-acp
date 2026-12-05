@@ -1,4 +1,4 @@
-import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
+import {afterEach, beforeEach, describe, expect, it, onTestFinished, vi} from "vitest";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {
     createCodexMockTestFixture,
@@ -11,6 +11,13 @@ import {
 import {OPENAI_PROVIDER_ID} from "../../CodexAcpClient";
 import {MODEL_CONFIG_ID} from "../../ModelConfigOption";
 import type {Model} from "../../app-server/v2";
+import {readBundledModelCatalog} from "../../ModelCatalog";
+
+vi.mock("../../ModelCatalog", async (importOriginal) => ({
+    ...await importOriginal<typeof import("../../ModelCatalog")>(),
+    // These tests read the models of the picker, not the catalog of the app-server.
+    readBundledModelCatalog: vi.fn(async () => ({models: []})),
+}));
 
 const GATEWAY = {
     providerId: OPENAI_PROVIDER_ID,
@@ -34,6 +41,27 @@ function listing(ids: string[]): Response {
     return Response.json({object: "list", data: ids.map(id => ({id, object: "model"}))});
 }
 
+function modelListListing(
+    revision: number,
+    entries: Array<{id: string, x_air: Record<string, unknown>, [field: string]: unknown}>,
+    bodyXAir: unknown = {v: 1},
+): Response {
+    return Response.json(
+        {object: "list", data: entries.map(entry => ({object: "model", ...entry})), x_air: bodyXAir},
+        {headers: {"X-Air-Model-List-Revision": String(revision)}},
+    );
+}
+
+function xAir(key: string, behavesAs?: string): Record<string, unknown> {
+    return {v: 1, key, ...(behavesAs === undefined ? {} : {behavesAs})};
+}
+
+function withRevision(revision: number) {
+    return {...GATEWAY, _meta: {jetbrains: {air: {modelList: {revision}}}}};
+}
+
+const AIR_CLIENT = {_meta: {jetbrains: {air: {version: 1, capabilities: []}}}};
+
 function createFixture(
     models: Model[] = codexModels(),
     restartCodexClient?: Parameters<typeof createCodexMockTestFixture>[0],
@@ -46,9 +74,9 @@ function createFixture(
     return fixture;
 }
 
-async function openSession(fixture: CodexMockTestFixture, threadModel: string) {
+async function openSession(fixture: CodexMockTestFixture, threadModel: string, threadId = "thread-id") {
     vi.spyOn(fixture.getCodexAppServerClient(), "threadStart").mockResolvedValue({
-        thread: {id: "thread-id"},
+        thread: {id: threadId},
         model: threadModel,
         modelProvider: "custom-gateway",
         reasoningEffort: "high",
@@ -90,6 +118,163 @@ describe("Gateway model discovery (providers/set)", () => {
             },
             signal: expect.any(AbortSignal),
         });
+    });
+
+    it.each([
+        ["AIR, for a listing without x_air", true, listing(["GPT-5.4-2026-03-05", "gpt-5.4-mini-20260305", "unknown-model"])],
+        ["AIR, for a listing with x_air of version 2", true, modelListListing(1, [
+            {id: "unknown-model", x_air: {v: 2, key: "unknown", rank: 0}},
+            {id: "GPT-5.4-2026-03-05", x_air: {v: 2, key: "gpt-5.4", rank: 1, behavesAs: "gpt-5.4"}},
+            {id: "gpt-5.4-mini-20260305", x_air: {v: 2, key: "mini", rank: 2, behavesAs: "gpt-5.4-mini"}},
+        ], {v: 2, ifUnknown: "show"})],
+        ["AIR, for a listing with x_air on the entries only", true, Response.json({object: "list", data: [
+            {id: "unknown-model", object: "model", x_air: xAir("unknown")},
+            {id: "GPT-5.4-2026-03-05", object: "model", x_air: xAir("gpt-5.4", "gpt-5.4")},
+            {id: "gpt-5.4-mini-20260305", object: "model", x_air: xAir("mini", "gpt-5.4-mini")},
+        ]}, {headers: {"X-Air-Model-List-Revision": "1"}})],
+    ])("narrows the models for %s as without a model list", async (_name, air, answer) => {
+        fetchMock.mockResolvedValue(answer);
+        const fixture = createFixture();
+        await fixture.getCodexAcpAgent().initialize({protocolVersion: acp.PROTOCOL_VERSION, ...(air ? {clientCapabilities: AIR_CLIENT} : {})});
+        await fixture.getCodexAcpAgent().setProvider(withRevision(1));
+
+        const models = await fixture.getCodexAcpClient().fetchAvailableModels();
+
+        await expect(JSON.stringify(models, null, 2)).toMatchFileSnapshot("data/gateway-model-discovery-narrowed.json");
+    });
+
+    it("offers the models of the model list to AIR, and a new session starts on the first one", async () => {
+        fetchMock.mockResolvedValue(modelListListing(3, [
+            {
+                id: "anthropic/claude-opus-5-5",
+                name: "Opus 5.5",
+                reasoning: {supported_efforts: ["high", "max"], default_effort: "max"},
+                x_air: xAir("opus", "gpt-5.5"),
+            },
+            {id: "openai/gpt-5.4", name: "gpt-5.4", x_air: xAir("gpt-5.4", "gpt-5.4")},
+            {id: "mistral/devstral-3", name: "Devstral 3", x_air: xAir("devstral")},
+        ]));
+        const fixture = createFixture();
+        const agent = fixture.getCodexAcpAgent();
+        await agent.initialize({protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: AIR_CLIENT});
+        await agent.setProvider(withRevision(3));
+
+        const response = await openSession(fixture, "gpt-5.4");
+
+        expect(modelOptionValues(response)).toEqual(["anthropic/claude-opus-5-5", "openai/gpt-5.4", "mistral/devstral-3"]);
+        expect(agent.getSessionState(response.sessionId).currentModelId).toBe("anthropic/claude-opus-5-5[high]");
+        const v2 = (agent as unknown as {createSessionSetupResponseV2: (state: unknown) => unknown})
+            .createSessionSetupResponseV2(agent.getSessionState(response.sessionId));
+        await expect(`${JSON.stringify({v1: {models: response.models, configOptions: response.configOptions}, v2}, null, 2)}\n`)
+            .toMatchFileSnapshot("data/gateway-model-list-session.json");
+        // A thread model that the model list offers only under another upstream id takes the first model of the model list.
+        expect(fixture.getCodexAcpClient().createModelId(await fixture.getCodexAcpClient().fetchAvailableModels(), "gpt-5.4", "medium")
+            .toString()).toBe("anthropic/claude-opus-5-5[high]");
+
+        const turnStart = mockPromptTurn(fixture, response.sessionId);
+        await agent.prompt({sessionId: response.sessionId, prompt: [{type: "text", text: "hi"}]});
+        expect(turnStart).toHaveBeenCalledWith(expect.objectContaining({model: "anthropic/claude-opus-5-5", effort: "high"}));
+    });
+
+    it("offers the models in the listing order, and a new session starts on the first one, not on the Codex default", async () => {
+        fetchMock.mockResolvedValue(modelListListing(3, [
+            {id: "openai/gpt-5.4-mini", x_air: xAir("mini", "gpt-5.4-mini")},
+            {id: "x-ai/grok-5", x_air: xAir("grok")},
+            {id: "openai/gpt-5.5", x_air: xAir("gpt-5.5", "gpt-5.5")},
+            {id: "openai/gpt-5.4", x_air: xAir("gpt-5.4", "gpt-5.4")},
+        ]));
+        const fixture = createFixture();
+        const agent = fixture.getCodexAcpAgent();
+        await agent.initialize({protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: AIR_CLIENT});
+        await agent.setProvider(withRevision(3));
+
+        const response = await openSession(fixture, "gpt-5.5");
+
+        expect(modelOptionValues(response)).toEqual(["openai/gpt-5.4-mini", "x-ai/grok-5", "openai/gpt-5.5", "openai/gpt-5.4"]);
+        expect(agent.getSessionState(response.sessionId).currentModelId).toBe("openai/gpt-5.4-mini[medium]");
+
+        const turnStart = mockPromptTurn(fixture, response.sessionId);
+        await agent.prompt({sessionId: response.sessionId, prompt: [{type: "text", text: "hi"}]});
+        expect(turnStart).toHaveBeenCalledWith(expect.objectContaining({model: "openai/gpt-5.4-mini", effort: "medium"}));
+    });
+
+    it.each<[string, Record<string, unknown>, string[]]>([
+        ["sorts them by model/list", {v: 1, onlyCompatible: true},
+            ["vendor/opus", "openai/gpt-5.4", "openai/gpt-5.4-mini"]],
+        ["keeps the listing order with keepOrder", {v: 1, onlyCompatible: true, keepOrder: true},
+            ["openai/gpt-5.4-mini", "openai/gpt-5.4", "vendor/opus"]],
+    ])("offers only the models that Codex knows with onlyCompatible, and %s", async (_name, bodyXAir, values) => {
+        fetchMock.mockResolvedValue(modelListListing(3, [
+            {id: "openai/gpt-5.4-mini", x_air: xAir("mini")},
+            {id: "x-ai/grok-5", x_air: xAir("grok", "claude-opus-5-5")},
+            {id: "openai/gpt-5.4", x_air: xAir("gpt-5.4")},
+            {id: "vendor/opus", x_air: xAir("opus", "gpt-5.5")},
+        ], bodyXAir));
+        const fixture = createFixture();
+        const agent = fixture.getCodexAcpAgent();
+        await agent.initialize({protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: AIR_CLIENT});
+        await agent.setProvider(withRevision(3));
+
+        const response = await openSession(fixture, "gpt-5.5");
+
+        expect(modelOptionValues(response)).toEqual(values);
+        expect(agent.getSessionState(response.sessionId).currentModelId).toMatch(new RegExp(`^${values[0]}\\[`));
+    });
+
+    it("gives each session the models of a new model list order in place, and restarts the child once for a new unknown model", async () => {
+        vi.mocked(readBundledModelCatalog).mockResolvedValue({
+            models: [{slug: "gpt-5.5", visibility: "list", priority: 1, base_instructions: "instructions", context_window: 272_000}],
+        });
+        onTestFinished(() => void vi.mocked(readBundledModelCatalog).mockResolvedValue({models: []}));
+        const replacement = createFixture();
+        vi.spyOn(replacement.getCodexAppServerClient(), "threadResume").mockImplementation(async params => ({
+            thread: {id: params.threadId},
+            model: "openai/gpt-5.5",
+            modelProvider: "custom-gateway",
+            reasoningEffort: "high",
+            serviceTier: null,
+        }) as never);
+        vi.spyOn(replacement.getCodexAcpClient(), "initialize").mockResolvedValue();
+        const restart = vi.fn().mockResolvedValue(replacement.getCodexAcpClient());
+        const modelList = (revision: number, ...ids: string[]) => modelListListing(revision, ids.map(id => ({
+            id, x_air: xAir(id, id === "openai/gpt-5.5" ? "gpt-5.5" : undefined),
+        })));
+        fetchMock.mockResolvedValueOnce(modelList(1, "openai/gpt-5.5", "mistral/devstral-3"));
+        const fixture = createFixture(codexModels(), restart);
+        const agent = fixture.getCodexAcpAgent();
+        await agent.initialize({protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: AIR_CLIENT});
+        await agent.setProvider(withRevision(1));
+        const sessions = [await openSession(fixture, "gpt-5.5", "thread-1"), await openSession(fixture, "gpt-5.5", "thread-2")];
+        expect(sessions.map(modelOptionValues)).toEqual([
+            ["openai/gpt-5.5", "mistral/devstral-3"],
+            ["openai/gpt-5.5", "mistral/devstral-3"],
+        ]);
+        const modelUpdates = () => fixture.getAcpConnectionEvents([])
+            .filter(event => event.method === "sessionUpdate")
+            .map(event => event.args[0] as acp.SessionNotification)
+            .filter(notification => notification.update.sessionUpdate === "config_option_update")
+            .map(notification => {
+                const update = notification.update as {configOptions: acp.SessionConfigOption[]};
+                const option = update.configOptions.find(o => o.id === MODEL_CONFIG_ID) as
+                    {currentValue: string, options: Array<{value: string}>};
+                return {sessionId: notification.sessionId, currentValue: option.currentValue, values: option.options.map(o => o.value)};
+            });
+        fixture.clearAcpConnectionDump();
+
+        fetchMock.mockResolvedValueOnce(modelList(2, "mistral/devstral-3", "openai/gpt-5.5"));
+        await agent.setProvider(withRevision(2));
+
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(restart).not.toHaveBeenCalled();
+        await expect(`${JSON.stringify(modelUpdates(), null, 2)}
+`).toMatchFileSnapshot("data/gateway-model-list-reorder.json");
+
+        fetchMock.mockResolvedValueOnce(modelList(3, "mistral/devstral-3", "openai/gpt-5.5", "x-ai/grok-5"));
+        await agent.setProvider(withRevision(3));
+
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+        expect(restart).toHaveBeenCalledOnce();
+        expect(replacement.getCodexAppServerClient().threadResume).toHaveBeenCalledTimes(2);
     });
 
     it("narrows the models to the listed ones, ignoring case and date suffixes, with one default", async () => {

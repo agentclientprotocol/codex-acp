@@ -347,6 +347,18 @@ narrowed. A failed listing (network error, a status other than 2xx or 4xx, malfo
 dropped. The `gateway` auth method and providers from
 the Codex config are not listed.
 
+For AIR, the listing can carry the model list of an API key source: an `x_air` field of version 1 in the body and
+in each entry, and the `X-Air-Model-List-Revision` header. The adapter advertises the AIR capability `modelList` for it, and
+`providers/set._meta.jetbrains.air.modelList.revision` lists the same routing again when the revision changes. The
+models are then the ones of the model list, and the app-server starts with a model catalog for them
+(`-c model_catalog_json=<file>`). The app-server restarts only when the content of that catalog changes. Otherwise
+the open sessions get the new models in place. A `model_catalog_json` of `CODEX_CONFIG` wins. A listing without
+`x_air` of version 1 in the body keeps the narrowing above. AIR sends the same listing to every agent, so the
+adapter finds the Codex model of each entry. That is the Codex model of exactly `behavesAs`, else the one with the
+listed id, else the one with the same id in lowercase, without a vendor prefix and without a date suffix. The body field `onlyCompatible` drops each entry without a Codex model. Without the body
+field `keepOrder`, the adapter then sorts the entries by the order of `model/list`. Otherwise the models are in the
+listing order. The first model is the default. The wire contract: [Model list](docs/model-list.md).
+
 #### Known gaps
 
 - After `providers/disable("openai")`, `providers/list` still reports native OpenAI routing as the
