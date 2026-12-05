@@ -605,16 +605,20 @@ describe("_session/read", () => {
         expect(items.mock.calls.map(([params]) => params.sortDirection)).toEqual(["desc"]);
     });
 
-    it("does not cache an item appended after the verification scan", async () => {
+    it("does not cache an item appended after the storage check of a read", async () => {
         const {appServer, read} = await connectReader(2);
         const entries = [...sampleEntries];
         appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread()});
         const items = mockPagedItems(appServer, () => entries);
         const readPage = items.getMockImplementation()!;
-        let completedScans = 0;
+        let scanned = false;
+        let appended = false;
         items.mockImplementation(async params => {
             const page = await readPage(params);
-            if (params.sortDirection === "asc" && page.nextCursor === null && ++completedScans === 2) {
+            if (params.sortDirection === "asc" && page.nextCursor === null) scanned = true;
+            else if (params.sortDirection === "desc" && scanned && !appended) {
+                // The item arrives after the storage check that follows the scan.
+                appended = true;
                 entries.push(agentMessage("a-2", "APPENDED AFTER SCAN"));
             }
             return page;
@@ -626,6 +630,34 @@ describe("_session/read", () => {
         const next = await read({type: "cursor", cursorId});
         expect(expectCursor(next, 2).cursorId).not.toBe(cursorId);
         expect(agentTexts(next.updates)).toEqual([[sessionId, "APPENDED AFTER SCAN"]]);
+    });
+
+    it.each([1, 2] as const)("reads an append with one scan when storage does not change during the read (ACP v%i)", async version => {
+        const {appServer, read} = await connectReader(version);
+        const entries = [...sampleEntries];
+        let thread = createThread();
+        const metadata = vi.spyOn(appServer, "threadRead").mockImplementation(async () => ({thread}));
+        const items = mockPagedItems(appServer, () => entries);
+        const scans = () => items.mock.calls.filter(([params]) => params.sortDirection === "asc" && params.cursor === null).length;
+        const first = await read({type: "start"});
+        const {cursorId} = expectCursor(first, version);
+        expect(scans()).toBe(1);
+
+        entries.push(agentMessage("a-2", "APPENDED MESSAGE"));
+        thread = {...thread, updatedAt: 300};
+        items.mockClear();
+        const delta = await read({type: "cursor", cursorId});
+        const next = expectCursor(delta, version).cursorId;
+        expect(scans()).toBe(1);
+        expect(agentTexts(delta.updates)).toEqual([[sessionId, "APPENDED MESSAGE"]]);
+
+        // A metadata change during the read gives the confirmation replay. Its result is the same.
+        metadata.mockImplementationOnce(async () => ({thread})).mockImplementation(async () => ({thread: {...thread, updatedAt: 400}}));
+        items.mockClear();
+        const confirmed = await read({type: "start"});
+        expect(scans()).toBe(2);
+        expect(expectCursor(confirmed, version).cursorId).toBe(next);
+        expect(transcript(confirmed.updates)).toEqual([...transcript(first.updates), ...transcript(delta.updates)]);
     });
 
     it("fully validates a paginated cursor with an earlier pending item", async () => {

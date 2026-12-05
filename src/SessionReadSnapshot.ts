@@ -81,6 +81,11 @@ export class SessionReadSnapshot {
         return Promise.resolve();
     };
 
+    /** The replay sent updates for the root session only. */
+    rendersOnlyRoot(): boolean {
+        return [...this.streams.keys()].every(id => id === this.sessionId);
+    }
+
     checkpoint(): {cursorId: string; historyOrder: string} {
         const sessions: Cursor["sessions"] = {};
         for (const stream of this.streams.values()) {
