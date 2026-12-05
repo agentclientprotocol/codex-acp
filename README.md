@@ -18,6 +18,7 @@ Use [OpenAI Codex](https://github.com/openai/codex) from [Agent Client Protocol]
 - [Native ACP subagent sessions](docs/subagent-sessions.md) with separate child histories and permissions. ACP v2 selects the standard route without capability negotiation.
 - [Session cursors](docs/session-cursors.md): `cursor_update` positions and `session/fork` at a cursor.
 - Editing a user message in place with [`_session/rewind`](docs/air-extensions.md#session-rewind) for AIR.
+- A read-only [history tail](docs/air-extensions.md#history-tail) for AIR: the history of a stored session after a cursor, also of a session that another Codex client holds.
 - Mid-turn input through the [_session/steering extension](docs/steering.md), with an opt-in host-owned fallback when no turn can accept it.
 - Read-only session history replay through [`_session/read`](docs/session-read.md), without acquiring the Codex writer lock or opening the session.
 - [Async Codex questions](docs/async-questions.md) as non-blocking form elicitations, with answers steered into the turn that asked them.
