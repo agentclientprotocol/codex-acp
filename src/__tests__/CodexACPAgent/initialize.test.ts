@@ -40,6 +40,7 @@ describe('CodexACPAgent - initialize', () => {
             agentCapabilities: {
                 auth: {
                     logout: {},
+                    status: {},
                 },
                 providers: {},
                 loadSession: true,
@@ -48,6 +49,7 @@ describe('CodexACPAgent - initialize', () => {
                     image: true
                 },
                 sessionCapabilities: {
+                    options: {},
                     resume: {},
                     list: {},
                     close: {},
@@ -71,8 +73,19 @@ describe('CodexACPAgent - initialize', () => {
                 steering: {
                     supported: true,
                 },
+                sessionRead: {
+                    supported: true,
+                },
             },
         });
+    });
+
+    it.each([1, 2] as const)("omits the options capability for JetBrains 2026.1 on v%s", async version => {
+        const info = {name: "JetBrains.WebStorm", version: "2026.1.1"};
+        const session = version === 1
+            ? (await agent.initialize({protocolVersion: 1, clientInfo: info})).agentCapabilities?.sessionCapabilities
+            : (await agent.initializeV2({protocolVersion: 2, info})).capabilities?.session;
+        expect(session).not.toHaveProperty("options");
     });
 
     it('should advertise the AIR extension only to AIR', async () => {
@@ -84,6 +97,9 @@ describe('CodexACPAgent - initialize', () => {
             steering: {
                 supported: true,
             },
+            sessionRead: {
+                supported: true,
+            },
             jetbrains: {
                 air: {
                     version: 1,
@@ -92,7 +108,7 @@ describe('CodexACPAgent - initialize', () => {
                         controlMethod: "_session/goal",
                         actions: ["set", "pause", "resume", "clear"],
                     },
-                    capabilities: ["sessionFailure", "diffPatch", "agentFileChangeReport", "customInstructions", "nativeSubagentSessions", "asyncTasks", "recommendedValue", "rawInputRendering", "planContentDelta", "codexHooks"],
+                    capabilities: ["sessionFailure", "diffPatch", "agentFileChangeReport", "customInstructions", "nativeSubagentSessions", "asyncTasks", "recommendedValue", "rawInputRendering", "planContentDelta", "codexHooks", "knownModels"],
                 },
             },
         });

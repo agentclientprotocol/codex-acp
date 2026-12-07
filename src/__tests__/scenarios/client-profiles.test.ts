@@ -149,9 +149,10 @@ describe("session start messages", () => {
         it(`${profile}: records the auth status after initialize and the available commands of every scenario`, () => {
             for (const each of SCENARIOS) {
                 const messages = recording(profile, each.name);
-                expect(messages.slice(0, 2).map(message => `${message.direction} ${message.method}`), each.name)
-                    .toEqual(["response initialize", "notify _auth/status_update"]);
+                expect(messages.slice(0, 3).map(message => `${message.direction} ${message.method}`), each.name)
+                    .toEqual(["response initialize", "notify _auth/status_update", "notify auth/status_update"]);
                 expect(messages[1]!.params, each.name).toEqual({authStatus: {kind: "none", label: "Not logged in"}});
+                expect(messages[2]!.params, each.name).toEqual({state: "not_required"});
                 expect(updates(profile, each.name).filter(update => update["sessionUpdate"] === "available_commands_update"),
                     each.name).toHaveLength(1);
             }
@@ -793,6 +794,19 @@ describe("AIR", () => {
         const text = JSON.stringify(recording("air", "mcp-tool"));
         expect(text).not.toContain("mcp_output_delta");
         expect(text).not.toContain("fetching page");
+    });
+
+    it("identifies MCP tools first seen at completion", async () => {
+        const mcp = scenario("mcp-tool");
+        const steps = mcp.steps!.filter(step => "notify" in step && step.notify["method"] === "item/completed");
+        const messages = await runScenario({...mcp, steps}, "air");
+        const completions = messages.filter(message => message.method === "session/update")
+            .map(message => (message.params as acp.SessionNotification).update)
+            .filter(update => update.sessionUpdate === "tool_call_update");
+        expect(completions.map(({title, _meta}) => [title, _meta])).toEqual([
+            ["docs: search", {is_mcp_tool_call: true}],
+            ["docs: fail", {is_mcp_tool_call: true}],
+        ]);
     });
 
     it("gets the MCP result and error in rawOutput = {result, error}, and no copy in content", () => {

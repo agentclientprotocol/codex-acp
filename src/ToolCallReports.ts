@@ -8,9 +8,10 @@ type ToolCallReport = Extract<UpdateSessionEvent, {sessionUpdate: "tool_call" | 
 /** The client appends these metadata values, so the adapter never compares them with an earlier value. */
 const OUTPUT_DELTA_META_KEYS = new Set(["terminal_output", "terminal_output_delta", "terminal_input", "mcp_output_delta"]);
 const COMPARED_FIELDS = ["title", "kind", "status", "name", "content", "locations", "rawInput", "rawOutput"] as const;
-/** The small fields that the adapter keeps for a finished tool call. */
-const FINISHED_FIELDS = new Set<string>(["title", "kind", "status", "name"]);
 const META_FIELD_PREFIX = "_meta.";
+const MCP_MARKER = "is_mcp_tool_call";
+/** The small fields that the adapter keeps for a finished tool call. */
+const FINISHED_FIELDS = new Set<string>(["title", "kind", "status", "name", META_FIELD_PREFIX + MCP_MARKER]);
 const MAX_FINISHED_TOOL_CALLS = 1024;
 
 /** A reported field as `JSON.stringify` serializes it, see `jsonSnapshot`. `undefined` when it serializes to nothing. */
@@ -22,7 +23,7 @@ type Snapshot = JsonTree | undefined;
  * ACP clients merge a `tool_call_update` into the stored tool call, and a present field replaces the stored value.
  * So an update carries only the top-level fields that changed since the last report.
  * ACP defines no merge for `_meta` keys. AIR replaces a stored `_meta` key with the key of an update,
- * so only AIR also gets `_meta` without the unchanged keys, see `compareMeta`.
+ * so AIR also gets `_meta` without the unchanged keys, see `compareMeta`.
  * The record of a tool call shrinks when the tool call reaches a terminal status.
  * A bounded set of finished tool calls keeps the small fields, so that late output chunks can be dropped
  * and a completion after a replayed start does not repeat the status.
@@ -31,11 +32,11 @@ export class ToolCallReports {
     private readonly openToolCalls = new Map<string, Map<string, Snapshot>>();
     private readonly finishedToolCalls = new Map<string, Map<string, Snapshot>>();
 
-    constructor(private readonly enforceV2Status = false) {}
+    constructor(private readonly isV2 = false) {}
 
     /**
-     * Also drop the unchanged `_meta` keys. The adapter sets it for AIR in `initialize`.
-     * Every other client gets the whole `_meta` of each report, as before the tool call contract.
+     * AIR also drops unchanged metadata keys. Every client gets the MCP marker on the first report
+     * that identifies the call, which can be its completion.
      */
     compareMeta = true;
 
@@ -44,6 +45,13 @@ export class ToolCallReports {
      * cleared when a permission request is cancelled, so it names every tool call to fail when the app-server dies.
      */
     private readonly unfinishedToolCalls = new Map<string, Set<string>>();
+
+    /**
+     * The unfinished tool calls that the client has a report of, per session. `prepare` runs before the report is
+     * sent, so a tool call enters {@link unfinishedToolCalls} first.
+     */
+    private readonly sentToolCalls = new Map<string, Set<string>>();
+    private readonly sentWaiters = new Map<string, Set<() => void>>();
 
     /**
      * Returns the update to send, without the fields that did not change.
@@ -55,7 +63,7 @@ export class ToolCallReports {
         }
         const key = `${sessionId}\u0000${update.toolCallId}`;
         if (!replay) update = this.withLiveStatus(sessionId, update);
-        this.trackUnfinished(sessionId, update);
+        this.trackUnfinished(this.unfinishedToolCalls, sessionId, update);
         const prepared = update.sessionUpdate === "tool_call"
             ? this.recordStart(key, update)
             : this.recordUpdate(key, update);
@@ -67,7 +75,7 @@ export class ToolCallReports {
 
     /** v2 uses the same status rules for updates and for permission requests' tool-call subjects. */
     withLiveStatus(sessionId: string, update: ToolCallReport): ToolCallReport {
-        if (!this.enforceV2Status) return update;
+        if (!this.isV2) return update;
         const key = `${sessionId}\u0000${update.toolCallId}`;
         const final = this.finishedToolCalls.get(key);
         if (final && update.status === final.get("status")) {
@@ -93,6 +101,7 @@ export class ToolCallReports {
             if (key.startsWith(prefix)) this.openToolCalls.delete(key);
         }
         this.unfinishedToolCalls.delete(sessionId);
+        this.sentToolCalls.delete(sessionId);
     }
 
     /** The ids of the tool calls of `sessionId` that the client shows as pending or running. */
@@ -100,21 +109,53 @@ export class ToolCallReports {
         return [...this.unfinishedToolCalls.get(sessionId) ?? []];
     }
 
-    private trackUnfinished(sessionId: string, update: ToolCallReport): void {
+    private trackUnfinished(unfinished: Map<string, Set<string>>, sessionId: string, update: ToolCallReport): void {
         const status = update.status;
-        const ids = this.unfinishedToolCalls.get(sessionId);
+        const ids = unfinished.get(sessionId);
         if (status === "completed" || status === "failed") {
             ids?.delete(update.toolCallId);
-            if (ids?.size === 0) this.unfinishedToolCalls.delete(sessionId);
+            if (ids?.size === 0) unfinished.delete(sessionId);
             return;
         }
         // An update without a status of a tool call that the client does not show as running changes nothing.
         if (update.sessionUpdate !== "tool_call" && status !== "pending" && status !== "in_progress") return;
         if (ids === undefined) {
-            this.unfinishedToolCalls.set(sessionId, new Set([update.toolCallId]));
+            unfinished.set(sessionId, new Set([update.toolCallId]));
         } else {
             ids.add(update.toolCallId);
         }
+    }
+
+    /** Records an update that `prepare` returned, once it has been sent to the client. */
+    sent(sessionId: string, update: UpdateSessionEvent): void {
+        if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return;
+        this.trackUnfinished(this.sentToolCalls, sessionId, update);
+        if (!this.sentToolCalls.get(sessionId)?.has(update.toolCallId)) return;
+        for (const wake of this.sentWaiters.get(`${sessionId}\u0000${update.toolCallId}`) ?? []) wake();
+    }
+
+    /**
+     * Resolves `true` once the client has a report of the unfinished tool call on that session.
+     * Resolves `false` when `signal` aborts first.
+     */
+    whenSent(sessionId: string, toolCallId: string, signal: AbortSignal): Promise<boolean> {
+        if (this.sentToolCalls.get(sessionId)?.has(toolCallId)) return Promise.resolve(true);
+        if (signal.aborted) return Promise.resolve(false);
+        const key = `${sessionId}\u0000${toolCallId}`;
+        const waiters = this.sentWaiters.get(key) ?? new Set();
+        this.sentWaiters.set(key, waiters);
+        return new Promise(resolve => {
+            const settle = (sent: boolean) => {
+                waiters.delete(wake);
+                if (waiters.size === 0) this.sentWaiters.delete(key);
+                signal.removeEventListener("abort", abort);
+                resolve(sent);
+            };
+            const wake = () => settle(true);
+            const abort = () => settle(false);
+            waiters.add(wake);
+            signal.addEventListener("abort", abort, {once: true});
+        });
     }
 
     /** Forgets the open record of one tool call. The next update of the tool call carries every field again. */
@@ -155,8 +196,11 @@ export class ToolCallReports {
     ): ToolCallReport | null {
         const prepared: Record<string, unknown> = {...update};
         const meta = isRecord(update._meta) ? {...update._meta} : undefined;
-        // With `recorded`, `fields` holds only the `recorded` fields and no `_meta` key.
-        // So no other field can be unchanged, and the adapter does not snapshot it.
+        if (this.isV2 && update._meta === null) {
+            for (const name of fields.keys()) {
+                if (name.startsWith(META_FIELD_PREFIX)) fields.delete(name);
+            }
+        }
         for (const [name, value] of reportedFields(update, this.compareMeta && recorded === undefined, recorded, fields)) {
             if (sameJson(fields.get(name), value)) {
                 if (name.startsWith(META_FIELD_PREFIX)) {
@@ -228,8 +272,9 @@ function reportedFields(
         const value = record[name];
         if (value !== undefined) fields.push([name, jsonSnapshot(value, previous?.get(name))]);
     }
-    if (withMeta && isRecord(update._meta)) {
-        for (const [name, value] of Object.entries(update._meta)) {
+    if (isRecord(update._meta)) {
+        for (const name of withMeta ? Object.keys(update._meta) : [MCP_MARKER]) {
+            const value = update._meta[name];
             if (value === undefined || OUTPUT_DELTA_META_KEYS.has(name)) continue;
             const field = `${META_FIELD_PREFIX}${name}`;
             fields.push([field, jsonSnapshot(value, previous?.get(field))]);

@@ -11,26 +11,11 @@ type McpToolCallItem = ThreadItem & {type: "mcpToolCall"};
  */
 export class McpToolReporter {
     static started(item: McpToolCallItem): ToolFacts {
-        return {
-            toolCallId: item.id,
-            report: "start",
-            kind: "execute",
-            title: `mcp.${item.server}.${item.tool}`,
-            status: toToolStatus(item.status),
-            input: mcpInput(item),
-            ...resultFacts(item),
-            mcp: true,
-        };
+        return {...facts(item, "start"), kind: "execute", status: toToolStatus(item.status)};
     }
 
     static completed(item: McpToolCallItem): ToolFacts {
-        return {
-            toolCallId: item.id,
-            report: "update",
-            status: toTerminalToolStatus(item.status),
-            input: mcpInput(item),
-            ...resultFacts(item),
-        };
+        return {...facts(item, "update"), status: toTerminalToolStatus(item.status)};
     }
 
     /** MCP progress text, trimmed, for a client that is not AIR. The event handler sends no progress to AIR. */
@@ -39,10 +24,14 @@ export class McpToolReporter {
     }
 }
 
-function mcpInput(item: McpToolCallItem): Record<string, unknown> {
-    return {server: item.server, tool: item.tool, arguments: item.arguments};
-}
-
-function resultFacts(item: McpToolCallItem): Pick<ToolFacts, "opaqueResult"> {
-    return item.result === null && item.error === null ? {} : {opaqueResult: {result: item.result, error: item.error}};
+function facts(item: McpToolCallItem, report: ToolFacts["report"]): ToolFacts {
+    const {id, server, tool, result, error} = item;
+    return {
+        toolCallId: id,
+        report,
+        title: `${server}: ${tool}`,
+        mcp: true,
+        input: {server, tool, arguments: item.arguments},
+        ...(result === null && error === null ? {} : {opaqueResult: {result, error}}),
+    };
 }

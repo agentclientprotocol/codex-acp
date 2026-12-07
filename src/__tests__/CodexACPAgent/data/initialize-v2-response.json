@@ -20,9 +20,11 @@
       "additionalDirectories": {},
       "systemPrompt": {},
       "fork": {},
+      "options": {},
       "title": {}
     },
     "auth": {
+      "status": {},
       "_meta": {
         "authStatus": {}
       }
@@ -70,6 +72,9 @@
     "steering": {
       "supported": true
     },
+    "sessionRead": {
+      "supported": true
+    },
     "jetbrains": {
       "air": {
         "version": 1,
@@ -87,9 +92,8 @@
           "sessionFailure",
           "agentFileChangeReport",
           "customInstructions",
-          "nativeSubagentSessions",
-          "asyncTasks",
-          "recommendedValue"
+          "recommendedValue",
+          "knownModels"
         ]
       }
     }

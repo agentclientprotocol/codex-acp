@@ -11,6 +11,15 @@
   ]
 }
 {
+  "method": "notify",
+  "args": [
+    "auth/status_update",
+    {
+      "state": "not_required"
+    }
+  ]
+}
+{
   "method": "sessionUpdate",
   "args": [
     {
@@ -271,7 +280,7 @@
         "sessionUpdate": "tool_call",
         "toolCallId": "item-mcp-1",
         "kind": "execute",
-        "title": "mcp.github.search",
+        "title": "github: search",
         "status": "completed",
         "rawInput": {
           "server": "github",

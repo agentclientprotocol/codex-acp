@@ -9,6 +9,13 @@
     }
   },
   {
+    "sessionId": "thread-1:subagent:worker",
+    "update": {
+      "title": null,
+      "sessionUpdate": "session_info_update"
+    }
+  },
+  {
     "sessionId": "thread-1",
     "update": {
       "sessionId": "thread-1:subagent:worker",

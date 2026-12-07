@@ -272,6 +272,7 @@
       "sessionId": "thread-1",
       "update": {
         "toolCallId": "item-cmd-1",
+        "name": null,
         "title": "ls",
         "kind": "execute",
         "status": "completed",
@@ -281,10 +282,13 @@
             "type": "terminal"
           }
         ],
+        "locations": null,
         "rawInput": {
           "command": "ls",
           "cwd": "/workspace"
         },
+        "rawOutput": null,
+        "capabilities": null,
         "_meta": null,
         "sessionUpdate": "tool_call_update"
       }
@@ -294,7 +298,7 @@
       "update": {
         "terminalId": "item-cmd-1",
         "output": {
-          "data": "UkVBRE1FLm1kCg=="
+          "data": "UkVBRE1FLm1kDQo="
         },
         "exitStatus": {
           "exitCode": 0,

@@ -1,5 +1,81 @@
 # Changelog
 
+## [2.13.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.12.1...v2.13.0) (2026-12-02)
+
+
+### Features
+
+* add read-only session history replay via _session/read ([1954c60](https://github.com/agentclientprotocol/codex-acp/commit/1954c6070967a03e6e6a8dc847644fa8293cf2b2))
+* name the session and tool call of an MCP-over-ACP request ([#802](https://github.com/agentclientprotocol/codex-acp/issues/802)) ([c05f3be](https://github.com/agentclientprotocol/codex-acp/commit/c05f3be090d577050b70bf30ab21f2bca5b2096c))
+* read session history from a replay cursor ([3aff569](https://github.com/agentclientprotocol/codex-acp/commit/3aff569184afeb3f5a85d86c387738f426f69cb0))
+
+
+### Bug Fixes
+
+* avoid listing turns for root session read cursors ([5ed62bd](https://github.com/agentclientprotocol/codex-acp/commit/5ed62bdf6cdc694eba7afcbaa849734751c753e2))
+* deduplicate review output ([#818](https://github.com/agentclientprotocol/codex-acp/issues/818)) ([d412e1c](https://github.com/agentclientprotocol/codex-acp/commit/d412e1cb79db3886729a83f3024ff20c18d13784))
+* improve subagent reporting, replay, and MCP tool call titles ([#825](https://github.com/agentclientprotocol/codex-acp/issues/825)) ([cbd5b53](https://github.com/agentclientprotocol/codex-acp/commit/cbd5b535e4a28cb833ef69a18a3b1d3747cafc68))
+* keep session previews repeatable and reject incomplete history ([e3e2b5e](https://github.com/agentclientprotocol/codex-acp/commit/e3e2b5e572b680ba8104aba20bc606ac2e07ff62))
+* provide MCP permission prompt metadata for ACP v2 ([#758](https://github.com/agentclientprotocol/codex-acp/issues/758)) ([04fc265](https://github.com/agentclientprotocol/codex-acp/commit/04fc265298f65ddb278517d2d704b4bc62d39d36))
+* publish session titles during the first turn ([#811](https://github.com/agentclientprotocol/codex-acp/issues/811)) ([08746f8](https://github.com/agentclientprotocol/codex-acp/commit/08746f8ace76bb43b1f8cd15beeb253f1b33b924))
+* release failed fork subscriptions after competing opens ([9b98550](https://github.com/agentclientprotocol/codex-acp/commit/9b985509b6317a51ba77a19ef23561b7cfa746c2))
+* send async question dismissals to Codex (IJAI-7116) ([#806](https://github.com/agentclientprotocol/codex-acp/issues/806)) ([68096e5](https://github.com/agentclientprotocol/codex-acp/commit/68096e5a80fb5705a86332edd0039d0afd68168c))
+* show messages between Codex subagents and their parents ([#824](https://github.com/agentclientprotocol/codex-acp/issues/824)) ([976dc9d](https://github.com/agentclientprotocol/codex-acp/commit/976dc9d4021cb3c01d5256eafda82f2d30696fb4))
+* synchronize the v2 session title outside the read cursor ([37e2d3a](https://github.com/agentclientprotocol/codex-acp/commit/37e2d3aee2c5828cda7f559632f59827df0eb7e7))
+
+
+### Performance Improvements
+
+* avoid replaying unchanged paginated session reads ([5ed78e1](https://github.com/agentclientprotocol/codex-acp/commit/5ed78e194f50847969fec810c00eb351f7060cf8))
+
+## [2.12.1](https://github.com/agentclientprotocol/codex-acp/compare/v2.12.0...v2.12.1) (2026-11-26)
+
+
+### Bug Fixes
+
+* update codex to 0.172.0 ([#800](https://github.com/agentclientprotocol/codex-acp/issues/800)) ([61b214e](https://github.com/agentclientprotocol/codex-acp/commit/61b214e774faf251fa1e3fe08fed5451da52056a))
+
+## [2.12.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.11.0...v2.12.0) (2026-11-24)
+
+
+### Features
+
+* session cursors and in-place session rewind ([#801](https://github.com/agentclientprotocol/codex-acp/issues/801)) ([caedc6d](https://github.com/agentclientprotocol/codex-acp/commit/caedc6d6b471c2d802039026d8921f43abaff3e1))
+
+## [2.11.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.10.0...v2.11.0) (2026-11-23)
+
+
+### Features
+
+* experimental support for session options ([#797](https://github.com/agentclientprotocol/codex-acp/issues/797)) ([47f9a07](https://github.com/agentclientprotocol/codex-acp/commit/47f9a0788da6be5d7d3c4fd7b170d75f83e8bbd6))
+
+
+### Bug Fixes
+
+* Closing the gaps for the ACP v2 support ([#744](https://github.com/agentclientprotocol/codex-acp/issues/744)) ([394f2fa](https://github.com/agentclientprotocol/codex-acp/commit/394f2fadcdc7117aeb0c87bccd8897cb1c2a3870))
+* send ACP v2 terminal output with CRLF ([#795](https://github.com/agentclientprotocol/codex-acp/issues/795)) ([e1a0da5](https://github.com/agentclientprotocol/codex-acp/commit/e1a0da5add607d9e549788388eb0584269821b5d))
+
+## [2.10.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.9.0...v2.10.0) (2026-11-23)
+
+
+### Features
+
+* send per-model reasoning efforts in the model config option ([#789](https://github.com/agentclientprotocol/codex-acp/issues/789)) ([15c3808](https://github.com/agentclientprotocol/codex-acp/commit/15c3808576dd349226dfb559094029d8a326f258))
+
+## [2.9.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.8.0...v2.9.0) (2026-11-21)
+
+
+### Features
+
+* support auth/status on ACP v1 and v2 ([#782](https://github.com/agentclientprotocol/codex-acp/issues/782)) ([4f2bdd8](https://github.com/agentclientprotocol/codex-acp/commit/4f2bdd82d0810ac23cb2c03ff8e4789897ae70dd))
+
+
+### Bug Fixes
+
+* align the adapter with ACP SDK 2.9 and v2 Preview ([#787](https://github.com/agentclientprotocol/codex-acp/issues/787)) ([556045e](https://github.com/agentclientprotocol/codex-acp/commit/556045e3fc6e95daad2989fede1a22caaaceae78))
+* update codex to 0.171.0 ([#784](https://github.com/agentclientprotocol/codex-acp/issues/784)) ([e49d438](https://github.com/agentclientprotocol/codex-acp/commit/e49d438a57841436e2f71129dc231ed5359979f8))
+* validate MCP declarations and preserve Markdown with ACP SDK 2.9.1 ([#788](https://github.com/agentclientprotocol/codex-acp/issues/788)) ([e67bc09](https://github.com/agentclientprotocol/codex-acp/commit/e67bc0985eed2bb7f7d2d0298205202c16ca8609))
+
 ## [2.8.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.7.0...v2.8.0) (2026-11-19)
 
 

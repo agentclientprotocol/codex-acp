@@ -1,9 +1,8 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import type * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type {ServerNotification} from "./app-server";
-import {CODEX_PROCESS_EXITED_ERROR_CODE} from "./app-server-recovery/AppServerExit";
-import {readableServiceErrorMessage} from "./ServiceErrorMessage";
-import {ResponseError} from "vscode-jsonrpc";
+import {readableServiceErrorMessage, userFacingFailureMessage} from "./ServiceErrorMessage";
+import {ErrorCodes, ResponseError} from "vscode-jsonrpc";
 import {createHash} from "node:crypto";
 
 // Keep the derivation stable: changing it would make stored receipts look unused.
@@ -74,30 +73,17 @@ export type UserMessageInsertion = {
     clientUserMessageId: string;
     onInserted: () => Promise<void>;
     /**
-     * Shows a synthetic prompt codex-acp starts itself (the plan-implementation follow-up turn,
-     * a `/goal` continuation) as a live `user_message`, once its own minted `clientUserMessageId`
-     * is echoed back. These turns run inside the original prompt's running…idle pair, so this
-     * only emits the chunks: no response is resolved and no `state_update` is sent.
+     * An adopted turn was already running when Codex steered this input into it.
+     * Withdrawing this prompt must not interrupt that turn.
+     * `cursor` is whether the turn starts with this prompt after an earlier turn, so the prompt has a cursor.
      */
-    onSyntheticInserted: (clientUserMessageId: string, prompt: acp.ContentBlock[]) => Promise<void>;
-    /**
-     * Fired synchronously once, from the turn-start response, when Codex steers this prompt into
-     * a turn that was already running and unowned (its `running` went out before this prompt
-     * existed). Lets the caller skip sending a duplicate `running` and still close the turn with
-     * one `idle` if the steered input never lands.
-     */
-    onTurnAdopted?: () => void;
-    /**
-     * Fired synchronously each time a turn starts (or restarts) for this prompt, with the turn's
-     * ids. Lets a pending `$/cancel_request` interrupt the right turn before insertion.
-     */
-    onTurnStarted?: (turn: {threadId: string, turnId: string}) => void;
+    onTurnStarted?: (turn: {threadId: string, turnId: string, adopted: boolean, cursor: boolean}) => void;
     /** Reports terminal work failure without changing the v1 prompt response or depending on AIR. */
     onFailure?: (error: acpV2.Error) => void;
 };
 
 /**
- * Whether the notification is Codex recording the user message sent with `clientUserMessageId`.
+ * Whether Codex is recording the user message sent with `clientUserMessageId`. V1 prompts have no client id.
  * Codex records the message only after pre-turn work (compaction, MCP startup, hooks), and a
  * blocking hook can skip it. Match on the id: steered or Codex-originated user messages share
  * the turn.
@@ -105,12 +91,18 @@ export type UserMessageInsertion = {
 export function isInsertedUserMessage(
     event: ServerNotification,
     threadId: string,
-    clientUserMessageId: string,
+    clientUserMessageId: string | null,
 ): boolean {
     return (event.method === "item/started" || event.method === "item/completed")
         && event.params.threadId === threadId
         && event.params.item.type === "userMessage"
-        && event.params.item.clientId === clientUserMessageId;
+        && (event.params.item.clientId ?? null) === clientUserMessageId;
+}
+
+/** The identity and cancellation of a native v2 prompt offered to a running turn. */
+export interface V2SteeringPrompt {
+    messageId: string;
+    signal: AbortSignal;
 }
 
 const SUPPORTED_PROMPT_CONTENT_TYPES = new Set(["text", "image", "resource_link", "resource"]);
@@ -158,15 +150,10 @@ export function toV2IdleState(response: acp.PromptResponse, failure?: acpV2.Erro
     }
 }
 
-/** Opaque request data and process diagnostics are not user-facing failure details. */
+/** The v2 failure of a prompt, with only its {@link userFacingFailureMessage}. */
 export function toV2Failure(error: unknown): acpV2.Error {
-    if (error instanceof acp.RequestError || error instanceof ResponseError) {
-        if (error.code === CODEX_PROCESS_EXITED_ERROR_CODE) {
-            return {code: error.code, message: "Connection to Codex was lost."};
-        }
-        return {code: error.code, message: readableServiceErrorMessage(error.message)};
-    }
-    return {code: -32603, message: "Codex encountered an internal error."};
+    const code = error instanceof acp.RequestError || error instanceof ResponseError ? error.code : ErrorCodes.InternalError;
+    return {code, message: readableServiceErrorMessage(userFacingFailureMessage(error))};
 }
 
 /**

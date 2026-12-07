@@ -92,7 +92,7 @@
       "sessionUpdate": "tool_call",
       "toolCallId": "mcp",
       "kind": "execute",
-      "title": "mcp.docs.search",
+      "title": "docs: search",
       "status": "in_progress",
       "rawInput": {
         "server": "docs",
@@ -117,6 +117,7 @@
     {
       "sessionUpdate": "tool_call_update",
       "toolCallId": "mcp",
+      "title": "docs: search",
       "status": "completed",
       "rawInput": {
         "server": "docs",
@@ -139,6 +140,9 @@
           "_meta": null
         },
         "error": null
+      },
+      "_meta": {
+        "is_mcp_tool_call": true
       }
     }
   ],
