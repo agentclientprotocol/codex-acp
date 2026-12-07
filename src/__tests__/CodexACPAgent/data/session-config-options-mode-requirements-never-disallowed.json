@@ -1,0 +1,47 @@
+{
+  "modes": {
+    "availableModes": [
+      {
+        "id": "read-only",
+        "name": "Read-only",
+        "description": "Requires approval to edit files and access the internet."
+      },
+      {
+        "id": "workspace-write",
+        "name": "Workspace access",
+        "description": "Edit workspace files; ask before writing outside the workspace or accessing the network."
+      },
+      {
+        "id": "agent",
+        "name": "Auto review",
+        "description": "Only ask for actions detected as potentially unsafe"
+      }
+    ],
+    "currentModeId": "agent"
+  },
+  "modeOption": {
+    "id": "mode",
+    "name": "Mode",
+    "description": "Approval and sandboxing preset for the session",
+    "category": "mode",
+    "type": "select",
+    "currentValue": "agent",
+    "options": [
+      {
+        "value": "read-only",
+        "name": "Read-only",
+        "description": "Requires approval to edit files and access the internet."
+      },
+      {
+        "value": "workspace-write",
+        "name": "Workspace access",
+        "description": "Edit workspace files; ask before writing outside the workspace or accessing the network."
+      },
+      {
+        "value": "agent",
+        "name": "Auto review",
+        "description": "Only ask for actions detected as potentially unsafe"
+      }
+    ]
+  }
+}

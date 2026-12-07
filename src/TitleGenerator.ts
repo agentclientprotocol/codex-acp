@@ -1,5 +1,5 @@
 import type { CodexAppServerClient } from "./CodexAppServerClient";
-import type { Turn } from "./app-server/v2";
+import type { ThreadStartParams, Turn } from "./app-server/v2";
 import {settledWithin} from "./StdUtils";
 
 // Use cheap model to generate a title
@@ -49,6 +49,7 @@ export class TitleGenerator {
         private readonly getSessionTitleSource: () => string,
         private readonly publishFallback: (promptText: string) => Promise<void>,
         private readonly serializeTitleWrite: SerializeTitleWrite = runTitleWriteNow,
+        private readonly getThreadConfig: () => ThreadStartParams["config"] = () => null,
     ) {}
 
     /**
@@ -122,9 +123,11 @@ export class TitleGenerator {
     private async generateAndPersist(userPromptText: string): Promise<void> {
         // Ephemeral thread: not persisted to disk, not visible in thread list,
         // but goes through the same auth layer as the main session.
+        const config = this.getThreadConfig();
         const { thread: epThread } = await this.client.threadStart({
             cwd: this.cwd,
             ephemeral: true,
+            ...(config ? { config } : {}),
         });
 
         const turnResult = await this.client.runTurn({

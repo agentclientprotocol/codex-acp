@@ -16,8 +16,11 @@ import type {
     ActivePermissionProfile,
     CancelLoginAccountParams,
     CancelLoginAccountResponse,
+    ApprovalsReviewer,
     ConfigReadParams,
     ConfigReadResponse,
+    ConfigRequirements,
+    ConfigRequirementsReadResponse,
     ConfigBatchWriteParams,
     ConfigWriteResponse,
     ExperimentalFeatureListResponse,
@@ -945,6 +948,10 @@ export class CodexAppServerClient {
         return await this.sendRequest({ method: "config/read", params: params });
     }
 
+    async configRequirementsRead(): Promise<ExperimentalConfigRequirementsReadResponse> {
+        return await this.sendRequest({method: "configRequirements/read", params: undefined});
+    }
+
     async hooksList(params: HooksListParams): Promise<HooksListResponse> {
         return await this.sendRequest({method: "hooks/list", params});
     }
@@ -1467,6 +1474,14 @@ export type ExperimentalThreadForkResponse = ThreadForkResponse & ExperimentalTh
 export type ExperimentalThreadForkParams = ThreadForkParams & {
     /** Inherit the current goal without starting automatic continuation until an explicit turn. */
     deferGoalContinuation?: boolean;
+};
+
+export type ExperimentalConfigRequirements = ConfigRequirements & {
+    allowedApprovalsReviewers?: ApprovalsReviewer[] | null;
+};
+
+export type ExperimentalConfigRequirementsReadResponse = Omit<ConfigRequirementsReadResponse, "requirements"> & {
+    requirements: ExperimentalConfigRequirements | null;
 };
 
 export type ExperimentalTurnStartParams = TurnStartParams & {
