@@ -117,7 +117,6 @@ export function createBaseTestFixture(config: ConnectionConfig): TestFixture {
         config.getExitCode,
         undefined,
         config.codexProcessState,
-        {getPricing: async () => new Map()},
     );
 
     const transportEvents: CodexConnectionEvent[] = [];

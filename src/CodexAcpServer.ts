@@ -216,7 +216,7 @@ import {
     type ThreadGoalSnapshot,
     toThreadGoalSnapshot,
 } from "./ThreadGoalSnapshot";
-import {OpenAiPricingProvider, type PricingProvider} from "./PricingProvider";
+import type {PricingProvider} from "./PricingProvider";
 import {SessionCostTracker} from "./SessionCostTracker";
 import {
     subagentProtocol,
@@ -561,7 +561,7 @@ export class CodexAcpServer {
     private readonly getExitCode: () => number | null;
     private readonly getRecentStderr: () => string;
     private readonly sessionFailureIds: SessionFailureIds;
-    private readonly pricingProvider: PricingProvider;
+    private readonly pricingProvider: PricingProvider | undefined;
     private availableCommands: CodexCommands;
     private get clientCapabilities() { return this.initializeRequest?.clientCapabilities ?? null; }
     /** The capability choices of the client for tool call and plan reports. */
@@ -661,7 +661,7 @@ export class CodexAcpServer {
         getExitCode?: () => number | null,
         getRecentStderr?: () => string,
         codexProcessState?: CodexProcessState,
-        pricingProvider: PricingProvider = new OpenAiPricingProvider(),
+        pricingProvider?: PricingProvider,
     ) {
         this.sessions = new Map();
         this.pendingTurnStarts = new Map();
@@ -1741,7 +1741,7 @@ export class CodexAcpServer {
         authProvider: string | null,
         baselineInitialUsage: boolean,
     ): Promise<SessionCostTracker> {
-        if (!this.authProviderUsesOpenAiAccount(authProvider)) {
+        if (!this.pricingProvider || !this.authProviderUsesOpenAiAccount(authProvider)) {
             return SessionCostTracker.disabled();
         }
         const pricing = await this.pricingProvider.getPricing(models);
