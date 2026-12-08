@@ -214,6 +214,8 @@ export class CodexAppServerClient {
     private readonly threadGoalUpdateCaptures = new Map<string, Set<(event: ThreadGoalUpdatedNotification) => void>>();
     private readonly threadGoalClearedCaptures = new Map<string, Set<() => void>>();
     private readonly threadSettings = new Map<string, ThreadSettings>();
+    // Settings notifications can lag and include configured tiers, so track our own sends synchronously.
+    private readonly threadsWithSentServiceTier = new Set<string>();
     private readonly staleTurnIds = new Map<string, Set<string>>();
     private readonly runningTurnIds = new Map<string, string>();
     private readonly leakedReviewErrors = new Map<string, {error: TurnError, failedTurnIds: Set<string>}>();
@@ -260,6 +262,9 @@ export class CodexAppServerClient {
             }
             if (serverNotification.method === "thread/settings/updated") {
                 this.threadSettings.set(serverNotification.params.threadId, serverNotification.params.threadSettings);
+            }
+            if (serverNotification.method === "thread/closed") {
+                this.threadsWithSentServiceTier.delete(serverNotification.params.threadId);
             }
             const routing = extractTurnRouting(serverNotification);
             if (this.handleStaleTurnNotification(serverNotification, routing)) {
@@ -344,6 +349,7 @@ export class CodexAppServerClient {
         this.approvalHandlers.delete(threadId);
         this.elicitationHandlers.delete(threadId);
         this.threadSettings.delete(threadId);
+        this.threadsWithSentServiceTier.delete(threadId);
     }
 
     async initialize(params: InitializeParams): Promise<InitializeResponse> {
@@ -352,7 +358,12 @@ export class CodexAppServerClient {
         return response;
     }
 
+    hasSentServiceTier(threadId: string): boolean {
+        return this.threadsWithSentServiceTier.has(threadId);
+    }
+
     async turnStart(params: ExperimentalTurnStartParams): Promise<TurnStartResponse> {
+        if (params.serviceTier != null) this.threadsWithSentServiceTier.add(params.threadId);
         return await this.sendRequest({ method: "turn/start", params: params });
     }
 

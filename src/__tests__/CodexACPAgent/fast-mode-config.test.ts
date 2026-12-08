@@ -123,9 +123,10 @@ describe("Fast mode session config", () => {
 
         await codexAcpAgent.prompt({sessionId: "session-id", prompt: [{type: "text", text: "test"}]});
 
-        expect(turnStartSpy).toHaveBeenCalledWith(expect.objectContaining({
-            serviceTier: enabled ? "fast" : null,
-        }));
+        expect(turnStartSpy).toHaveBeenCalledTimes(1);
+        const params = turnStartSpy.mock.calls[0]![0];
+        expect(Object.hasOwn(params, "serviceTier")).toBe(enabled);
+        expect(params.serviceTier).toBe(enabled ? "fast" : undefined);
     });
 
     it("omits Fast mode config options for JetBrains 2026.1 IntelliJ clients", async () => {
@@ -247,12 +248,15 @@ describe("Fast mode session config", () => {
         {speedTier: "fast", tiers: noSpeeds, sent: null},
         {speedTier: "ultrafast", tiers: allSpeeds, sent: "ultrafast"},
         {speedTier: "ultrafast", tiers: fastOnly, sent: null},
-    ] as const)("sends service tier $sent for the selected $speedTier speed", async ({speedTier, tiers, sent}) => {
+    ] as const)("sends service tier $sent for the selected $speedTier speed, omitting a null tier", async ({speedTier, tiers, sent}) => {
         const {codexAcpAgent, turnStartSpy} = setupPromptSession(speedTier, tiers);
 
         await codexAcpAgent.prompt({sessionId: "session-id", prompt: [{type: "text", text: "test"}]});
 
-        expect(turnStartSpy).toHaveBeenCalledWith(expect.objectContaining({serviceTier: sent}));
+        expect(turnStartSpy).toHaveBeenCalledTimes(1);
+        const params = turnStartSpy.mock.calls[0]![0];
+        expect(Object.hasOwn(params, "serviceTier")).toBe(sent !== null);
+        expect(params.serviceTier).toBe(sent ?? undefined);
     });
 
     it("lists Ultrafast next to Fast for a model whose catalog offers it", async () => {
@@ -278,9 +282,11 @@ describe("Fast mode session config", () => {
 
         await codexAcpAgent.prompt({sessionId: "session-id", prompt: [{type: "text", text: "test"}]});
 
-        expect(turnStartSpy).toHaveBeenCalledWith(expect.objectContaining({
-            serviceTier: ultrafast ? "ultrafast" : fast ? "fast" : null,
-        }));
+        const sent = ultrafast ? "ultrafast" : fast ? "fast" : null;
+        expect(turnStartSpy).toHaveBeenCalledTimes(1);
+        const params = turnStartSpy.mock.calls[0]![0];
+        expect(Object.hasOwn(params, "serviceTier")).toBe(sent !== null);
+        expect(params.serviceTier).toBe(sent ?? undefined);
     });
 
     it("removes the Fast mode config option when switching to a non-fast model via session_config", async () => {
@@ -320,7 +326,7 @@ describe("Fast mode session config", () => {
 
         expect(turnStartSpy).toHaveBeenCalledWith(expect.objectContaining({
             model: "slow-model",
-            serviceTier: null,
         }));
+        expect(turnStartSpy.mock.calls[0]![0]).not.toHaveProperty("serviceTier");
     });
 });
