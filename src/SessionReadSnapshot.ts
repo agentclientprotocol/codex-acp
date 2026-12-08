@@ -156,7 +156,7 @@ export class SessionReadSnapshot {
 }
 
 /** A native child history gives items, a standard one gives entries with an item or a turn. */
-type ChildEntry = ThreadItem | {item: ThreadItem} | {turn: unknown};
+type ChildEntry = ThreadItem | {item: ThreadItem; completed?: boolean} | {turn: unknown};
 
 /** The metadata, the newest item and the newest turn of a child in storage. */
 export type SessionReadChildProbe = {thread: Thread; items: ThreadItemsListResponse; turns: ThreadTurnsListResponse};
@@ -191,6 +191,8 @@ export class SessionReadStorageObservation {
     async *observeChild<T extends ChildEntry>(pages: AsyncIterable<T[]>): AsyncGenerator<T[]> {
         for await (const page of pages) {
             this.observeItems(page.flatMap((entry: ChildEntry) => "type" in entry ? [entry] : "item" in entry ? [entry.item] : []));
+            // A standard child renders an unfinished item only when it finishes, and the probe of the child can miss that.
+            this.stable &&= !page.some((entry: ChildEntry) => "item" in entry && entry.completed === false);
             yield page;
         }
     }

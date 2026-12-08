@@ -775,6 +775,39 @@ describe("_session/read", () => {
         expect(metadata.mock.calls.filter(([params]) => params.threadId === childId)).toEqual([]);
     });
 
+    it("replays a standard subagent whose older text finishes behind its newest item", async () => {
+        const {appServer, read} = await connectReader(1, true);
+        const childId = "019c6e27-e55b-73d1-87d8-4e01f1f75044";
+        const spawn: ThreadItemEntry = {...sampleEntries[4]!, item: {
+            type: "collabAgentToolCall", id: "spawn-child", tool: "spawnAgent", status: "completed", senderThreadId: sessionId,
+            receiverThreadIds: [childId], prompt: "Check the workspace", model: null, reasoningEffort: null, agentsStates: {},
+        }};
+        const root = [...sampleEntries, spawn, agentMessage("anchor", "ROOT ANCHOR")];
+        const childTurn: Turn = {...latestTurn, id: "child-turn"};
+        const child: ThreadItemEntry[] = [
+            {...agentMessage("child-a-1", "OLDER CHILD TEXT"), turnId: childTurn.id, completedAtMs: null},
+            {...agentMessage("child-a-2", "NEWEST CHILD TEXT"), turnId: childTurn.id},
+        ];
+        appServer.threadRead = vi.fn(async ({threadId}) => ({thread: threadId === childId
+            ? createThread({id: childId, sessionId: childId, parentThreadId: sessionId, agentRole: "worker"})
+            : createThread()}));
+        appServer.threadTurnsList = vi.fn(async ({threadId}) => ({
+            data: threadId === childId ? [childTurn] : [latestTurn], nextCursor: null, backwardsCursor: null,
+        }));
+        mockPagedItems(appServer, threadId => threadId === childId ? child : root);
+        const first = await read({type: "start"});
+        const {cursorId} = expectCursor(first, 1);
+        expect(agentTexts(first.updates).map(([, text]) => text)).not.toContain("OLDER CHILD TEXT");
+
+        // The older text finishes. The metadata, the newest item and the newest turn of the child stay the same.
+        child[0] = {...child[0]!, completedAtMs: 2200};
+        // The text comes before the newest item, so the saved cursor no longer matches the history.
+        await expect(read({type: "cursor", cursorId})).rejects.toMatchObject(invalidCursor);
+        const fresh = await read({type: "start"});
+        expect(expectCursor(fresh, 1).cursorId).not.toBe(cursorId);
+        expect(agentTexts(fresh.updates).map(([, text]) => text)).toContain("OLDER CHILD TEXT");
+    });
+
     it("checks a recorded subagent whose history was empty when the cursor was saved", async () => {
         const {appServer, read} = await connectReader(1, true);
         const childId = "019c6e27-e55b-73d1-87d8-4e01f1f75044";

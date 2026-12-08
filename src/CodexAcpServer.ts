@@ -2225,7 +2225,7 @@ export class CodexAcpServer {
     private async sessionReadTipsMatch(
         sessionId: string, cached: {tip: string; children: Array<{threadId: string; tip: string}>}, signal?: AbortSignal,
     ): Promise<boolean> {
-        // A cancelled read stops its probes, so that a retry does not overlap them.
+        // A cancelled read starts no more probes, so that a retry does not overlap them.
         if (signal?.aborted || await this.probeSessionReadTip(sessionId) !== cached.tip) return false;
         for (let start = 0; start < cached.children.length; start += SESSION_READ_PROBE_CONCURRENCY) {
             if (signal?.aborted) return false;
