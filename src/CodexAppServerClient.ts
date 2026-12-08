@@ -16,8 +16,11 @@ import type {
     ActivePermissionProfile,
     CancelLoginAccountParams,
     CancelLoginAccountResponse,
+    ApprovalsReviewer,
     ConfigReadParams,
     ConfigReadResponse,
+    ConfigRequirements,
+    ConfigRequirementsReadResponse,
     ConfigBatchWriteParams,
     ConfigWriteResponse,
     ExperimentalFeatureListResponse,
@@ -173,6 +176,25 @@ const HISTORY_PAGE_ITEMS = 100;
  * the load fails and the session closes instead of waiting forever.
  */
 const HISTORY_PAGE_TIMEOUT_MS = 60_000;
+
+export interface HistoryReadOptions {
+    signal?: AbortSignal;
+    /** Unix time in milliseconds. */
+    deadline?: number;
+}
+
+export class HistoryReadTimeoutError extends Error {
+    constructor(message = "The thread history read timed out") {
+        super(message);
+    }
+}
+
+type ItemHistoryReadOptions = HistoryReadOptions & {
+    lastItemCursor?: string | null;
+    turnId?: string;
+    allowUnmaterialized?: boolean;
+    observeLastPage?: ((page: ThreadItemsListResponse) => void) | undefined;
+};
 
 /**
  * A type-safe client over the Codex App Server's JSON-RPC API.
@@ -713,8 +735,9 @@ export class CodexAppServerClient {
         return await this.sendRequest({ method: "thread/loaded/list", params: params });
     }
 
-    async threadRead(params: ThreadReadParams): Promise<ThreadReadResponse> {
-        return await this.sendRequest({ method: "thread/read", params: params });
+    async threadRead(params: ThreadReadParams, options?: HistoryReadOptions): Promise<ThreadReadResponse> {
+        const read = () => this.sendRequest<ThreadReadResponse>({method: "thread/read", params});
+        return options ? await withHistoryTimeout(read, "thread/read", params.threadId, options) : await read();
     }
 
     /** Drops the turn `beforeTurnId` and every later one. Reloads the thread, which interrupts its running turn. */
@@ -735,10 +758,10 @@ export class CodexAppServerClient {
         return historyPages(threadId, "thread/turns/list", cursor => this.threadTurnsList({threadId, cursor, ...params}));
     }
 
-    threadLastItemPage(threadId: string, turnId: string | null = null, cursor: string | null = null): Promise<ThreadItemsListResponse> {
-        return withHistoryTimeout(this.threadItemsList({
+    threadLastItemPage(threadId: string, turnId: string | null = null, cursor: string | null = null, options: HistoryReadOptions = {}): Promise<ThreadItemsListResponse> {
+        return withHistoryTimeout(() => this.threadItemsList({
             threadId, turnId, cursor, limit: 1, sortDirection: "desc",
-        }), "thread/items/list", threadId);
+        }), "thread/items/list", threadId, options);
     }
 
     /**
@@ -752,7 +775,7 @@ export class CodexAppServerClient {
      */
     async *threadItemPages(
         threadId: string,
-        options: {lastItemCursor?: string | null; turnId?: string} = {},
+        options: ItemHistoryReadOptions = {},
     ): AsyncGenerator<ThreadItem[]> {
         for await (const page of this.threadItemEntryPages(threadId, options)) {
             yield page.map(entry => entry.item);
@@ -765,18 +788,13 @@ export class CodexAppServerClient {
      */
     async *threadItemEntryPages(
         threadId: string,
-        options: {
-            lastItemCursor?: string | null;
-            turnId?: string;
-            allowUnmaterialized?: boolean;
-            observeLastPage?: ((page: ThreadItemsListResponse) => void) | undefined;
-        } = {},
+        options: ItemHistoryReadOptions = {},
     ): AsyncGenerator<ThreadItemEntry[]> {
         const turnId = options.turnId ?? null;
         const lastItemCursor = options.lastItemCursor ?? null;
         let last: ThreadItemsListResponse;
         try {
-            last = await this.threadLastItemPage(threadId, turnId, lastItemCursor);
+            last = await this.threadLastItemPage(threadId, turnId, lastItemCursor, options);
         } catch (error) {
             if (options.allowUnmaterialized && lastItemCursor === null && isThreadNotMaterializedError(error)) return;
             throw error;
@@ -794,7 +812,7 @@ export class CodexAppServerClient {
             cursor,
             limit: HISTORY_PAGE_ITEMS,
             sortDirection: "asc",
-        }), page => page.some(isLastItem));
+        }), page => page.some(isLastItem), options);
         for await (const page of pages) {
             const lastIndex = page.findIndex(isLastItem);
             if (lastIndex >= 0) {
@@ -826,7 +844,7 @@ export class CodexAppServerClient {
      * during the read is not in the pages.
      */
     private async *threadHistoryPages(threadId: string): AsyncGenerator<Turn[]> {
-        const last = await withHistoryTimeout(this.threadTurnsList({
+        const last = await withHistoryTimeout(() => this.threadTurnsList({
             threadId,
             cursor: null,
             limit: 1,
@@ -943,6 +961,10 @@ export class CodexAppServerClient {
 
     async configRead(params: ConfigReadParams): Promise<ConfigReadResponse> {
         return await this.sendRequest({ method: "config/read", params: params });
+    }
+
+    async configRequirementsRead(): Promise<ExperimentalConfigRequirementsReadResponse> {
+        return await this.sendRequest({method: "configRequirements/read", params: undefined});
     }
 
     async hooksList(params: HooksListParams): Promise<HooksListResponse> {
@@ -1464,6 +1486,14 @@ export type ExperimentalThreadStartResponse = ThreadStartResponse & Experimental
 export type ExperimentalThreadResumeResponse = ThreadResumeResponse & ExperimentalThreadPermissions;
 export type ExperimentalThreadForkResponse = ThreadForkResponse & ExperimentalThreadPermissions;
 
+export type ExperimentalConfigRequirements = ConfigRequirements & {
+    allowedApprovalsReviewers?: ApprovalsReviewer[] | null;
+};
+
+export type ExperimentalConfigRequirementsReadResponse = Omit<ConfigRequirementsReadResponse, "requirements"> & {
+    requirements: ExperimentalConfigRequirements | null;
+};
+
 export type ExperimentalTurnStartParams = TurnStartParams & {
     permissions?: string | null;
     runtimeWorkspaceRoots?: string[] | null;
@@ -1572,10 +1602,11 @@ async function* historyPages<T>(
     method: string,
     requestPage: (cursor: string | null) => Promise<{data: T[]; nextCursor: string | null}>,
     endsHistory?: (page: T[]) => boolean,
+    options: HistoryReadOptions = {},
 ): AsyncGenerator<T[]> {
     type Page = {data: T[]; nextCursor: string | null};
     const request = (cursor: string | null): Promise<Page> => {
-        const page = withHistoryTimeout(requestPage(cursor), method, threadId);
+        const page = withHistoryTimeout(() => requestPage(cursor), method, threadId, options);
         // A caller that stops early never reads the next page. Its failure is not an unhandled rejection.
         page.catch(() => {});
         return page;
@@ -1600,15 +1631,27 @@ async function* historyPages<T>(
 }
 
 /** The page, or an error when Codex does not answer within {@link HISTORY_PAGE_TIMEOUT_MS}. */
-export async function withHistoryTimeout<T>(page: Promise<T>, method: string, threadId: string): Promise<T> {
+export function withHistoryTimeout<T>(page: Promise<T>, method: string, threadId: string): Promise<T>;
+export function withHistoryTimeout<T>(read: () => Promise<T>, method: string, threadId: string, options?: HistoryReadOptions): Promise<T>;
+export async function withHistoryTimeout<T>(
+    readOrPage: (() => Promise<T>) | Promise<T>,
+    method: string,
+    threadId: string,
+    options: HistoryReadOptions = {},
+): Promise<T> {
+    throwIfRequestCancelled(options.signal);
+    const remaining = options.deadline === undefined ? Infinity : options.deadline - Date.now();
+    if (remaining <= 0) throw new HistoryReadTimeoutError();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(
-            `Codex did not answer ${method} for thread ${threadId} within ${HISTORY_PAGE_TIMEOUT_MS / 1000} s`,
-        )), HISTORY_PAGE_TIMEOUT_MS);
+        const message = remaining <= HISTORY_PAGE_TIMEOUT_MS ? undefined
+            : `Codex did not answer ${method} for thread ${threadId} within ${HISTORY_PAGE_TIMEOUT_MS / 1000} s`;
+        timer = setTimeout(() => reject(new HistoryReadTimeoutError(message)), Math.min(remaining, HISTORY_PAGE_TIMEOUT_MS));
     });
     try {
-        return await Promise.race([page, timeout]);
+        // App-server history reads have no cancel RPC. Stop waiting and handle their eventual response.
+        const read = typeof readOrPage === "function" ? readOrPage() : readOrPage;
+        return await withRequestCancellation(Promise.race([read, timeout]), options.signal);
     } finally {
         clearTimeout(timer);
     }

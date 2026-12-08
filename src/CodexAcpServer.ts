@@ -4204,7 +4204,8 @@ export class CodexAcpServer {
 
     private createSessionOptionState(metadata: SessionOptionMetadata, previous?: SessionState): SessionOptionState {
         const model = this.findCurrentModel(metadata.models, metadata.currentModelId);
-        const availableAgentModes = AgentMode.all(metadata.permissionProfiles, metadata.approvalPolicy, metadata.approvalsReviewer);
+        const availableAgentModes = AgentMode.all(
+            metadata.permissionProfiles, metadata.approvalPolicy, metadata.approvalsReviewer, metadata.modeRequirements);
         const state: SessionOptionState = {
             currentModelId: metadata.currentModelId,
             availableModels: metadata.models,
@@ -5039,6 +5040,7 @@ export class CodexAcpServer {
                 }
             },
             this.sessionIndex.titleWriter(sessionId),
+            () => this.codexAcpClient.auxiliaryThreadConfig(),
         );
     }
 
@@ -6578,6 +6580,7 @@ export class CodexAcpServer {
                 eventHandler.recordSyntheticTerminalFailure(
                     isProcessExit ? "transport_lost" : "internal_error",
                     sessionState.currentTurnId,
+                    err,
                 );
                 const failureResponse = this.terminalFailurePromptResponse(
                     sessionState,
