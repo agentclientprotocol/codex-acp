@@ -2,6 +2,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import {CommandExecutionApprovalRequest} from '../../CodexAppServerClient';
 import type {CommandExecutionRequestApprovalParams} from '../../app-server/v2';
+import {deferred} from '../acp-test-utils';
 import {
     connectSession,
     commandExecutionItem,
@@ -21,14 +22,6 @@ import {
     type PromptSession,
 } from './v2-prompt-harness';
 import {expectConformingV2SessionUpdates} from './v2-session-update-guard';
-
-function deferred<T>(): {promise: Promise<T>; resolve: (value: T) => void} {
-    let resolve!: (value: T) => void;
-    const promise = new Promise<T>((innerResolve) => {
-        resolve = innerResolve;
-    });
-    return {promise, resolve};
-}
 
 function commandApprovalParams(): CommandExecutionRequestApprovalParams {
     return {
@@ -63,6 +56,29 @@ describe('session/cancel and session/close over ACP v2', () => {
         closeClient = null;
         vi.clearAllMocks();
         expectConformingV2SessionUpdates();
+    });
+
+    it.each([1, 2] as const)('cancels a local command on v%i while its Codex read is pending', async version => {
+        const client = await connectSession(version);
+        closeClient = () => client.connection.close();
+        const read = deferred<unknown>();
+        const readRates = vi.fn(() => read.promise);
+        client.setCodexResponse("account/rateLimits/read", readRates);
+        const reply = client.sendPrompt([{type: "text", text: "/status"}]);
+        await vi.waitFor(() => expect(readRates).toHaveBeenCalledOnce());
+        await client.cancel();
+        if (version === 1) {
+            await expect(reply).resolves.toMatchObject({stopReason: "cancelled"});
+        } else {
+            await expect(reply).resolves.toHaveProperty("messageId");
+            await vi.waitFor(() => expect(stateUpdates(client.transcript, true)).toEqual([
+                {state: "running"}, {state: "idle", stopReason: "cancelled"},
+            ]));
+        }
+        read.resolve({rateLimits: {limitId: "codex", primary: null, secondary: null}});
+        await settle();
+        expect(client.scopedUpdates.some(({update}) => update.sessionUpdate === "agent_message_chunk")).toBe(false);
+        expect(client.turnInterruptCalls()).toEqual([]);
     });
 
     it('cancels a running prompt with exactly one idle/cancelled', async () => {

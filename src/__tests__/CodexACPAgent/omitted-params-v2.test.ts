@@ -6,7 +6,7 @@ import {createAcpAgentRouter} from '../../AcpAgentRouter';
 import {CodexAcpServer} from '../../CodexAcpServer';
 import {CodexAcpClient} from '../../CodexAcpClient';
 import {CodexAppServerClient} from '../../CodexAppServerClient';
-import {createMockConnections} from './test-utils';
+import {createMockConnections, rawClient} from './test-utils';
 import {expectConformingV2SessionUpdates} from './v2-session-update-guard';
 
 /**
@@ -39,23 +39,7 @@ function connectRaw() {
     const agentToClient = new TransformStream<Uint8Array, Uint8Array>();
     router.connect(acpV2.ndJsonStream(agentToClient.writable, clientToAgent.readable));
     const clientStream = acpV2.ndJsonStream(clientToAgent.writable, agentToClient.readable);
-    const writer = clientStream.writable.getWriter();
-    const reader = clientStream.readable.getReader();
-    return {
-        send: (message: AnyMessage) => writer.write(message),
-        /** Reads messages until a response arrives, skipping notifications. */
-        nextResponse: async (): Promise<AnyMessage> => {
-            while (true) {
-                const {value, done} = await reader.read();
-                if (done) throw new Error("stream closed before a response arrived");
-                const isResponse = "id" in value && ("result" in value || "error" in value);
-                if (isResponse) return value;
-            }
-        },
-        close: () => {
-            void writer.close().catch(() => {});
-        },
-    };
+    return rawClient(clientStream);
 }
 
 async function initializeV2(raw: ReturnType<typeof connectRaw>) {

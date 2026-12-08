@@ -102,6 +102,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             // The auth check of session/new. The session open reuses this read, so it reads the account once.
             "account/read",
             "permissionProfile/list",
+            "configRequirements/read",
             "config/read",
             "thread/start",
             "model/list",
@@ -613,7 +614,10 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         });
     });
 
-    function createPermissionProfileFixture(config: Record<string, unknown>) {
+    function createPermissionProfileFixture(
+        config: Record<string, unknown>,
+        readRequirements: () => Promise<unknown> = async () => ({requirements: null}),
+    ) {
         vi.stubEnv("INITIAL_AGENT_MODE", undefined);
         const mockFixture = createCodexMockTestFixture();
         const codexAcpClient = mockFixture.getCodexAcpClient();
@@ -624,6 +628,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
         vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
         const configReadSpy = vi.spyOn(codexAppServerClient, "configRead").mockResolvedValue({config} as any);
+        vi.spyOn(codexAppServerClient, "configRequirementsRead").mockImplementation(readRequirements as any);
         const listPermissionProfilesSpy = vi.spyOn(codexAppServerClient, "listPermissionProfiles")
             .mockResolvedValueOnce({
                 data: [{id: ":workspace", description: null, allowed: true}],
@@ -675,6 +680,30 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             approvalPolicy: "never",
             approvalsReviewer: "auto_review",
         });
+    });
+
+    it.each([
+        "newSession", "loadSession", "resumeSession", "forkSession",
+    ] as const)('offers only the modes that managed requirements allow via %s', async method => {
+        const {codexAcpAgent} = createPermissionProfileFixture({}, async () => ({
+            requirements: {allowedApprovalsReviewers: ["user"], allowedApprovalPolicies: null, allowedSandboxModes: null},
+        }));
+
+        const session = await codexAcpAgent[method]({cwd: "/workspace", mcpServers: [], sessionId: "thread-id"});
+
+        expect(session.modes?.availableModes.map(mode => mode.id))
+            .toEqual(["read-only", "workspace-write", "agent-full-access", "permission-profile:team-default"]);
+    });
+
+    it('offers every mode when Codex cannot read the requirements', async () => {
+        const {codexAcpAgent} = createPermissionProfileFixture({}, async () => {
+            throw new Error("method not found");
+        });
+
+        const session = await codexAcpAgent.newSession({cwd: "/workspace", mcpServers: []});
+
+        expect(session.modes?.availableModes.map(mode => mode.id))
+            .toEqual([...AgentMode.all().map(mode => mode.id), "permission-profile:team-default"]);
     });
 
     it.each([

@@ -145,6 +145,20 @@ describeIntegration("integration: MCP-over-ACP", () => {
         const provider = new acp.McpOverAcpProvider();
         const requests: acp.McpOperationContext[] = [];
         try {
+            if (version === 1) {
+                // Retry at v1 on the same stream after the agent selects v2.
+                const writer = stream.writable.getWriter();
+                const reader = stream.readable.getReader();
+                try {
+                    await writer.write({jsonrpc: "2.0", id: "negotiate", method: "initialize", params: {
+                        protocolVersion: 3, info: {name: "test", version: "1"},
+                    }});
+                    expect((await reader.read()).value).toMatchObject({id: "negotiate", result: {protocolVersion: 2}});
+                } finally {
+                    reader.releaseLock();
+                    writer.releaseLock();
+                }
+            }
             const {agent, closeSession} = await connectClient(version, stream, provider);
             const {declaration} = provider.registerServer(agent, {name: "client tools", handler: request => {
                 requests.push(request);

@@ -92,6 +92,12 @@ this update even when the response returns the same cursor. A quiet poll repeats
 title so a client can retry after losing a response. On v1 the replayed title
 is part of the transcript, so a rename can invalidate its cursor.
 
+The `disconnected` state of an unfinished native subagent session is also current state. A read
+sends it after the history and the cursor, for each such state that the saved cursor does not have.
+It does not change the history prefix, so a later root item does not invalidate a saved cursor.
+The outcome of the last turn of a standard subagent is part of the transcript, so a new turn
+of that child can invalidate a saved cursor.
+
 Earlier adapters can ignore `replayFrom` and return `{}` after a full replay. If a request
 with a saved cursor returns `{}`, replace the transcript with the full replay and clear
 the saved cursor. A cursor-aware adapter either succeeds with `cursorId` or returns an

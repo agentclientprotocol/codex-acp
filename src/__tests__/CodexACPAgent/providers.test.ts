@@ -156,6 +156,7 @@ describe("Configurable LLM providers (providers/*)", () => {
         expect(threadStartSpy).toHaveBeenCalledWith(expect.objectContaining({
             modelProvider: CUSTOM_GATEWAY_PROVIDER_ID,
             config: expect.objectContaining({
+                features: expect.objectContaining({unbounded_connection_retries: false}),
                 model_providers: expect.objectContaining({
                     [CUSTOM_GATEWAY_PROVIDER_ID]: expect.objectContaining({
                         base_url: "https://llm-gateway.corp.example.com/openai/v1",
@@ -168,6 +169,7 @@ describe("Configurable LLM providers (providers/*)", () => {
                 }),
             }),
         }));
+        expect(codexAcpClient.auxiliaryThreadConfig()).toEqual({features: {unbounded_connection_retries: false}});
     });
 
     it("keeps native session creation unchanged when the providers API is unused", async () => {
@@ -193,6 +195,32 @@ describe("Configurable LLM providers (providers/*)", () => {
                 }),
             }),
         }));
+        expect(threadStartSpy.mock.calls[0]![0].config?.["features"])
+            .not.toHaveProperty("unbounded_connection_retries");
+        expect(codexAcpClient.auxiliaryThreadConfig()).toBeNull();
+    });
+
+    it.each([
+        ["a features table", {features: {unbounded_connection_retries: true}}],
+        ["a dotted key", {"features.unbounded_connection_retries": true}],
+    ])("keeps unbounded connection retries that the session config enables with %s", async (_name, sessionConfig) => {
+        const fixture = createCodexMockTestFixture();
+        const codexAppServerClient = fixture.getCodexAppServerClient();
+        const codexAcpClient = new CodexAcpClient(codexAppServerClient, sessionConfig);
+        const threadStartSpy = vi.spyOn(codexAppServerClient, "threadStart")
+            .mockRejectedValue(new Error("stop after capturing config"));
+        codexAcpClient.setProvider(await codexAcpClient.prepareProvider({
+            providerId: OPENAI_PROVIDER_ID,
+            apiType: "openai",
+            baseUrl: "https://llm-gateway.corp.example.com/openai/v1",
+        }));
+
+        await expect(codexAcpClient.newSession({cwd: "/workspace", mcpServers: []})).rejects.toThrow();
+
+        const config = threadStartSpy.mock.calls[0]![0].config!;
+        const features = config["features"] as Record<string, unknown>;
+        expect(features["unbounded_connection_retries"] ?? config["features.unbounded_connection_retries"]).toBe(true);
+        expect(codexAcpClient.auxiliaryThreadConfig()).toBeNull();
     });
 
     it("restarts app-server and resumes all loaded sessions through the full provider lifecycle", async () => {

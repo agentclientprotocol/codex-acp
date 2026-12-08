@@ -1,4 +1,4 @@
-import {expect, vi} from 'vitest';
+import {expect, onTestFinished, vi} from 'vitest';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import {createAcpAgentRouter} from '../../AcpAgentRouter';
@@ -150,6 +150,10 @@ export type PromptSession = {
     /** The agent instance behind the connection, for spying on private methods (e.g. `restartCodexClient`). */
     agent: CodexAcpServer;
     waitForNotifications(): Promise<void>;
+    /** The `initialize` response the client got. */
+    initialize: any;
+    /** The raw app-server request mock. Its calls are cleared once setup ends. */
+    backend: any;
 };
 
 /** Connects a client (v2 by default) to the agent through the router, over a mocked Codex app-server, and opens a session. */
@@ -260,6 +264,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     let connection: {close(): void};
     let request: (method: string, params: unknown, signal?: AbortSignal) => Promise<any>;
     let notifyCancel: (targetSessionId: string) => Promise<void>;
+    let initialize: any;
     if (protocolVersion === 2) {
         const v2Connection = acpV2.client({name: "test-client"})
             .onNotification(acpV2.methods.client.session.update, (ctx) => onUpdate(ctx.params.update, ctx.params.sessionId))
@@ -281,7 +286,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
                 transcript.push({elicitationComplete: ctx.params});
             })
             .connect(clientStream);
-        await v2Connection.agent.request(acpV2.methods.agent.initialize, {
+        initialize = await v2Connection.agent.request(acpV2.methods.agent.initialize, {
             protocolVersion: 2,
             info: {name: "test-client", version: "1.0.0"},
             ...(options.clientCapabilities ? {capabilities: options.clientCapabilities} : {}),
@@ -316,7 +321,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
             })
             .onNotification(acp.methods.client.elicitation.complete, ctx => { transcript.push({elicitationComplete: ctx.params}); })
             .connect({...clientStream, readable: clientStream.readable as ReadableStream<acp.AnyMessage>});
-        await v1Connection.agent.request(acp.methods.agent.initialize, {
+        initialize = await v1Connection.agent.request(acp.methods.agent.initialize, {
             protocolVersion: acp.PROTOCOL_VERSION,
             ...(options.v1ClientCapabilities ? {clientCapabilities: options.v1ClientCapabilities} : {}),
         });
@@ -339,6 +344,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     if (protocolVersion === 1 && options.openSession !== false) {
         await vi.waitFor(() => expect(setupUpdates.map(update => update.sessionUpdate)).toContain("available_commands_update"));
     }
+    mocks.mockCodexConnection.sendRequest.mockClear();
     recordUpdates = true;
 
     const emit = (notification: ServerNotification) => {
@@ -397,7 +403,26 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
             .map(([, params]: [string, {threadId: string, turnId: string}]) => params),
         agent: agent!,
         waitForNotifications: () => codexAcpClient.waitForSessionNotifications(sessionId),
+        initialize,
+        backend: mocks.mockCodexConnection.sendRequest,
     };
+}
+
+/**
+ * Connects an AIR client with the given capabilities and no session. `codexResponses` answers the app-server requests.
+ * The connection closes when the test ends.
+ */
+export async function connectAirSession(
+    protocolVersion: 1 | 2,
+    codexResponses: Record<string, (params: any) => Promise<unknown>>,
+    capabilities: string[] = [],
+): Promise<PromptSession> {
+    const air = {_meta: {jetbrains: {air: {version: 1, capabilities}}}};
+    const session = await connectSession(protocolVersion, {
+        openSession: false, clientCapabilities: air, v1ClientCapabilities: air, codexResponses,
+    });
+    onTestFinished(() => session.connection.close());
+    return session;
 }
 
 /**
