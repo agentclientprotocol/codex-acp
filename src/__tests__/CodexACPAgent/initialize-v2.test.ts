@@ -7,14 +7,14 @@ import {toV1ClientCapabilitiesView} from '../../AcpV2ClientCapabilities';
 import {AIR_NATIVE_SUBAGENT_SESSIONS_KEY, clientSupportsAirCapability} from '../../AirExtension';
 import {AcpV2Connection} from '../../ACPSessionConnection';
 import {CodexAcpServer} from '../../CodexAcpServer';
-import {CodexAcpClient} from '../../CodexAcpClient';
+import {CodexAcpClient, type JsonObject} from '../../CodexAcpClient';
 import {CodexAppServerClient} from '../../CodexAppServerClient';
 import {clientSupportsFormElicitation, clientSupportsUrlElicitation} from '../../ElicitationCapabilities';
 import {ClientCapabilities} from '../../tool-calls/ClientCapabilities';
 import {clientSupportsCompaction} from '../../CodexSessionCompactions';
 import {clientSupportsNotices} from '../../SessionNotice';
 import {clientSupportsCursors} from '../../SessionCursors';
-import {createMockConnections} from './test-utils';
+import {createMockConnections, rawClient} from './test-utils';
 
 const v2ClientCapabilities: acpV2.ClientCapabilities = {
     auth: {
@@ -32,7 +32,11 @@ const v2ClientCapabilities: acpV2.ClientCapabilities = {
     },
 };
 
-function connectRouter(hasModernMcp = true) {
+const localProvider = {model_provider: "local", model_providers: {
+    local: {name: "Local model", base_url: "http://127.0.0.1:8000/v1", requires_openai_auth: false},
+}};
+
+function connectRouter(hasModernMcp = true, config?: JsonObject) {
     const mocks = createMockConnections();
     mocks.mockCodexConnection.sendRequest.mockImplementation(async (method: string, params: {cursor?: string}) => {
         if (method !== "experimentalFeature/list") return {};
@@ -42,11 +46,9 @@ function connectRouter(hasModernMcp = true) {
     let agent: CodexAcpServer;
     let codexClient: CodexAcpClient;
     const router = createAcpAgentRouter((connection, toHttp) => {
-        const codexAcpClient = new CodexAcpClient(new CodexAppServerClient(mocks.mockCodexConnection as any), undefined, undefined, toHttp);
-        codexClient = codexAcpClient;
-        vi.spyOn(codexAcpClient, "getAgentConfiguredModelProvider").mockResolvedValue("openai");
-        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: true});
-        agent = new CodexAcpServer(connection, codexAcpClient);
+        codexClient = new CodexAcpClient(new CodexAppServerClient(mocks.mockCodexConnection as any), config, undefined, toHttp);
+        vi.spyOn(codexClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: true});
+        agent = new CodexAcpServer(connection, codexClient);
         return agent;
     });
     const clientToAgent = new TransformStream<Uint8Array, Uint8Array>();
@@ -83,7 +85,7 @@ describe('CodexACPAgent - initialize over ACP v2', () => {
     });
 
     it('routes a v2 initialize to the v2 chain and returns the v2 capability shape', async () => {
-        const {clientStream} = connectRouter();
+        const {clientStream} = connectRouter(true, localProvider);
         const authStatusUpdates: unknown[] = [];
         const standardUpdates: acpV2.AuthStatusUpdateNotification[] = [];
         const connection = acpV2.client({name: "test-client"})
@@ -103,7 +105,7 @@ describe('CodexACPAgent - initialize over ACP v2', () => {
         await expect(dump(withStableVersion(response, "info"))).toMatchFileSnapshot(
             'data/initialize-v2-response.json'
         );
-        await vi.waitFor(() => expect(standardUpdates).toEqual([{state: "unauthenticated"}]));
+        await vi.waitFor(() => expect(standardUpdates).toEqual([{state: "not_required"}]));
         expect(authStatusUpdates).toHaveLength(1);
         await expect(connection.agent.request(acpV2.methods.agent.auth.status, {})).resolves.toEqual(standardUpdates[0]);
     });
@@ -144,6 +146,25 @@ describe('CodexACPAgent - initialize over ACP v2', () => {
         await expect(initialize(v2ClientCapabilities)).resolves.toHaveProperty("protocolVersion", 2);
     });
 
+    it('keeps the negotiated v2 connection after a failed v1 retry', async () => {
+        const h = connectRouter();
+        const raw = rawClient(h.clientStream);
+        closeClient = raw.close;
+        const info = {name: "test-client", version: "1"};
+        await raw.send({jsonrpc: "2.0", id: 1, method: "initialize", params: {protocolVersion: 3, info}});
+        expect(await raw.nextResponse()).toMatchObject({id: 1, result: {protocolVersion: 2}});
+        vi.spyOn(h.codexClient(), "initialize").mockRejectedValueOnce(acp.RequestError.internalError("Unavailable"));
+        await raw.send({jsonrpc: "2.0", id: 2, method: "initialize", params: {protocolVersion: 1, clientInfo: info}});
+        expect(await raw.nextResponse()).toMatchObject({id: 2, error: {code: -32603}});
+        expect(h.agent().protocolVersion).toBe(2);
+
+        vi.mocked(h.codexClient().getAccount).mockResolvedValue({account: {type: "apiKey"}, userId: null, requiresOpenaiAuth: true});
+        await raw.send({jsonrpc: "2.0", id: 3, method: "auth/status", params: {}});
+        const status = {state: "authenticated", accounts: [{label: "OpenAI API key", active: true}]};
+        expect(await raw.nextResponse()).toMatchObject({id: 3, result: status});
+        expect(raw.notifications).toContainEqual({jsonrpc: "2.0", method: "auth/status_update", params: status});
+    });
+
     it.each([1, 2] as const)('does not advertise ACP transport over v%i if Codex lacks modern MCP', async version => {
         const {clientStream} = connectRouter(false);
         if (version === 1) {
@@ -162,7 +183,7 @@ describe('CodexACPAgent - initialize over ACP v2', () => {
     });
 
     it('still routes a v1 initialize to the v1 chain', async () => {
-        const {clientStream} = connectRouter();
+        const {clientStream} = connectRouter(true, localProvider);
         const standardUpdates: acp.AuthStatusUpdateNotification[] = [];
         const connection = acp.client({name: "test-client"})
             .onNotification(acp.methods.client.auth.statusUpdate, ({params}) => { standardUpdates.push(params); })
@@ -177,7 +198,7 @@ describe('CodexACPAgent - initialize over ACP v2', () => {
         await expect(dump(withStableVersion(response, "agentInfo"))).toMatchFileSnapshot(
             'data/initialize-v1-routed-response.json'
         );
-        await vi.waitFor(() => expect(standardUpdates).toEqual([{state: "unauthenticated"}]));
+        await vi.waitFor(() => expect(standardUpdates).toEqual([{state: "not_required"}]));
         await expect(connection.agent.request(acp.methods.agent.auth.status, {})).resolves.toEqual(standardUpdates[0]);
     });
 });

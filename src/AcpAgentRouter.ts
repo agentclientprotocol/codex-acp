@@ -2,7 +2,6 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {McpOverAcpHttpBridge} from "@agentclientprotocol/sdk/experimental/mcp-http";
 import {z} from "zod";
-import {isRecord} from "./permissions/json";
 import {validateInitialConfigOptions} from "./SessionConfigOptions";
 import type {CodexAcpServer} from "./CodexAcpServer";
 import {type AcpClientConnection, AcpV2Connection} from "./ACPSessionConnection";
@@ -12,7 +11,7 @@ import {AcpResponseDelivery} from "./AcpResponseDelivery";
 import {isAbsoluteProtocolPath} from "./PathUtils";
 import {storedSessionError} from "./CodexThreadErrors";
 import {
-    GOAL_CONTROL_METHOD, LEGACY_SET_SESSION_MODEL_METHOD,
+    GOAL_CONTROL_METHOD, LEGACY_SET_SESSION_MODEL_METHOD, PROVIDERS_MODELS_METHOD,
     SESSION_STEERING_METHOD,
 } from "./AcpExtensions";
 import {ASYNC_TASK_STOP_METHOD} from "./async-tasks/AsyncTaskExtension";
@@ -35,6 +34,11 @@ import {
 const emptyExtensionParamsParser = z.preprocess(
     (params) => params ?? {},
     z.object({}).passthrough()
+);
+
+const providersModelsParamsParser = z.preprocess(
+    (params) => params ?? {},
+    z.object({candidateModels: z.array(z.string()).nullish()}).passthrough()
 );
 
 const legacySetSessionModelParamsParser = z.object({
@@ -77,38 +81,32 @@ const hooksTrustParamsParser = z.object({
 
 type CreateAgent = (connection: AcpClientConnection | AcpV2Connection, toHttp: McpOverAcpToHttp) => CodexAcpServer;
 
-/**
- * Builds the ACP router. It picks the v1 or v2 handler chain from the first `initialize`
- * request, and only the selected chain's `onConnect` runs for the connection.
- */
 export function createAcpAgentRouter(
     createAgent: CreateAgent,
 ): Pick<acpV2.AgentProtocolRouter, "connect"> {
     return {
-        connect(stream, options) {
-            const responses = new AcpResponseDelivery();
-            const connection = createRouter(createAgent, responses).connect(responses.observe(stream), options);
-            void connection.closed.then(() => responses.dispose());
-            return connection;
-        },
+        connect: (stream, options) => connectAgent(createAgent, stream, options),
     };
 }
 
-function createRouter(
+function connectAgent(
     createAgent: CreateAgent,
-    responses: AcpResponseDelivery,
-): acpV2.AgentProtocolRouter {
-    let codexAcpServer: CodexAcpServer | null = null;
+    stream: acpV2.Stream,
+    options?: acpV2.AgentConnectOptions,
+) {
+    const responses = new AcpResponseDelivery();
+    type Client = acp.AgentContext | acpV2.AgentContext;
+    let active: {agent: CodexAcpServer; client: Client} | null = null;
     const mcp = new acp.McpOverAcpCaller();
     const bridge = new McpOverAcpHttpBridge(mcp, {
-        attribution: request => codexAcpServer?.mcpRequestAttribution(request.params, request.signal),
+        attribution: request => active?.agent.mcpRequestAttribution(request.params, request.signal),
     });
     const getAgent = (params?: {sessionId?: unknown}): CodexAcpServer => {
-        if (!codexAcpServer) {
+        if (!active) {
             throw acp.RequestError.internalError("ACP agent is not connected");
         }
-        if (typeof params?.sessionId === "string") codexAcpServer.assertSessionMutationAllowed(params.sessionId);
-        return codexAcpServer;
+        if (typeof params?.sessionId === "string") active.agent.assertSessionMutationAllowed(params.sessionId);
+        return active.agent;
     };
     const getAgentForPaths = (params: {sessionId?: string | null; cwd?: string | null; additionalDirectories?: string[] | null}): CodexAcpServer => {
         if (params.cwd != null && !isAbsoluteProtocolPath(params.cwd)) {
@@ -129,7 +127,7 @@ function createRouter(
     };
     type SetupState = {tail: Promise<void>; publication: Promise<void>; epoch: number; pending: number};
     const setups = new Map<string, SetupState>();
-    const setup = <T>(params: {sessionId: string; configOptions?: unknown}, requestId: acpV2.JsonRpcId, operation: () => Promise<T>, signal: AbortSignal): Promise<T> => {
+    const setup = <T>(params: acp.LoadSessionRequest | acp.ResumeSessionRequest | acpV2.ResumeSessionRequest, requestId: acpV2.JsonRpcId, operation: () => Promise<T>, signal: AbortSignal): Promise<T> => {
         const {sessionId} = params;
         const agent = getAgent({sessionId});
         validateInitialConfigOptions(params.configOptions, agent.protocolVersion);
@@ -189,31 +187,28 @@ function createRouter(
         responses.afterWrite(requestId, successful => { if (successful) publish(); });
         return result;
     };
-    const attachAgent = (agent: CodexAcpServer, signal: AbortSignal) => {
-        codexAcpServer = agent;
-        agent.observeInitializeResponse();
-        const stopSetupPublication = agent.observeSessionSetupResponses();
-        signal.addEventListener("abort", () => {
-            setups.clear();
-            stopSetupPublication();
-            agent.sessionIndex.dispose();
-            if (codexAcpServer === agent) {
-                codexAcpServer = null;
-            }
-        });
-    };
-
-    const initialize = async <T>(requestId: acp.JsonRpcId, operation: () => Promise<T>): Promise<T> => {
-        const agent = getAgent();
-        const result = await operation();
+    const initialize = async <C extends AcpClientConnection | AcpV2Connection, T>(
+        {requestId, client}: {requestId: acp.JsonRpcId; client: Client},
+        connect: () => C,
+        operation: (agent: CodexAcpServer, replacement?: C) => Promise<T>,
+    ): Promise<T> => {
+        // The SDK can try another protocol on this stream. Both routes share one Codex handshake.
+        if (!active) {
+            const agent = createAgent(connect(), server => bridge.toHttp(active?.client ?? client, server));
+            agent.observeInitializeResponse();
+            active = {agent, client};
+        }
+        const {agent} = active;
+        const result = await operation(agent, active.client === client ? undefined : connect());
+        active.client = client;
         responses.afterWrite(requestId, successful => { if (successful) agent.afterInitializeResponse(); });
         return result;
     };
 
     const v1Agent = acp.agent({name: packageJson.name})
-        .onConnect(({client, signal}) => attachAgent(createAgent(client, server => bridge.toHttp(client, server)), signal))
         .onNotification(acp.methods.agent.mcp.message, mcp.handleNotification)
-        .onRequest(acp.methods.agent.initialize, (ctx) => initialize(ctx.requestId, () => getAgent().initialize(ctx.params)))
+        .onRequest(acp.methods.agent.initialize, ctx => initialize(ctx, () => ctx.client,
+            (agent, replacement) => agent.initialize(ctx.params, replacement)))
         .onRequest(acp.methods.agent.session.options, ctx => getAgentForPaths(ctx.params).sessionOptions(ctx.params))
         .onRequest(acp.methods.agent.session.new, (ctx) => createdSetup(ctx.requestId, () => getAgentForPaths(ctx.params).newSession(ctx.params)))
         .onRequest(acp.methods.agent.session.load, (ctx) => setup(ctx.params, ctx.requestId, () => getAgentForPaths(ctx.params).loadSession(ctx.params), ctx.signal))
@@ -231,6 +226,7 @@ function createRouter(
         .onRequest(acp.methods.agent.providers.list, (ctx) => getAgent().listProviders(ctx.params))
         .onRequest(acp.methods.agent.providers.set, (ctx) => getAgent().setProvider(ctx.params))
         .onRequest(acp.methods.agent.providers.disable, (ctx) => getAgent().disableProvider(ctx.params))
+        .onRequest(PROVIDERS_MODELS_METHOD, providersModelsParamsParser, (ctx) => getAgent().listKnownModels(ctx.params))
         .onRequest(acp.methods.agent.session.prompt, (ctx) => getAgent(ctx.params).prompt(ctx.params, ctx.signal))
         .onNotification(acp.methods.agent.session.cancel, (ctx) => getAgent().cancel(ctx.params))
         .onRequest("authentication/status", emptyExtensionParamsParser, (ctx) => getAgent().extMethod("authentication/status", ctx.params))
@@ -244,7 +240,7 @@ function createRouter(
         .onRequest(CODEX_HOOKS_TRUST_METHOD, hooksTrustParamsParser, (ctx) => getAgent().trustHooks(ctx.params.cwd, ctx.params.hooks))
         .onRequest(GOAL_CONTROL_METHOD, goalControlParamsParser, (ctx) => getAgent(ctx.params).extMethod(GOAL_CONTROL_METHOD, ctx.params))
         .onRequest(SESSION_RENAME_METHOD, sessionRenameParamsParser, (ctx) => getAgent(ctx.params).sessionIndex.rename(ctx.params))
-        .onRequest(SESSION_BATCH_GET_METHOD, sessionBatchGetParamsParser, (ctx) => getAgent().sessionIndex.batchGet(ctx.params))
+        .onRequest(SESSION_BATCH_GET_METHOD, sessionBatchGetParamsParser, (ctx) => getAgent().sessionIndex.batchGet(ctx.params, ctx.signal))
         .onRequest(SESSION_ARCHIVE_METHOD, sessionArchiveParamsParser, (ctx) => getAgent(ctx.params).sessionIndex.setArchived(ctx.params, true))
         .onRequest(SESSION_UNARCHIVE_METHOD, sessionArchiveParamsParser, (ctx) => getAgent(ctx.params).sessionIndex.setArchived(ctx.params, false))
         .onRequest(SESSION_LIST_SUBSCRIBE_METHOD, sessionListSubscriptionParamsParser, (ctx) => getAgent().sessionIndex.subscribeList(ctx.params))
@@ -263,10 +259,9 @@ function createRouter(
     };
 
     const v2Agent = acpV2.agent({name: packageJson.name})
-        .onConnect(({client, signal}) => attachAgent(createAgent(new AcpV2Connection(client), server => bridge.toHttp(client, server)), signal))
         .onNotification(acpV2.methods.agent.mcp.message, mcp.handleNotification)
-        .onRequest(acpV2.methods.agent.initialize, (ctx) => initialize(ctx.requestId, async () => {
-            const response = await getAgent().initializeV2(ctx.params);
+        .onRequest(acpV2.methods.agent.initialize, ctx => initialize(ctx, () => new AcpV2Connection(ctx.client), async (agent, replacement) => {
+            const response = await agent.initializeV2(ctx.params, replacement);
             advertisedMcp = response.capabilities?.session?.mcp ?? null;
             return response;
         }))
@@ -294,41 +289,24 @@ function createRouter(
         .onRequest(acpV2.methods.agent.providers.list, (ctx) => getAgent().listProviders(ctx.params))
         .onRequest(acpV2.methods.agent.providers.set, (ctx) => getAgent().setProvider(ctx.params))
         .onRequest(acpV2.methods.agent.providers.disable, (ctx) => getAgent().disableProvider(ctx.params))
+        .onRequest(PROVIDERS_MODELS_METHOD, providersModelsParamsParser, (ctx) => getAgent().listKnownModels(ctx.params))
         .onRequest(SESSION_STEERING_METHOD, sessionSteerParamsParser, (ctx) => getAgent(ctx.params).extMethod(SESSION_STEERING_METHOD, ctx.params))
         .onRequest(SESSION_READ_METHOD, sessionReadParamsParser, (ctx) => getAgentForPaths({sessionId: ctx.params.sessionId, cwd: ctx.params.cwd ?? null}).readSession(ctx.params, ctx.signal))
         .onRequest(GOAL_CONTROL_METHOD, goalControlParamsParser, (ctx) => getAgent(ctx.params).extMethod(GOAL_CONTROL_METHOD, ctx.params))
         .onRequest(ASYNC_TASK_STOP_METHOD, asyncTaskStopParamsParser, (ctx) => getAgent(ctx.params).extMethod(ASYNC_TASK_STOP_METHOD, ctx.params))
         .onRequest(SESSION_RENAME_METHOD, sessionRenameParamsParser, (ctx) => getAgent(ctx.params).sessionIndex.rename(ctx.params))
-        .onRequest(SESSION_BATCH_GET_METHOD, sessionBatchGetParamsParser, (ctx) => getAgent().sessionIndex.batchGet(ctx.params))
+        .onRequest(SESSION_BATCH_GET_METHOD, sessionBatchGetParamsParser, (ctx) => getAgent().sessionIndex.batchGet(ctx.params, ctx.signal))
         .onRequest(SESSION_ARCHIVE_METHOD, sessionArchiveParamsParser, (ctx) => getAgent(ctx.params).sessionIndex.setArchived(ctx.params, true))
         .onRequest(SESSION_UNARCHIVE_METHOD, sessionArchiveParamsParser, (ctx) => getAgent(ctx.params).sessionIndex.setArchived(ctx.params, false))
         .onRequest(SESSION_LIST_SUBSCRIBE_METHOD, sessionListSubscriptionParamsParser, (ctx) => getAgent().sessionIndex.subscribeList(ctx.params))
         .onRequest(SESSION_LIST_UNSUBSCRIBE_METHOD, sessionListSubscriptionParamsParser, (ctx) => getAgent().sessionIndex.unsubscribeList(ctx.params));
 
-    const v1Connector: acp.AgentConnector = v1Agent;
-    return acpV2.agentProtocolRouter().withV1({
-        connect(stream, options) {
-            const readable = stream.readable.pipeThrough(new TransformStream<acp.AnyMessage, acp.AnyMessage>({
-                transform(message, controller) {
-                    controller.enqueue(validateV1SetupMessage(message));
-                },
-            }));
-            return v1Connector.connect({...stream, readable}, options);
-        },
-    }).withV2(v2Agent);
-}
-
-const setupMethods = new Set<string>(["session/new", "session/load", "session/resume", "session/fork"]);
-
-function validateV1SetupMessage(message: acp.AnyMessage): acp.AnyMessage {
-    if (!isRecord(message) || !("method" in message) || !setupMethods.has(message.method)
-        || !isRecord(message.params)) return message;
-    const entries = message.params["configOptions"];
-    // SDK 2.9 treats a string on a boolean entry as an ID. Keep the request invalid
-    // through SDK parsing so its normal dispatcher reports Invalid params.
-    if (Array.isArray(entries) && entries.some(entry =>
-        isRecord(entry) && entry["type"] === "boolean" && typeof entry["value"] === "string")) {
-        return {...message, params: {...message.params, configOptions: false}};
-    }
-    return message;
+    const router = acpV2.agentProtocolRouter().withV1(v1Agent).withV2(v2Agent);
+    const connection = router.connect(responses.observe(stream), options);
+    void connection.closed.then(() => {
+        responses.dispose();
+        setups.clear();
+        active?.agent.dispose();
+    });
+    return connection;
 }

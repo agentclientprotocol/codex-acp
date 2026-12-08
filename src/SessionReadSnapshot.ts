@@ -12,6 +12,7 @@ const PREFIX = "read:v2:";
 const fingerprint = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const cursorSchema = z.object({
     scope: fingerprint,
+    state: z.array(fingerprint),
     sessions: z.record(fingerprint, z.object({count: z.number().int().nonnegative(), history: fingerprint, metadata: fingerprint})),
 });
 type Cursor = z.infer<typeof cursorSchema>;
@@ -25,13 +26,19 @@ type Stream = {
     prefixMatches: boolean;
 };
 
-/** A checkpoint names each session's rendered prefix. The v2 root title is current session info. */
+/**
+ * A checkpoint names each session's rendered prefix. The v2 root title is current session info.
+ * The `disconnected` state of a native child is current state too: it is out of the prefix, and a read
+ * sends each state frame that the saved cursor does not have.
+ */
 export class SessionReadSnapshot {
     readonly storage = new SessionReadStorageObservation();
     private readonly previous: Cursor | null;
     private readonly streams = new Map<string, Stream>();
     private readonly historyOrder = createHash("sha256");
     private readonly outgoing: Array<{frame: Frame; send: Send}> = [];
+    private readonly state: Array<{frame: Frame; send: Send; key: string}> = [];
+    private readingState = false;
     private scope = "";
 
     constructor(private readonly sessionId: string, cursorId?: string, private readonly collect = true) {
@@ -48,7 +55,21 @@ export class SessionReadSnapshot {
         if (this.previous !== null && this.previous.scope !== this.scope) throw invalidSessionReadCursor();
     }
 
+    /** The frames of `operation` are current state. A read sends them after the history when they are new. */
+    async currentState(operation: () => Promise<void>): Promise<void> {
+        this.readingState = true;
+        try {
+            await operation();
+        } finally {
+            this.readingState = false;
+        }
+    }
+
     readonly capture: SessionReadCapture = (frame, send) => {
+        if (this.readingState) {
+            this.state.push({frame, send, key: hash(canonicalJson(frame))});
+            return Promise.resolve();
+        }
         let stream = this.streams.get(frame.sessionId);
         if (!stream) {
             const key = hash(frame.sessionId);
@@ -86,6 +107,11 @@ export class SessionReadSnapshot {
         return Promise.resolve();
     };
 
+    /** The replay sent updates for the root session only. */
+    rendersOnlyRoot(): boolean {
+        return [...this.streams.keys()].every(id => id === this.sessionId);
+    }
+
     checkpoint(): {cursorId: string; historyOrder: string} {
         const sessions: Cursor["sessions"] = {};
         for (const stream of this.streams.values()) {
@@ -97,7 +123,9 @@ export class SessionReadSnapshot {
         if (this.previous && Object.keys(this.previous.sessions).some(key => !Object.hasOwn(sessions, key))) {
             throw invalidSessionReadCursor();
         }
-        return {cursorId: encodeCursor({scope: this.scope, sessions}), historyOrder: this.historyOrder.digest("base64url")};
+        const state = [...new Set(this.state.map(({key}) => key))].sort();
+        const cursorId = encodeCursor({scope: this.scope, state, sessions});
+        return {cursorId, historyOrder: this.historyOrder.digest("base64url")};
     }
 
     async publish(next: {cursorId: string; anchor: CursorAnchor} | null, assertOpen: () => void): Promise<void> {
@@ -112,10 +140,16 @@ export class SessionReadSnapshot {
             }
             await send(frame);
         }
-        const first = this.outgoing[0];
+        const saved = new Set(this.previous?.state);
+        const state = this.collect ? this.state.filter(({key}) => !saved.has(key)) : [];
+        const first = this.outgoing[0] ?? state[0];
         if (update && !announced && first) {
             assertOpen();
             await first.send({sessionId: this.sessionId, update});
+        }
+        for (const {frame, send} of state) {
+            assertOpen();
+            await send(frame);
         }
         assertOpen();
     }

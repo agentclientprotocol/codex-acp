@@ -175,7 +175,13 @@ function terminalOutput(updates: Notification[]): string[] {
 }
 
 function transcript(updates: Notification[]): Notification[] {
-    return updates.filter(({update}) => !["session_info_update", "cursor_update", "replay_complete"].includes(update.sessionUpdate));
+    return updates.filter(update => !["session_info_update", "cursor_update", "replay_complete"].includes(update.update.sessionUpdate)
+        && !isChildState(update));
+}
+
+/** A read sends the `disconnected` state of a native child after the history. */
+function isChildState({update}: Notification): boolean {
+    return update.sessionUpdate === "subagent_state_update" && (update as {state?: unknown}).state === "disconnected";
 }
 
 const invalidCursor = {code: -32602, data: {reason: "invalid_cursor"}};
@@ -606,16 +612,20 @@ describe("_session/read", () => {
         expect(items.mock.calls.map(([params]) => params.sortDirection)).toEqual(["desc"]);
     });
 
-    it("does not cache an item appended after the verification scan", async () => {
+    it("does not cache an item appended after the storage check of a read", async () => {
         const {appServer, read} = await connectReader(2);
         const entries = [...sampleEntries];
         appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread()});
         const items = mockPagedItems(appServer, () => entries);
         const readPage = items.getMockImplementation()!;
-        let completedScans = 0;
+        let scanned = false;
+        let appended = false;
         items.mockImplementation(async params => {
             const page = await readPage(params);
-            if (params.sortDirection === "asc" && page.nextCursor === null && ++completedScans === 2) {
+            if (params.sortDirection === "asc" && page.nextCursor === null) scanned = true;
+            else if (params.sortDirection === "desc" && scanned && !appended) {
+                // The item arrives after the storage check that follows the scan.
+                appended = true;
                 entries.push(agentMessage("a-2", "APPENDED AFTER SCAN"));
             }
             return page;
@@ -627,6 +637,34 @@ describe("_session/read", () => {
         const next = await read({type: "cursor", cursorId});
         expect(expectCursor(next, 2).cursorId).not.toBe(cursorId);
         expect(agentTexts(next.updates)).toEqual([[sessionId, "APPENDED AFTER SCAN"]]);
+    });
+
+    it.each([1, 2] as const)("reads an append with one scan when storage does not change during the read (ACP v%i)", async version => {
+        const {appServer, read} = await connectReader(version);
+        const entries = [...sampleEntries];
+        let thread = createThread();
+        const metadata = vi.spyOn(appServer, "threadRead").mockImplementation(async () => ({thread}));
+        const items = mockPagedItems(appServer, () => entries);
+        const scans = () => items.mock.calls.filter(([params]) => params.sortDirection === "asc" && params.cursor === null).length;
+        const first = await read({type: "start"});
+        const {cursorId} = expectCursor(first, version);
+        expect(scans()).toBe(1);
+
+        entries.push(agentMessage("a-2", "APPENDED MESSAGE"));
+        thread = {...thread, updatedAt: 300};
+        items.mockClear();
+        const delta = await read({type: "cursor", cursorId});
+        const next = expectCursor(delta, version).cursorId;
+        expect(scans()).toBe(1);
+        expect(agentTexts(delta.updates)).toEqual([[sessionId, "APPENDED MESSAGE"]]);
+
+        // A metadata change during the read gives the confirmation replay. Its result is the same.
+        metadata.mockImplementationOnce(async () => ({thread})).mockImplementation(async () => ({thread: {...thread, updatedAt: 400}}));
+        items.mockClear();
+        const confirmed = await read({type: "start"});
+        expect(scans()).toBe(2);
+        expect(expectCursor(confirmed, version).cursorId).toBe(next);
+        expect(transcript(confirmed.updates)).toEqual([...transcript(first.updates), ...transcript(delta.updates)]);
     });
 
     it("fully validates a paginated cursor with an earlier pending item", async () => {
@@ -779,6 +817,79 @@ describe("_session/read", () => {
             const below = (notifications: Notification[]) => transcript(notifications).filter(update => update.sessionId === id);
             expect([...below(first.updates), ...below(delta.updates)]).toEqual(below(full.updates));
         }
+    });
+
+    it("sends the disconnected state of a native subagent session after the history", async () => {
+        const {appServer, read} = await connectReader(1, "native");
+        const childIds = ["019c6e27-e55b-73d1-87d8-4e01f1f75044", "019c6e27-e55b-73d1-87d8-4e01f1f75046"];
+        const started = (childId: string): ThreadItemEntry => ({...sampleEntries[4]!, item: {
+            type: "subAgentActivity", id: `activity-${childId}`, kind: "started", agentThreadId: childId, agentPath: `/root/worker_${childId.slice(-2)}`,
+            model: null, reasoningEffort: null,
+        }});
+        const root = [...sampleEntries];
+        const childTurn: Turn = {...latestTurn, id: "child-turn", status: "inProgress"};
+        appServer.threadRead = vi.fn(async ({threadId}) => ({thread: childIds.includes(threadId)
+            ? createThread({id: threadId, sessionId: threadId, parentThreadId: sessionId, agentRole: "worker"})
+            : createThread()}));
+        appServer.threadTurnsList = vi.fn(async ({threadId}) => ({
+            data: childIds.includes(threadId) ? [childTurn] : [latestTurn], nextCursor: null, backwardsCursor: null,
+        }));
+        mockPagedItems(appServer, threadId => childIds.includes(threadId)
+            ? [{...agentMessage(`child-${threadId}`, "CHILD HISTORY"), turnId: childTurn.id}] : root);
+        const disconnected = (updates: Notification[]) => updates.filter(isChildState).map(({update}) => (update as {subagentSessionId?: string}).subagentSessionId);
+
+        const before = expectCursor(await read({type: "start"}), 1).cursorId;
+        root.push(started(childIds[0]!), agentMessage("anchor", "ROOT ANCHOR"));
+        // A lost response: the retry with the same cursor gets the state again.
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const delta = await read({type: "cursor", cursorId: before});
+            expect(disconnected(delta.updates)).toEqual([childIds[0]]);
+            expect(isChildState(delta.updates.at(-1)!)).toBe(true);
+        }
+        const first = await read({type: "start"});
+        const {cursorId} = expectCursor(first, 1);
+        expect(disconnected(first.updates)).toEqual([childIds[0]]);
+        expect(isChildState(first.updates.at(-1)!)).toBe(true);
+
+        // A later root item does not move the state, so the cursor stays valid.
+        root.push(agentMessage("a-2", "ROOT APPEND"));
+        const append = await read({type: "cursor", cursorId});
+        const next = expectCursor(append, 1).cursorId;
+        expect(next).not.toBe(cursorId);
+        expect(agentTexts(append.updates)).toEqual([[sessionId, "ROOT APPEND"]]);
+        expect(disconnected(append.updates)).toEqual([]);
+
+        // A new child sends only its own state.
+        root.push(started(childIds[1]!), agentMessage("a-3", "SECOND CHILD"));
+        const second = await read({type: "cursor", cursorId: next});
+        expectCursor(second, 1);
+        expect(disconnected(second.updates)).toEqual([childIds[1]]);
+    });
+
+    it.each([1, 2] as const)("invalidates a cursor when a finished child starts a new turn (ACP v%i)", async version => {
+        const {appServer, read} = await connectReader(version, true);
+        const childId = "019c6e27-e55b-73d1-87d8-4e01f1f75044";
+        const spawn: ThreadItemEntry = {...sampleEntries[4]!, item: {
+            type: "collabAgentToolCall", id: "spawn-child", tool: "spawnAgent", status: "completed", senderThreadId: sessionId,
+            receiverThreadIds: [childId], prompt: "Check the workspace", model: null, reasoningEffort: null, agentsStates: {},
+        }};
+        const root = [...sampleEntries, spawn, agentMessage("anchor", "ROOT ANCHOR")];
+        let childTurn: Turn = {...latestTurn, id: "child-turn-1", status: "completed"};
+        const child = [{...agentMessage("child-a-1", "CHILD HISTORY"), turnId: childTurn.id}];
+        appServer.threadRead = vi.fn(async ({threadId}) => ({thread: threadId === childId
+            ? createThread({id: childId, sessionId: childId, parentThreadId: sessionId, agentRole: "worker"})
+            : createThread()}));
+        appServer.threadTurnsList = vi.fn(async ({threadId}) => ({
+            data: threadId === childId ? [childTurn] : [latestTurn], nextCursor: null, backwardsCursor: null,
+        }));
+        mockPagedItems(appServer, threadId => threadId === childId ? child : root);
+
+        const {cursorId} = expectCursor(await read({type: "start"}), version);
+        // The outcome of the last child turn is history: a running new turn removes it.
+        childTurn = {...latestTurn, id: "child-turn-2", status: "inProgress"};
+        child.push({...agentMessage("child-a-2", "CHILD FOLLOW-UP"), turnId: childTurn.id});
+        root.push(agentMessage("a-2", "ROOT APPEND"));
+        await expect(read({type: "cursor", cursorId})).rejects.toMatchObject(invalidCursor);
     });
 
     it.each([1, 2] as const)("invalidates the cursor when the assistant supplies an exit-only review (ACP v%i)", async version => {

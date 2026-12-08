@@ -1,5 +1,25 @@
 import { vi, expect } from 'vitest';
 import type { CodexAcpServer } from '../../CodexAcpServer';
+import type {AnyMessage, Stream} from '@agentclientprotocol/sdk/experimental/v2/unstable';
+
+export function rawClient(stream: Stream) {
+    const writer = stream.writable.getWriter();
+    const reader = stream.readable.getReader();
+    const notifications: AnyMessage[] = [];
+    return {
+        send: (message: AnyMessage) => writer.write(message),
+        nextResponse: async () => {
+            for (;;) {
+                const {value, done} = await reader.read();
+                if (done) throw new Error("stream closed before a response arrived");
+                if ("result" in value || "error" in value) return value;
+                notifications.push(value);
+            }
+        },
+        notifications,
+        close: () => { void writer.close().catch(() => {}); },
+    };
+}
 
 export interface MockConnections {
     mockAcpConnection: any;
