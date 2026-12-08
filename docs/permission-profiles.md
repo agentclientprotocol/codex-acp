@@ -14,9 +14,15 @@ When custom profiles exist, the config option groups entries under **Sandbox Mod
 
 ## Initial and restored modes
 
-New, loaded, resumed, and forked sessions select the active custom profile reported by Codex when that profile is available. Built-in or unavailable active profiles keep the adapter's default `agent` mode (Auto review).
+New, loaded, resumed, and forked sessions select the active custom profile reported by Codex when that profile is available. Built-in or unavailable active profiles keep the adapter's default mode: `agent` (Auto review), or the first of `workspace-write`, `read-only` and the remaining modes when managed requirements remove it.
 
 `INITIAL_AGENT_MODE` overrides the active profile. Set it to an available mode ID, including `permission-profile:<profile-id>`. An unavailable override falls back to the default mode.
+
+## Managed requirements
+
+Session setup and `session/options` also read `configRequirements/read`. Codex rejects every turn whose approval policy, approvals reviewer or sandbox mode the managed requirements (`requirements.toml`, MDM or the ChatGPT workspace) do not allow. So the adapter omits the built-in and custom modes that use a disallowed value of `allowedApprovalPolicies`, `allowedApprovalsReviewers` or `allowedSandboxModes`. For example, `allowed_approvals_reviewers = ["user"]` removes `agent` (Auto review), and sessions start in `workspace-write`. Selecting an omitted mode returns invalid params.
+
+Every mode stays offered when Codex reports no requirements, when the request fails, or when the requirements allow none of the modes. `allowedApprovalsReviewers` belongs to Codex's experimental schema, like the permission fields below.
 
 ## Applying permissions
 

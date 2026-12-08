@@ -27,7 +27,7 @@ import type {
 import type {ServiceTier} from "./app-server/ServiceTier";
 import type {JsonValue} from "./app-server/serde_json/JsonValue";
 import {ModelId} from "./ModelId";
-import {AgentMode} from "./AgentMode";
+import {AgentMode, type ModeRequirements} from "./AgentMode";
 import path from "node:path";
 import {isDeepStrictEqual} from "node:util";
 import {logger} from "./Logger";
@@ -67,6 +67,9 @@ import type {
 } from "./app-server/v2";
 import packageJson from "../package.json";
 import type {AuthenticationStatusResponse} from "./AcpExtensions";
+import {
+    agentConfiguredProviderStatus, type AuthStatus, configuredProviderAuthState, type ConfiguredAuthState, gatewayStatus,
+} from "./AuthStatusMeta";
 import {createCodexCollaborationMode} from "./CollaborationModeConfig";
 import type {ModeKind} from "./app-server/ModeKind";
 import {arePathBasenamesEqual, arePathsEqual, isAbsolutePathLike, isAbsoluteProtocolPath} from "./PathUtils";
@@ -188,6 +191,7 @@ export class CodexAcpClient {
     private readonly storedSessionSettings = new StoredSessionSettings();
     private skillExtraRoots: string[] = [];
     private configPath: string | null = null;
+    private initializing: Promise<void> | null = null;
     private verifiedMcpBridge?: McpOverAcpToHttp;
 
     constructor(
@@ -233,8 +237,13 @@ export class CodexAcpClient {
     };
 
     async initialize(request: Pick<acp.InitializeRequest, "clientInfo">): Promise<void> {
-        // ACP can repeat initialize, but a Codex app-server connection handshakes only once.
         if (this.isInitialized) return;
+        // v1 can dispatch a repeat while the first app-server handshake is still in flight.
+        this.initializing ??= this.initializeAppServer(request).finally(() => { this.initializing = null; });
+        return this.initializing;
+    }
+
+    private async initializeAppServer(request: Pick<acp.InitializeRequest, "clientInfo">): Promise<void> {
         const response = await this.codexClient.initialize({
             capabilities: {
                 experimentalApi: true,
@@ -623,16 +632,8 @@ export class CodexAcpClient {
         return this.codexClient.accountRateLimitsRead();
     }
 
-    /**
-     * Presentable name of the gateway the agent itself authenticated against
-     * (the `gateway` auth method), or `null`. Routing that the client
-     * configured through `providers/set` is deliberately not reported here:
-     * `authStatus` describes the agent-owned login only.
-     */
-    getAuthGatewayProviderName(): string | null {
-        return this.gatewayConfigSource === "authentication"
-            ? this.gatewayConfig?.config.name ?? null
-            : null;
+    get usesGatewayAuthentication(): boolean {
+        return this.gatewayConfigSource === "authentication";
     }
 
     /** Whether this provider id is client-driven routing set through `providers/set`. */
@@ -641,20 +642,37 @@ export class CodexAcpClient {
     }
 
     /**
-     * The model provider the agent itself is configured with (launch option or
-     * Codex config), ignoring any ACP-configured gateway routing. The
-     * routing-aware counterpart is {@link getCurrentModelProvider}.
+     * Resolve the agent-owned login from gateway authentication, launch options or Codex config.
+     * Session routing from `providers/set` can hide the agent's default.
      */
-    async getAgentConfiguredModelProvider(): Promise<string | null> {
-        const provider = this.getModelProvider();
-        // Routing set through `providers/set` is the client's, not the agent's:
-        // look past it to what the agent itself was started/configured with.
-        const agentProvider = this.isClientConfiguredProvider(provider) ? this.modelProvider : provider;
-        if (agentProvider !== null) {
-            return agentProvider;
+    async getAgentConfiguredModelProvider(sessionProvider?: string | null): Promise<
+        typeof OPENAI_PROVIDER_ID | {identity: AuthStatus; state: ConfiguredAuthState | null} | null
+    > {
+        if (this.usesGatewayAuthentication && this.gatewayConfig) {
+            const {modelProvider, config} = this.gatewayConfig;
+            return {identity: gatewayStatus(config.name), state: configuredProviderAuthState(modelProvider, config)};
         }
-        const settingsModelProvider = await this.codexClient.configRead({includeLayers: false});
-        return settingsModelProvider?.config?.model_provider ?? null;
+        const provider = this.getModelProvider();
+        const launchProvider = (this.isClientConfiguredProvider(provider) ? this.modelProvider : provider)
+            ?? (typeof this.config["model_provider"] === "string" ? this.config["model_provider"] : null);
+        if (launchProvider === OPENAI_PROVIDER_ID) return OPENAI_PROVIDER_ID;
+        let config: ConfigReadResponse["config"] | undefined;
+        try {
+            config = (await this.codexClient.configRead({includeLayers: false}))?.config;
+        } catch (error) {
+            if (launchProvider === null) throw error;
+            // The launch option still identifies the provider for the legacy display.
+            return {identity: agentConfiguredProviderStatus(launchProvider), state: "unknown"};
+        }
+        const id = launchProvider ?? config?.model_provider ?? (
+            this.isClientConfiguredProvider(sessionProvider ?? null) ? null : sessionProvider
+        );
+        if (!id || id === OPENAI_PROVIDER_ID) return OPENAI_PROVIDER_ID;
+        if (this.isClientConfiguredProvider(id)) return null;
+        const definition = recordOrNull(config?.["model_providers"])?.[id]
+            ?? recordOrNull(this.config["model_providers"])?.[id];
+        const startup = providerStartupConfig(this.modelProvider, this.config, null);
+        return {identity: agentConfiguredProviderStatus(id), state: configuredProviderAuthState(id, recordOrNull(definition), startup.env)};
     }
 
     /**
@@ -1386,7 +1404,10 @@ export class CodexAcpClient {
     }
 
     private async readWorkspaceConfig(projectPath: string, additionalDirectories: string[]) {
-        const permissionProfiles = await this.fetchPermissionProfiles(projectPath);
+        const [permissionProfiles, modeRequirements] = await Promise.all([
+            this.fetchPermissionProfiles(projectPath),
+            this.readModeRequirements(),
+        ]);
         const effectiveConfig = await this.codexClient.configRead({includeLayers: true, cwd: projectPath});
         const readOption = workspaceOptionReader(effectiveConfig, [projectPath, ...additionalDirectories], expandConfigTables(this.config, "features"));
         // A layer's sandbox_mode selects legacy permissions and supersedes a lower layer's named profile.
@@ -1398,11 +1419,29 @@ export class CodexAcpClient {
         // Thread responses retain per-turn overrides; profile modes use the configured approval defaults.
         const permissionProfileMetadata = {
             permissionProfiles,
+            modeRequirements,
             defaultPermissionProfileId,
             ...(effectiveConfig?.config?.approval_policy != null && {approvalPolicy: effectiveConfig.config.approval_policy}),
             ...(effectiveConfig?.config?.approvals_reviewer != null && {approvalsReviewer: effectiveConfig.config.approvals_reviewer}),
         };
         return {effectiveConfig, readOption, permissionProfileMetadata};
+    }
+
+    private async readModeRequirements(): Promise<ModeRequirements | null> {
+        let requirements;
+        try {
+            requirements = (await this.codexClient.configRequirementsRead())?.requirements;
+        } catch (error) {
+            // Without the requirements every mode stays offered, as before they were read.
+            logger.log("Could not read Codex config requirements", {error: String(error)});
+            return null;
+        }
+        if (!requirements) return null;
+        return {
+            allowedApprovalPolicies: requirements.allowedApprovalPolicies,
+            allowedApprovalsReviewers: requirements.allowedApprovalsReviewers ?? null,
+            allowedSandboxModes: requirements.allowedSandboxModes,
+        };
     }
 
     private async fetchPermissionProfiles(projectPath: string): Promise<PermissionProfileSummary[]> {
@@ -1423,6 +1462,12 @@ export class CodexAcpClient {
     /** The provider routing that the app-server of this client must start with, see {@link providerStartupConfig}. */
     providerStartupConfig(): ProviderStartupConfig {
         return providerStartupConfig(this.modelProvider, this.config, this.gatewayConfig);
+    }
+
+    /** The config of a thread that the adapter starts without the session config, such as the title thread. */
+    auxiliaryThreadConfig(): JsonObject | null {
+        const retryFeatures = this.gatewayConfig !== null ? gatewayConnectionRetryFeatures(this.config) : null;
+        return retryFeatures === null ? null : {features: retryFeatures};
     }
 
     private async getResumeModelProvider(): Promise<string> {
@@ -1787,7 +1832,10 @@ export class CodexAcpClient {
         return this.filterAvailableModels(await this.fetchCodexModels());
     }
 
-    private async fetchCodexModels(): Promise<Model[]> {
+    /**
+     * Every model of the app-server `model/list`, in its order. The list is not narrowed to a gateway listing.
+     */
+    async fetchCodexModels(): Promise<Model[]> {
         const models: Model[] = [];
         let cursor: string | null = null;
 
@@ -1826,6 +1874,7 @@ export type SessionConfig = {
     approvalPolicy?: AskForApproval,
     approvalsReviewer?: ApprovalsReviewer,
     permissionProfiles?: PermissionProfileSummary[],
+    modeRequirements?: ModeRequirements | null,
 }
 
 function buildPromptItems(prompt: acp.ContentBlock[]): UserInput[] {
@@ -2081,10 +2130,34 @@ function mergeGatewayConfig(config: JsonObject, gatewayConfig: GatewayConfig | n
         }
 
         newConfig["model_providers"][gatewayConfig.modelProvider] = gatewayConfig.config;
-        return newConfig;
+        return boundGatewayConnectionRetries(newConfig);
     } else {
         return config;
     }
+}
+
+const UNBOUNDED_CONNECTION_RETRIES_FEATURE = "unbounded_connection_retries";
+
+/**
+ * Codex retries a refused connection without a limit ("Reconnecting... waiting for network"), so a prompt to a gateway
+ * that is gone never ends. The client runs the gateway, so the turn uses the bounded retries and then fails instead.
+ * Set per thread: the `features` table of the thread config replaces a `-c features.*` app-server override.
+ * `null` when the session config sets the feature itself.
+ */
+function gatewayConnectionRetryFeatures(config: JsonObject): JsonObject | null {
+    const features = isJsonObject(config["features"]) ? config["features"] : {};
+    if (UNBOUNDED_CONNECTION_RETRIES_FEATURE in features
+        || `features.${UNBOUNDED_CONNECTION_RETRIES_FEATURE}` in config) {
+        return null;
+    }
+    return {[UNBOUNDED_CONNECTION_RETRIES_FEATURE]: false};
+}
+
+function boundGatewayConnectionRetries(config: JsonObject): JsonObject {
+    const retryFeatures = gatewayConnectionRetryFeatures(config);
+    if (retryFeatures === null) return config;
+    const features = isJsonObject(config["features"]) ? config["features"] : {};
+    return {...config, features: {...features, ...retryFeatures}};
 }
 
 /**

@@ -354,8 +354,12 @@ describe('session/prompt over ACP v2', () => {
         expect(sessionUpdates(client.transcript).some(update => update.sessionUpdate === "user_message_chunk")).toBe(false);
     });
 
-    it('fails the prompt when turn/start is rejected', async () => {
-        const client = await connectSession();
+    // A typed-failure client gets the record's text as the error, and the record is not sent.
+    it.each([
+        {typed: false, snapshot: "prompt-v2-turn-start-rejected"},
+        {typed: true, snapshot: "prompt-v2-turn-start-rejected-typed-failure"},
+    ])('fails the prompt when turn/start is rejected, typed failures: $typed', async ({typed, snapshot}) => {
+        const client = await connectSession(2, typed ? {clientCapabilities: typedFailureCapabilities} : {});
         closeClient = () => client.connection.close();
         client.setTurnStart(async () => {
             throw new ResponseError(-32600, "thread not found: thread-1");
@@ -364,7 +368,6 @@ describe('session/prompt over ACP v2', () => {
         const error = await client.sendPrompt([{type: "text", text: "Hello"}]).then(() => null, (err) => err);
         await client.promptRunFinished();
 
-        expect(error).not.toBeNull();
         // Never inserted, so the session never left idle.
         expect(stateUpdates(client.transcript)).toEqual([]);
         // Not inserted: the prompt never happened from the client's view, so no title either.
@@ -372,7 +375,7 @@ describe('session/prompt over ACP v2', () => {
             .not.toEqual(expect.arrayContaining(["session_info_update"]));
         const clientUserMessageId = client.turnStartParams[0]!["clientUserMessageId"] as string;
         await expect(dump(client.transcript, clientUserMessageId))
-            .toMatchFileSnapshot('data/prompt-v2-turn-start-rejected.json');
+            .toMatchFileSnapshot(`data/${snapshot}.json`);
     });
 
     it('fails the prompt when the turn completes without recording the user message', async () => {
