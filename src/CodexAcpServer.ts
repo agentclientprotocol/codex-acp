@@ -179,11 +179,14 @@ import {isJetBrains2026_1Client} from "./JBUtils";
 import {clientSupportsNotices, createSessionNotice} from "./SessionNotice";
 import {
     beforeUserMessageCursorUpdate,
+    endCursorUpdate,
     resolveCursorTurn,
+    resolveForkTurn,
     clientSupportsCursors,
     forkCursorUpdate,
     ReplayCursors,
     withRewindCapability,
+    type CursorEntity,
     type CursorUpdate,
 } from "./SessionCursors";
 import {
@@ -319,6 +322,8 @@ type HistoryReplayState = {
     clientCapabilities: ClientCapabilities;
     rewindable: boolean;
     hasTurn: boolean;
+    lastEndedTurnId: string | null;
+    endCursorEntity: CursorEntity | null;
     sessionTitle: string | null;
     sessionTitleSource: SessionState["sessionTitleSource"];
     titleGen?: TitleGenerator;
@@ -361,6 +366,10 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
     threadHasHistory: boolean;
     /** Whether the session has a turn that a replay sent or that started here: the next prompt then has a cursor before it. */
     hasTurn: boolean;
+    /** The newest turn that ended, as far as the adapter saw: the end cursor lies after it (see `publishEndCursor`). */
+    lastEndedTurnId: string | null;
+    /** The last entity that the client held when it got the newest end cursor. */
+    endCursorEntity: CursorEntity | null;
     /** Whether `thread/revert` takes the thread: not ephemeral, with paginated history. */
     rewindable: boolean;
     rolloutPath: string | null;
@@ -1498,7 +1507,9 @@ export class CodexAcpServer {
                     threadId => this.releaseFailedFork(threadId),
                     threadId => this.sessionIndex.forkCreated(forkRequest.sessionId, threadId),
                     previousInstructions,
-                    (sessionId, cursorId) => this.resolveSessionCursorTurn(sessionId, cursorId),
+                    (sessionId, cursorId) => resolveForkTurn(
+                        cursorId, sessionId, this.codexAcpClient.appServerClient, this.turnStartUpdates,
+                    ),
                 );
             });
         } else {
@@ -1544,6 +1555,8 @@ export class CodexAcpServer {
             promptTokenUsage: null,
             threadHasHistory: operation !== "new",
             hasTurn: false,
+            lastEndedTurnId: null,
+            endCursorEntity: null,
             rewindable: sessionMetadata.rewindable ?? false,
             rolloutPath: sessionMetadata.rolloutPath ?? null,
             rewinding: false,
@@ -1931,6 +1944,7 @@ export class CodexAcpServer {
         }
         // A turn Codex started itself counts as history for the cursor of the next prompt.
         sessionState.hasTurn = true;
+        sessionState.lastEndedTurnId = event.params.turn.id;
         if (sessionState.codexReportedRunningTurnId === event.params.turn.id) {
             sessionState.codexReportedRunningTurnId = null;
         }
@@ -1964,6 +1978,9 @@ export class CodexAcpServer {
         if (session.protocolVersion !== 2) {
             return;
         }
+        // Before the idle: the client holds the end cursor when the turn has ended.
+        const sessionState = this.sessions.get(sessionId);
+        if (state.state === "idle" && sessionState) await this.publishEndCursor(sessionState);
         try {
             await session.updateState(state);
         } catch (error) {
@@ -2300,6 +2317,8 @@ export class CodexAcpServer {
             clientCapabilities: this.capabilities,
             rewindable: false,
             hasTurn: false,
+            lastEndedTurnId: null,
+            endCursorEntity: null,
             sessionTitle: null,
             sessionTitleSource: "unset",
             subagents,
@@ -2483,12 +2502,13 @@ export class CodexAcpServer {
         throw RequestError.invalidParams({terminalId}, "Terminal is unknown, exited, or not cancellable");
     }
 
-    /** Finds the turns around the cursor of `sessionId`: for the methods that act at a session cursor. */
+    /** The updates that a replay sends for the first item of a turn: they decide whether the turn has a cursor before it. */
+    private readonly turnStartUpdates = async (item: ThreadItem) =>
+        item.type === "userMessage" ? this.replayedUserMessageUpdates(item, this.capabilities) : [];
+
+    /** Finds the turns around the cursor of `sessionId`: for a rewind to a session cursor. */
     private resolveSessionCursorTurn(sessionId: string, cursorId: string) {
-        return resolveCursorTurn(
-            cursorId, sessionId, this.codexAcpClient.appServerClient,
-            async item => item.type === "userMessage" ? this.replayedUserMessageUpdates(item, this.capabilities) : [],
-        );
+        return resolveCursorTurn(cursorId, sessionId, this.codexAcpClient.appServerClient, this.turnStartUpdates);
     }
 
     /**
@@ -2563,6 +2583,8 @@ export class CodexAcpServer {
                 if (this.sessions.get(sessionId) !== sessionState) return;
                 // The client drops the entities after the cut, and the prediction was for the dropped turns.
                 this.clientDelivery.entities.rewind(sessionId, cursorId);
+                // The turn that ended last is cut. The end cursor that the client keeps lies at the cut.
+                sessionState.lastEndedTurnId = null;
                 await sessionState.promptSuggestions?.clear();
             },
         }));
@@ -4378,6 +4400,8 @@ export class CodexAcpServer {
             promptTokenUsage: null,
             threadHasHistory: true,
             hasTurn: false,
+            lastEndedTurnId: null,
+            endCursorEntity: null,
             rewindable: sessionMetadata.rewindable ?? false,
             rolloutPath: sessionMetadata.rolloutPath ?? null,
             rewinding: false,
@@ -4477,27 +4501,31 @@ export class CodexAcpServer {
         const entries = untilSessionClose(historyEntries(entryPages, cursors, this.protocolVersion === 2), checkOpen);
         if (this.usesStandardSubagents()) {
             await this.streamStandardHistory(session, standardHistoryItems(entries), sessionState, checkOpen, cursors, thread);
-            return;
-        }
-        const itemPages = itemsOfEntries(entries);
-        if (this.supportsNativeSubagents()) {
+        } else if (this.supportsNativeSubagents()) {
             await this.streamNativeThreadHistory(
                 session,
-                itemPages,
+                itemsOfEntries(entries),
                 sessionState,
                 new Set([sessionId]),
                 new Set(),
                 checkOpen,
                 cursors,
             );
-            return;
-        }
-        const replayedEntities: ReplayedEntities = new Map();
-        for await (const items of itemPages) {
-            for (const item of items) {
-                if (!checkOpen()) throw new SessionClosedDuringLoadError();
-                await this.replayHistoryItem(item, sessionState, session, replayedEntities, cursors);
+        } else {
+            const replayedEntities: ReplayedEntities = new Map();
+            for await (const items of itemsOfEntries(entries)) {
+                for (const item of items) {
+                    if (!checkOpen()) throw new SessionClosedDuringLoadError();
+                    await this.replayHistoryItem(item, sessionState, session, replayedEntities, cursors);
+                }
             }
+        }
+        // The end of the replayed history gets the end cursor. Not while Codex runs a turn: the last turn has not
+        // ended. And not in a `_session/read`, whose frames are a snapshot that a client pages through.
+        if (sessionState.delivery === undefined && !this.isCodexTurnRunning(sessionId)) {
+            sessionState.lastEndedTurnId = cursors.lastTurnId;
+            sessionState.endCursorEntity = null;
+            await this.publishEndCursor(sessionState, cursor => session.replayUpdate(cursor, new Map()));
         }
     }
 
@@ -4947,6 +4975,31 @@ export class CodexAcpServer {
         } catch (error) {
             logger.error("Failed to send a session cursor", error);
         }
+    }
+
+    /**
+     * Announces the cursor at the end of the session, which `session/fork` takes to keep all of it: after the
+     * newest turn that ended, placed after the last entity that the client holds. `send` sends it, as a
+     * replay does where the cursor ends one.
+     *
+     * None while the client got no entity since the end cursor before it. A turn without output that the
+     * client holds has nothing to place its end after, and the same turn gets one cursor.
+     */
+    private async publishEndCursor(
+        sessionState: HistoryReplayState,
+        send: (cursor: CursorUpdate) => Promise<void> =
+            cursor => this.publishCursor(new ACPSessionConnection(this.connection, sessionState.sessionId), cursor),
+    ): Promise<void> {
+        const entities = (sessionState.delivery ?? this.clientDelivery).entities;
+        // `sending` stores a new object for each entity update, so the same object means no entity since.
+        const last = entities.last(sessionState.sessionId);
+        const anchor = entities.after(sessionState.sessionId);
+        if (sessionState.lastEndedTurnId === null || last === undefined || anchor === null) return;
+        if (last === sessionState.endCursorEntity || !clientSupportsCursors(this.clientCapabilities)) return;
+        sessionState.endCursorEntity = last;
+        const cursor = endCursorUpdate(sessionState.lastEndedTurnId, anchor);
+        entities.recordCursor(sessionState.sessionId, cursor.cursorId, last);
+        await send(cursor);
     }
 
     /** Replays `item`, then the cursor before its turn if `item` is the first user message of the turn. */
@@ -5775,7 +5828,12 @@ export class CodexAcpServer {
             await activeReservation.wait;
         }
         try {
-            return await this.promptAfterReservation(params, signal, onTurnStarted, insertion);
+            const response = await this.promptAfterReservation(params, signal, onTurnStarted, insertion);
+            // Before the response, and before the `idle` of a v2 prompt: the client holds the end cursor when the prompt has ended.
+            // Not while Codex runs the next turn: that turn may have sent the last entity, which then is no place for this end.
+            const sessionState = this.sessions.get(params.sessionId);
+            if (sessionState && sessionState.codexReportedRunningTurnId === null) await this.publishEndCursor(sessionState);
+            return response;
         } finally {
             if (ownsReservation) {
                 activeReservation.release();
