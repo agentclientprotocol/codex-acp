@@ -52,5 +52,7 @@ terminal:
   stop operation for arbitrary model tool calls.
 
 ACP v1 does not have these updates or this method. The [AIR async task
-extension](air-extensions.md#async-tasks) remains available on ACP v1.
+extension](air-extensions.md#async-tasks) remains available on ACP v1, and the
+[AIR session state report](air-extensions.md#session-state-report) sends the
+state and the background work of a session there.
 On ACP v2, its Stop method remains an alias for standard terminal cancellation.

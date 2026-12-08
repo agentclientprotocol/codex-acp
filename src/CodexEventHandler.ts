@@ -988,6 +988,7 @@ export class CodexEventHandler {
             return null;
         }
         this.sessionState.currentGoal = goalSnapshot;
+        void this.sessionState.airSessionState?.goalChanged();
 
         return goalSessionInfoUpdate(goalSnapshot, this.sessionState.clientCapabilities.airClient);
     }
@@ -998,6 +999,7 @@ export class CodexEventHandler {
             return null;
         }
         this.sessionState.currentGoal = null;
+        void this.sessionState.airSessionState?.goalChanged();
 
         return goalSessionInfoUpdate(null, this.sessionState.clientCapabilities.airClient);
     }
