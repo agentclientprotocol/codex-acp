@@ -114,7 +114,8 @@ newest persisted item without paging through history. This relies on Codex's pag
 writing each completed item once. The adapter compares ordinary replayed
 updates on a cache miss, after a restart, or when the storage checks detect a change.
 A new or changed view is checked a second time before delivery so a rewind during paging
-cannot silently combine old and new messages.
+cannot silently combine old and new messages. The adapter skips this second check when the
+thread metadata and the newest persisted item are the same after the read as before it.
 
 ## Outcomes and errors
 
