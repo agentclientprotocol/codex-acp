@@ -678,6 +678,136 @@ describe("_session/read", () => {
         await expect(read({type: "cursor", cursorId})).rejects.toMatchObject(invalidCursor);
     });
 
+    it.each([
+        ["a native subagent session", 1, "native"],
+        ["a standard subagent on ACP v1", 1, true],
+        ["a standard subagent on ACP v2", 2, true],
+    ] as const)("polls a quiet cursor with %s without a full replay", async (_label, version, subagents) => {
+        const {appServer, read} = await connectReader(version, subagents);
+        const childId = "019c6e27-e55b-73d1-87d8-4e01f1f75044";
+        const start: ThreadItemEntry = {...sampleEntries[4]!, item: subagents === "native" ? {
+            type: "subAgentActivity", id: "activity-child", kind: "started", agentThreadId: childId, agentPath: "/root/worker",
+            model: null, reasoningEffort: null,
+        } : {
+            type: "collabAgentToolCall", id: "spawn-child", tool: "spawnAgent", status: "completed", senderThreadId: sessionId,
+            receiverThreadIds: [childId], prompt: "Check the workspace", model: null, reasoningEffort: null, agentsStates: {},
+        }};
+        const root = [...sampleEntries, start, agentMessage("anchor", "ROOT ANCHOR")];
+        const childTurn: Turn = {...latestTurn, id: "child-turn"};
+        const child = [{...agentMessage("child-a-1", "CHILD HISTORY"), turnId: childTurn.id}];
+        let childName = "Worker";
+        appServer.threadRead = vi.fn(async ({threadId}) => ({thread: threadId === childId
+            ? createThread({id: childId, sessionId: childId, parentThreadId: sessionId, agentRole: "worker", name: childName})
+            : createThread()}));
+        appServer.threadTurnsList = vi.fn(async ({threadId}) => ({
+            data: threadId === childId ? [childTurn] : [latestTurn], nextCursor: null, backwardsCursor: null,
+        }));
+        const items = mockPagedItems(appServer, threadId => threadId === childId ? child : root);
+        const fullReplays = () => items.mock.calls.filter(([params]) => params.threadId === sessionId && params.sortDirection === "asc").length;
+        const {cursorId} = expectCursor(await read({type: "start"}), version);
+        items.mockClear();
+
+        const quiet = await read({type: "cursor", cursorId});
+        expect(quiet.result).toEqual({cursorId});
+        expect(transcript(quiet.updates)).toEqual([]);
+        expect(fullReplays()).toBe(0);
+
+        child.push({...agentMessage("child-a-2", "CHILD APPEND"), turnId: childTurn.id});
+        const delta = await read({type: "cursor", cursorId});
+        const next = expectCursor(delta, version).cursorId;
+        expect(next).not.toBe(cursorId);
+        expect(agentTexts(delta.updates)).toEqual([[expect.any(String), "CHILD APPEND"]]);
+        expect(fullReplays()).toBeGreaterThan(0);
+
+        // The newest turn of a child can change without a new item.
+        expect((await read({type: "cursor", cursorId: next})).result).toEqual({cursorId: next});
+        items.mockClear();
+        childTurn.status = "interrupted";
+        await read({type: "cursor", cursorId: next}).catch(() => undefined);
+        expect(fullReplays()).toBeGreaterThan(0);
+
+        // A rename of a child changes its metadata without a new item.
+        const latest = await read({type: "start"});
+        const saved = expectCursor(latest, version).cursorId;
+        expect((await read({type: "cursor", cursorId: saved})).result).toEqual({cursorId: saved});
+        items.mockClear();
+        childName = "Renamed worker";
+        await read({type: "cursor", cursorId: saved}).catch(() => undefined);
+        expect(fullReplays()).toBeGreaterThan(0);
+    });
+
+    it("stops the probes of a quiet poll when the read is cancelled", async () => {
+        const {appServer, read} = await connectReader(1, true);
+        const childId = "019c6e27-e55b-73d1-87d8-4e01f1f75044";
+        const spawn: ThreadItemEntry = {...sampleEntries[4]!, item: {
+            type: "collabAgentToolCall", id: "spawn-child", tool: "spawnAgent", status: "completed", senderThreadId: sessionId,
+            receiverThreadIds: [childId], prompt: "Check the workspace", model: null, reasoningEffort: null, agentsStates: {},
+        }};
+        const root = [...sampleEntries, spawn, agentMessage("anchor", "ROOT ANCHOR")];
+        const child = [agentMessage("child-a-1", "CHILD HISTORY")];
+        const metadata = vi.fn(async ({threadId}: {threadId: string}) => ({thread: threadId === childId
+            ? createThread({id: childId, sessionId: childId, parentThreadId: sessionId, agentRole: "worker"})
+            : createThread()}));
+        appServer.threadRead = metadata as typeof appServer.threadRead;
+        appServer.threadTurnsList = vi.fn().mockResolvedValue({data: [latestTurn], nextCursor: null, backwardsCursor: null});
+        const items = mockPagedItems(appServer, threadId => threadId === childId ? child : root);
+        const pagedItems = items.getMockImplementation()!;
+        const {cursorId} = expectCursor(await read({type: "start"}), 1);
+
+        // The quiet poll waits in the probe of the root until the read is cancelled.
+        const reached = deferred<void>();
+        const release = deferred<void>();
+        items.mockImplementation(async params => {
+            if (params.threadId === sessionId && params.sortDirection === "desc") {
+                reached.resolve();
+                await release.promise;
+            }
+            return pagedItems(params);
+        });
+        const controller = new AbortController();
+        const cancelled = read({type: "cursor", cursorId}, {cancellationSignal: controller.signal});
+        await reached.promise;
+        metadata.mockClear();
+        controller.abort();
+        await expect(cancelled).rejects.toMatchObject({code: -32800});
+        release.resolve();
+        for (let i = 0; i < 10; i++) await setImmediate();
+        expect(metadata.mock.calls.filter(([params]) => params.threadId === childId)).toEqual([]);
+    });
+
+    it("replays a standard subagent whose older text finishes behind its newest item", async () => {
+        const {appServer, read} = await connectReader(1, true);
+        const childId = "019c6e27-e55b-73d1-87d8-4e01f1f75044";
+        const spawn: ThreadItemEntry = {...sampleEntries[4]!, item: {
+            type: "collabAgentToolCall", id: "spawn-child", tool: "spawnAgent", status: "completed", senderThreadId: sessionId,
+            receiverThreadIds: [childId], prompt: "Check the workspace", model: null, reasoningEffort: null, agentsStates: {},
+        }};
+        const root = [...sampleEntries, spawn, agentMessage("anchor", "ROOT ANCHOR")];
+        const childTurn: Turn = {...latestTurn, id: "child-turn"};
+        const child: ThreadItemEntry[] = [
+            {...agentMessage("child-a-1", "OLDER CHILD TEXT"), turnId: childTurn.id, completedAtMs: null},
+            {...agentMessage("child-a-2", "NEWEST CHILD TEXT"), turnId: childTurn.id},
+        ];
+        appServer.threadRead = vi.fn(async ({threadId}) => ({thread: threadId === childId
+            ? createThread({id: childId, sessionId: childId, parentThreadId: sessionId, agentRole: "worker"})
+            : createThread()}));
+        appServer.threadTurnsList = vi.fn(async ({threadId}) => ({
+            data: threadId === childId ? [childTurn] : [latestTurn], nextCursor: null, backwardsCursor: null,
+        }));
+        mockPagedItems(appServer, threadId => threadId === childId ? child : root);
+        const first = await read({type: "start"});
+        const {cursorId} = expectCursor(first, 1);
+        expect(agentTexts(first.updates).map(([, text]) => text)).not.toContain("OLDER CHILD TEXT");
+
+        // The older text finishes. The metadata, the newest item and the newest turn of the child stay the same.
+        child[0] = {...child[0]!, completedAtMs: 2200};
+        // The text comes before the newest item, so the saved cursor no longer matches the history.
+        await expect(read({type: "cursor", cursorId})).rejects.toMatchObject(invalidCursor);
+        const fresh = await read({type: "start"});
+        expect(expectCursor(fresh, 1).cursorId).not.toBe(cursorId);
+        expect(agentTexts(fresh.updates).map(([, text]) => text)).toContain("OLDER CHILD TEXT");
+    });
+
     it("checks a recorded subagent whose history was empty when the cursor was saved", async () => {
         const {appServer, read} = await connectReader(1, true);
         const childId = "019c6e27-e55b-73d1-87d8-4e01f1f75044";
