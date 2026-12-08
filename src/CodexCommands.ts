@@ -364,6 +364,11 @@ export class CodexCommands {
         if (commandName.startsWith("$")) return { handled: false };
 
         const sessionId = sessionState.sessionId;
+        const sendReply = async (text: string) => {
+            if (options.signal?.aborted) return;
+            const session = new ACPSessionConnection(this.connection, sessionId);
+            await session.update(createAgentTextMessageChunk(text));
+        };
         switch (commandName) {
             case "plan": {
                 if (command.rest.length > 0) {
@@ -417,10 +422,8 @@ export class CodexCommands {
                 return { handled: true, turnCompleted };
             }
             case "status": {
-                await this.refreshRateLimits(sessionState);
-                const session = new ACPSessionConnection(this.connection, sessionId);
-                const message = this.buildStatusMessage(sessionState);
-                await session.update(createAgentTextMessageChunk(message));
+                await this.refreshRateLimits(sessionState, options.signal);
+                await sendReply(this.buildStatusMessage(sessionState));
                 return { handled: true };
             }
             case "rename": {
@@ -436,8 +439,7 @@ export class CodexCommands {
             case "logout": {
                 await this.runWithProcessCheck(() => this.codexAcpClient.logout());
                 await this.onLogout();
-                const session = new ACPSessionConnection(this.connection, sessionId);
-                await session.update(createAgentTextMessageChunk("Logged out from Codex account."));
+                await sendReply("Logged out from Codex account.");
                 return { handled: true };
             }
             case "skills": {
@@ -450,17 +452,12 @@ export class CodexCommands {
                 const text = lines.length > 0
                     ? ["Available skills:", ...lines].join("\n")
                     : "No skills configured.";
-                const session = new ACPSessionConnection(this.connection, sessionId);
-                await session.update(createAgentTextMessageChunk(text));
+                await sendReply(text);
                 return { handled: true };
             }
             case "mcp": {
                 const text = await this.mcpCommand.run(command.rest, sessionState, options.signal);
-                if (text === null) {
-                    return { handled: true };
-                }
-                const session = new ACPSessionConnection(this.connection, sessionId);
-                await session.update(createAgentTextMessageChunk(text));
+                if (text !== null) await sendReply(text);
                 return { handled: true };
             }
             default:
@@ -603,10 +600,10 @@ export class CodexCommands {
         return lines.join("  \n");
     }
 
-    private async refreshRateLimits(sessionState: SessionState): Promise<void> {
+    private async refreshRateLimits(sessionState: SessionState, signal?: AbortSignal): Promise<void> {
         try {
             const response = await this.runWithProcessCheck(() => this.codexAcpClient.getRateLimits());
-            if (response) {
+            if (response && !signal?.aborted) {
                 sessionState.rateLimits = createRateLimitsMap(response);
             }
         } catch (err) {

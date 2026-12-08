@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { CodexAcpServer } from '../../CodexAcpServer';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import { createMockConnections } from './test-utils';
+import {deferred} from '../acp-test-utils';
 import {getCodexAuthMethods} from "../../CodexAuthMethod";
 import {CodexAcpClient} from "../../CodexAcpClient";
 import {CodexAppServerClient} from "../../CodexAppServerClient";
@@ -23,6 +24,18 @@ describe('CodexACPAgent - initialize', () => {
 
     afterEach(() => {
         vi.clearAllMocks();
+    });
+
+    it('shares an in-flight Codex handshake and retries it after a failure', async () => {
+        const first = deferred<never>();
+        mockCodexConnection.sendRequest.mockReturnValueOnce(first.promise);
+        const params = {protocolVersion: acp.PROTOCOL_VERSION};
+        const attempts = Promise.allSettled([agent.initialize(params), agent.initialize(params)]);
+        await vi.waitFor(() => expect(mockCodexConnection.sendRequest).toHaveBeenCalledTimes(1));
+        first.reject(new Error("Codex unavailable"));
+        expect((await attempts).map(result => result.status)).toEqual(["rejected", "rejected"]);
+        await expect(agent.initialize(params)).resolves.toHaveProperty("protocolVersion", 1);
+        expect(mockCodexConnection.sendRequest.mock.calls.filter(([method]: [string]) => method === "initialize")).toHaveLength(2);
     });
 
     it('should return protocol version and agent capabilities', async () => {
