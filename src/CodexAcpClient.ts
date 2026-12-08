@@ -67,6 +67,9 @@ import type {
 } from "./app-server/v2";
 import packageJson from "../package.json";
 import type {AuthenticationStatusResponse} from "./AcpExtensions";
+import {
+    agentConfiguredProviderStatus, type AuthStatus, configuredProviderAuthState, type ConfiguredAuthState, gatewayStatus,
+} from "./AuthStatusMeta";
 import {createCodexCollaborationMode} from "./CollaborationModeConfig";
 import type {ModeKind} from "./app-server/ModeKind";
 import {arePathBasenamesEqual, arePathsEqual, isAbsolutePathLike, isAbsoluteProtocolPath} from "./PathUtils";
@@ -188,6 +191,7 @@ export class CodexAcpClient {
     private readonly storedSessionSettings = new StoredSessionSettings();
     private skillExtraRoots: string[] = [];
     private configPath: string | null = null;
+    private initializing: Promise<void> | null = null;
     private verifiedMcpBridge?: McpOverAcpToHttp;
 
     constructor(
@@ -233,8 +237,13 @@ export class CodexAcpClient {
     };
 
     async initialize(request: Pick<acp.InitializeRequest, "clientInfo">): Promise<void> {
-        // ACP can repeat initialize, but a Codex app-server connection handshakes only once.
         if (this.isInitialized) return;
+        // v1 can dispatch a repeat while the first app-server handshake is still in flight.
+        this.initializing ??= this.initializeAppServer(request).finally(() => { this.initializing = null; });
+        return this.initializing;
+    }
+
+    private async initializeAppServer(request: Pick<acp.InitializeRequest, "clientInfo">): Promise<void> {
         const response = await this.codexClient.initialize({
             capabilities: {
                 experimentalApi: true,
@@ -623,16 +632,8 @@ export class CodexAcpClient {
         return this.codexClient.accountRateLimitsRead();
     }
 
-    /**
-     * Presentable name of the gateway the agent itself authenticated against
-     * (the `gateway` auth method), or `null`. Routing that the client
-     * configured through `providers/set` is deliberately not reported here:
-     * `authStatus` describes the agent-owned login only.
-     */
-    getAuthGatewayProviderName(): string | null {
-        return this.gatewayConfigSource === "authentication"
-            ? this.gatewayConfig?.config.name ?? null
-            : null;
+    get usesGatewayAuthentication(): boolean {
+        return this.gatewayConfigSource === "authentication";
     }
 
     /** Whether this provider id is client-driven routing set through `providers/set`. */
@@ -641,20 +642,37 @@ export class CodexAcpClient {
     }
 
     /**
-     * The model provider the agent itself is configured with (launch option or
-     * Codex config), ignoring any ACP-configured gateway routing. The
-     * routing-aware counterpart is {@link getCurrentModelProvider}.
+     * Resolve the agent-owned login from gateway authentication, launch options or Codex config.
+     * Session routing from `providers/set` can hide the agent's default.
      */
-    async getAgentConfiguredModelProvider(): Promise<string | null> {
-        const provider = this.getModelProvider();
-        // Routing set through `providers/set` is the client's, not the agent's:
-        // look past it to what the agent itself was started/configured with.
-        const agentProvider = this.isClientConfiguredProvider(provider) ? this.modelProvider : provider;
-        if (agentProvider !== null) {
-            return agentProvider;
+    async getAgentConfiguredModelProvider(sessionProvider?: string | null): Promise<
+        typeof OPENAI_PROVIDER_ID | {identity: AuthStatus; state: ConfiguredAuthState | null} | null
+    > {
+        if (this.usesGatewayAuthentication && this.gatewayConfig) {
+            const {modelProvider, config} = this.gatewayConfig;
+            return {identity: gatewayStatus(config.name), state: configuredProviderAuthState(modelProvider, config)};
         }
-        const settingsModelProvider = await this.codexClient.configRead({includeLayers: false});
-        return settingsModelProvider?.config?.model_provider ?? null;
+        const provider = this.getModelProvider();
+        const launchProvider = (this.isClientConfiguredProvider(provider) ? this.modelProvider : provider)
+            ?? (typeof this.config["model_provider"] === "string" ? this.config["model_provider"] : null);
+        if (launchProvider === OPENAI_PROVIDER_ID) return OPENAI_PROVIDER_ID;
+        let config: ConfigReadResponse["config"] | undefined;
+        try {
+            config = (await this.codexClient.configRead({includeLayers: false}))?.config;
+        } catch (error) {
+            if (launchProvider === null) throw error;
+            // The launch option still identifies the provider for the legacy display.
+            return {identity: agentConfiguredProviderStatus(launchProvider), state: "unknown"};
+        }
+        const id = launchProvider ?? config?.model_provider ?? (
+            this.isClientConfiguredProvider(sessionProvider ?? null) ? null : sessionProvider
+        );
+        if (!id || id === OPENAI_PROVIDER_ID) return OPENAI_PROVIDER_ID;
+        if (this.isClientConfiguredProvider(id)) return null;
+        const definition = recordOrNull(config?.["model_providers"])?.[id]
+            ?? recordOrNull(this.config["model_providers"])?.[id];
+        const startup = providerStartupConfig(this.modelProvider, this.config, null);
+        return {identity: agentConfiguredProviderStatus(id), state: configuredProviderAuthState(id, recordOrNull(definition), startup.env)};
     }
 
     /**
