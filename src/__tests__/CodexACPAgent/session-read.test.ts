@@ -736,6 +736,45 @@ describe("_session/read", () => {
         expect(fullReplays()).toBeGreaterThan(0);
     });
 
+    it("stops the probes of a quiet poll when the read is cancelled", async () => {
+        const {appServer, read} = await connectReader(1, true);
+        const childId = "019c6e27-e55b-73d1-87d8-4e01f1f75044";
+        const spawn: ThreadItemEntry = {...sampleEntries[4]!, item: {
+            type: "collabAgentToolCall", id: "spawn-child", tool: "spawnAgent", status: "completed", senderThreadId: sessionId,
+            receiverThreadIds: [childId], prompt: "Check the workspace", model: null, reasoningEffort: null, agentsStates: {},
+        }};
+        const root = [...sampleEntries, spawn, agentMessage("anchor", "ROOT ANCHOR")];
+        const child = [agentMessage("child-a-1", "CHILD HISTORY")];
+        const metadata = vi.fn(async ({threadId}: {threadId: string}) => ({thread: threadId === childId
+            ? createThread({id: childId, sessionId: childId, parentThreadId: sessionId, agentRole: "worker"})
+            : createThread()}));
+        appServer.threadRead = metadata as typeof appServer.threadRead;
+        appServer.threadTurnsList = vi.fn().mockResolvedValue({data: [latestTurn], nextCursor: null, backwardsCursor: null});
+        const items = mockPagedItems(appServer, threadId => threadId === childId ? child : root);
+        const pagedItems = items.getMockImplementation()!;
+        const {cursorId} = expectCursor(await read({type: "start"}), 1);
+
+        // The quiet poll waits in the probe of the root until the read is cancelled.
+        const reached = deferred<void>();
+        const release = deferred<void>();
+        items.mockImplementation(async params => {
+            if (params.threadId === sessionId && params.sortDirection === "desc") {
+                reached.resolve();
+                await release.promise;
+            }
+            return pagedItems(params);
+        });
+        const controller = new AbortController();
+        const cancelled = read({type: "cursor", cursorId}, {cancellationSignal: controller.signal});
+        await reached.promise;
+        metadata.mockClear();
+        controller.abort();
+        await expect(cancelled).rejects.toMatchObject({code: -32800});
+        release.resolve();
+        for (let i = 0; i < 10; i++) await setImmediate();
+        expect(metadata.mock.calls.filter(([params]) => params.threadId === childId)).toEqual([]);
+    });
+
     it("checks a recorded subagent whose history was empty when the cursor was saved", async () => {
         const {appServer, read} = await connectReader(1, true);
         const childId = "019c6e27-e55b-73d1-87d8-4e01f1f75044";

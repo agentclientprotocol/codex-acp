@@ -2123,7 +2123,7 @@ export class CodexAcpServer {
             if (previous !== undefined && cached?.cursorId === previous) {
                 metadata = await this.readSessionStorage(sessionId, assertOpen, () => client.readSessionHistoryMetadata(sessionId));
                 if (sessionReadStorageMetadata(metadata) === cached.metadata
-                    && await withRequestCancellation(this.sessionReadTipsMatch(sessionId, cached), signal) && this.codexAcpClient === client) {
+                    && await withRequestCancellation(this.sessionReadTipsMatch(sessionId, cached, signal), signal) && this.codexAcpClient === client) {
                     assertOpen();
                     snapshot.bindScope(this.sessionReadScope(parsed, metadata));
                     const delivery = this.sessionReadDelivery(assertOpen);
@@ -2222,9 +2222,13 @@ export class CodexAcpServer {
     }
 
     /** A quiet poll checks the newest item of the root, and the metadata, newest item and turn of each child that the replay read. */
-    private async sessionReadTipsMatch(sessionId: string, cached: {tip: string; children: Array<{threadId: string; tip: string}>}): Promise<boolean> {
-        if (await this.probeSessionReadTip(sessionId) !== cached.tip) return false;
+    private async sessionReadTipsMatch(
+        sessionId: string, cached: {tip: string; children: Array<{threadId: string; tip: string}>}, signal?: AbortSignal,
+    ): Promise<boolean> {
+        // A cancelled read stops its probes, so that a retry does not overlap them.
+        if (signal?.aborted || await this.probeSessionReadTip(sessionId) !== cached.tip) return false;
         for (let start = 0; start < cached.children.length; start += SESSION_READ_PROBE_CONCURRENCY) {
+            if (signal?.aborted) return false;
             const tips = await Promise.all(cached.children.slice(start, start + SESSION_READ_PROBE_CONCURRENCY).map(async child => {
                 const probe = await this.probeSessionReadChild(child.threadId);
                 return probe !== null && sessionReadChildTip(probe) === child.tip;
