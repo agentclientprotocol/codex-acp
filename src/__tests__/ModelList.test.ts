@@ -369,6 +369,21 @@ describe("modelListCatalog", () => {
         expect(modelListCatalog(bundled, modelList(entry("gpt-5.5", {key: "k"}, {name: "Listed name"})))).toBeNull();
     });
 
+    it.each<[string, Record<string, unknown>, Record<string, unknown>, string[]]>([
+        ["has other efforts", {key: "k"}, {reasoning: {supported_efforts: ["low"]}}, ["low"]],
+        ["behaves as another bundled model", {key: "k", behavesAs: "gpt-5.4"}, {}, ["medium"]],
+    ])("copies a bundled model as the catalog has it, when its slug %s", (_name, xAir, details, efforts) => {
+        // The copy goes first in the model list, so the result does not depend on the order.
+        const catalog = modelListCatalog(bundled, modelList(
+            entry("openai/gpt-5.5", {key: "copy", behavesAs: "gpt-5.5"}),
+            entry("gpt-5.5", xAir, details),
+        ));
+
+        const levels = (slug: string) => catalog?.models.find(model => model.slug === slug)?.["supported_reasoning_levels"];
+        expect(levels("gpt-5.5")).toEqual(efforts.map(level));
+        expect(levels("openai/gpt-5.5")).toEqual(levels("gpt-5.5"));
+    });
+
     it("adds no entry for a model list entry that onlyCompatible drops", () => {
         const catalog = modelListCatalog(bundled, modelListOf(ONLY_COMPATIBLE,
             entry("openai/gpt-5.5", {key: "gpt-5.5"}),

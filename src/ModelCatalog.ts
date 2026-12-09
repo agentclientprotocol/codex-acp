@@ -50,6 +50,10 @@ export interface ModelCatalog {
  * - When the id of an added entry is a bundled slug, the entry replaces that bundled entry, with the name, the
  *   visibility and the priority of it. So the catalog has each slug once.
  *
+ * The entries of bundled slugs go first, and each later entry takes its known model as the catalog then has it.
+ * `model/list` reports a bundled slug as the catalog has it, so a copy gets the settings that the model picker shows
+ * for it. Two bundled slugs that behave as each other still differ.
+ *
  * A smaller `contextWindow` lowers both windows of the bundled model, because the gateway may serve less. An unknown
  * entry has `contextWindow`, else the 272000 tokens of the fallback. `efforts` give the reasoning levels of
  * {@link modelListEfforts}. Visibility `none` keeps an added entry out of `model/list`. The added entries follow the
@@ -64,7 +68,13 @@ export function modelListCatalog(bundled: ModelCatalog, modelList: ModelList): M
     const models = [...bundled.models];
     const added: ModelCatalogEntry[] = [];
     let changed = false;
-    for (const {entry, known} of resolveModelList(modelList, listed, model => model.slug)) {
+    const bundledSlugs = new Set(bundled.models.map(model => model.slug));
+    // A bundled slug that changes itself, then one that takes another model, then the added entries.
+    const stage = (id: string, known: ModelCatalogEntry | null) => known?.slug === id ? 0 : bundledSlugs.has(id) ? 1 : 2;
+    const resolved = resolveModelList(modelList, listed, model => model.slug)
+        .sort((left, right) => stage(left.entry.id, left.known) - stage(right.entry.id, right.known));
+    for (const {entry, known: listedKnown} of resolved) {
+        const known = listedKnown === null ? null : models.find(model => model.slug === listedKnown.slug) ?? listedKnown;
         const efforts = modelListEfforts(entry, known === null ? null : catalogEfforts(known), descriptions);
         if (known === null) {
             if (template === null) continue;
