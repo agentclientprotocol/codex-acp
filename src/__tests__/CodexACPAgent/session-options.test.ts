@@ -130,6 +130,21 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         expect((await h.request("session/resume", {cwd, sessionId, mcpServers: []})).configOptions).toEqual(preview.configOptions);
     });
 
+    it("gives a restored thread the default effort of its model when the model lacks the saved effort", async () => {
+        await connect();
+        // `default` offers only `medium`.
+        const saved = {model: "default", reasoningEffort: "high"};
+        h.setCodexResponse("thread/read", async () => ({thread: {
+            ...createThread(), ...saved, status: {type: "active", activeFlags: []},
+        }}));
+        h.setCodexResponse("thread/resume", async () => ({...codexResponse("thread/resume") as object, ...saved}));
+
+        const restored = await h.request("session/resume", {cwd, sessionId, mcpServers: []});
+
+        expect(restored.configOptions).toContainEqual(expect.objectContaining({[idKey]: "reasoning_effort", currentValue: "medium"}));
+        expect((await h.request("session/options", {cwd, sessionId})).configOptions).toEqual(restored.configOptions);
+    });
+
     it("retains the selected speed across a resume while the model hides it", async () => {
         await connect();
         const enabled = version === 1 ? "on" : true;
