@@ -1,0 +1,11 @@
+{
+  "code": -32600,
+  "message": "Invalid request: This chat uses model provider \"wire\" and cannot continue on \"custom-gateway\". Continue it on \"wire\", or start a new session.",
+  "data": {
+    "reason": "model_provider_mismatch",
+    "sessionId": "thread-1",
+    "modelProvider": "wire",
+    "currentModelProvider": "custom-gateway",
+    "details": "failed to load configuration: Cannot change this thread's model provider from `wire` to `custom-gateway` on resume."
+  }
+}

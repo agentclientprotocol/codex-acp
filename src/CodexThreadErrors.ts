@@ -8,6 +8,7 @@
  */
 
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
+import type {ModelProviderError} from "./app-server/v2";
 
 function errorText(err: unknown): string {
     if (err instanceof Error) return err.message;
@@ -123,6 +124,62 @@ export function threadActiveWriterRequestError(threadId: string, err: unknown): 
         {reason: "thread_active_writer", threadId, details: errorText(err)},
         "This Codex session is in use by another Codex client (the Codex app, the CLI or an IDE extension). Close the session there or quit that client, then try again.",
     );
+}
+
+/**
+ * Why Codex refuses to continue a thread on the current model provider: a thread stays on the provider it was
+ * saved with. Codex sends this as structured error data, except for a resume that asks for another provider,
+ * which has only text (codex-rs/app-server `config_manager.rs`, rust-v0.174.0).
+ */
+export function parseModelProviderError(err: unknown): ModelProviderError | null {
+    const data = err !== null && typeof err === "object" ? (err as {data?: unknown}).data : null;
+    if (data !== null && typeof data === "object" && "type" in data && "modelProvider" in data
+        && typeof data.modelProvider === "string") {
+        if (data.type === "modelProviderNotConfigured") {
+            return {type: data.type, modelProvider: data.modelProvider};
+        }
+        if (data.type === "modelProviderMismatch" && "currentModelProvider" in data
+            && typeof data.currentModelProvider === "string") {
+            return {type: data.type, modelProvider: data.modelProvider, currentModelProvider: data.currentModelProvider};
+        }
+        if (data.type === "modelProviderPolicyConflict" && "requiredModelProvider" in data
+            && typeof data.requiredModelProvider === "string") {
+            return {type: data.type, modelProvider: data.modelProvider, requiredModelProvider: data.requiredModelProvider};
+        }
+    }
+    const match = errorText(err).match(/Cannot change this thread's model provider from `([^`]+)` to `([^`]+)` on resume/);
+    return match ? {type: "modelProviderMismatch", modelProvider: match[1]!, currentModelProvider: match[2]!} : null;
+}
+
+/**
+ * The ACP error for a session that cannot continue on the current model provider, or `null` for another error.
+ * `data.reason` tells the cases apart, and `data.modelProvider` is the provider of the session.
+ */
+export function modelProviderRequestError(sessionId: string, err: unknown): RequestError | null {
+    const error = parseModelProviderError(err);
+    if (error === null) return null;
+    const details = errorText(err);
+    switch (error.type) {
+        case "modelProviderMismatch":
+            return RequestError.invalidRequest(
+                {reason: "model_provider_mismatch", sessionId, modelProvider: error.modelProvider,
+                    currentModelProvider: error.currentModelProvider, details},
+                `This chat uses model provider "${error.modelProvider}" and cannot continue on "${error.currentModelProvider}". `
+                    + `Continue it on "${error.modelProvider}", or start a new session.`,
+            );
+        case "modelProviderNotConfigured":
+            return RequestError.invalidRequest(
+                {reason: "model_provider_not_configured", sessionId, modelProvider: error.modelProvider, details},
+                `This chat uses model provider "${error.modelProvider}", which is not configured. `
+                    + `Configure "${error.modelProvider}" to continue it, or start a new session.`,
+            );
+        case "modelProviderPolicyConflict":
+            return RequestError.invalidRequest(
+                {reason: "model_provider_policy_conflict", sessionId, modelProvider: error.modelProvider,
+                    requiredModelProvider: error.requiredModelProvider, details},
+                details,
+            );
+    }
 }
 
 /** The JSON-RPC code of ACP `ResourceNotFound`. */

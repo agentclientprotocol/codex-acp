@@ -1,0 +1,34 @@
+{
+  "mismatch": {
+    "code": -32600,
+    "message": "Invalid request: This chat uses model provider \"wire\" and cannot continue on \"custom-gateway\". Continue it on \"wire\", or start a new session.",
+    "data": {
+      "reason": "model_provider_mismatch",
+      "sessionId": "01a25ae4-4945-7442-b803-39d38805b2cb",
+      "modelProvider": "wire",
+      "currentModelProvider": "custom-gateway",
+      "details": "failed to load configuration: Cannot change this thread's model provider from `wire` to `custom-gateway` on resume."
+    }
+  },
+  "notConfigured": {
+    "code": -32600,
+    "message": "Invalid request: This chat uses model provider \"custom-gateway\", which is not configured. Configure \"custom-gateway\" to continue it, or start a new session.",
+    "data": {
+      "reason": "model_provider_not_configured",
+      "sessionId": "01a25ae4-4945-7442-b803-39d38805b2cb",
+      "modelProvider": "custom-gateway",
+      "details": "This chat uses model provider “custom-gateway”, which is no longer configured. Restore this provider’s configuration to continue."
+    }
+  },
+  "policyConflict": {
+    "code": -32600,
+    "message": "Invalid request: This chat uses model provider “wire”, but your organization requires “openai”. Contact your administrator or start a new chat using the required provider.",
+    "data": {
+      "reason": "model_provider_policy_conflict",
+      "sessionId": "01a25ae4-4945-7442-b803-39d38805b2cb",
+      "modelProvider": "wire",
+      "requiredModelProvider": "openai",
+      "details": "This chat uses model provider “wire”, but your organization requires “openai”. Contact your administrator or start a new chat using the required provider."
+    }
+  }
+}

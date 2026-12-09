@@ -70,6 +70,8 @@ The adapter advertises ACP auth methods during initialization. Clients can authe
 
 Clients can [query authentication status](docs/auth-status.md) before starting a session.
 
+A chat stays on the model provider it was created with. Resuming it on another provider fails with a [typed error](docs/session-model-provider.md).
+
 ## Runtime options
 
 - `CODEX_API_KEY` - API key used when the API-key auth method is selected. Takes precedence over `OPENAI_API_KEY`.

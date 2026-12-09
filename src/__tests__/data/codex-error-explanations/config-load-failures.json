@@ -41,5 +41,10 @@
     "code": -32603,
     "message": "failed to reload config: Your refresh token was already used. Please log out and sign in again.",
     "data": null
+  },
+  "providerMismatchOnResume": {
+    "code": -32600,
+    "message": "failed to load configuration: Cannot change this thread's model provider from `wire` to `custom-gateway` on resume.",
+    "data": null
   }
 }
