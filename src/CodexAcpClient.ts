@@ -1043,7 +1043,9 @@ export class CodexAcpClient {
         const running = live || thread?.status.type === "active" ? thread : null;
         const model = running?.model ?? configured("model") ?? catalog.find(model => model.isDefault)?.id ?? null;
         const effort = running ? running.reasoningEffort : configured("model_reasoning_effort");
-        const currentModelId = this.createModelId(models, model, effort).toString();
+        const currentModelId = (request.sessionId == null
+            ? this.newSessionModelId(models, model, effort)
+            : this.createModelId(models, model, effort)).toString();
         const {defaultPermissionProfileId, ...permissions} = permissionProfileMetadata;
         const restored = running && this.liveThreadOptions(running.id, live);
         const saved = thread && !restored ? await this.storedSessionSettings.read(thread) : null;
@@ -1087,12 +1089,7 @@ export class CodexAcpClient {
         if (codexModels.length === 0 && !this.isNarrowedByGateway()) {
             throw new Error("Codex did not return any models");
         }
-        // With a model list, a new session starts on the default of the model list, not on the model of the thread.
-        const modelListDefault = this.getGatewayModelList() !== null
-            ? defaultModelId(codexModels, response.reasoningEffort)
-            : null;
-        const currentModelId = (modelListDefault
-            ?? this.createModelId(codexModels, response.model, response.reasoningEffort)).toString();
+        const currentModelId = this.newSessionModelId(codexModels, response.model, response.reasoningEffort).toString();
         return {
             sessionId: response.thread.id,
             currentModelId: currentModelId,
@@ -1574,6 +1571,17 @@ export class CodexAcpClient {
         }
 
         return ModelId.create(defaultModel.id, reasoningEffort ?? defaultModel.defaultReasoningEffort);
+    }
+
+    /**
+     * The model of a new session. With a model list, it is the default of the model list, not the configured model
+     * or the model of the thread.
+     */
+    private newSessionModelId(availableModels: Model[], modelId: string | null, reasoningEffort: ReasoningEffort | null): ModelId {
+        const modelListDefault = this.getGatewayModelList() !== null
+            ? defaultModelId(availableModels, reasoningEffort)
+            : null;
+        return modelListDefault ?? this.createModelId(availableModels, modelId, reasoningEffort);
     }
 
     async subscribeToSessionEvents(

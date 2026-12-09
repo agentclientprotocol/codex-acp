@@ -1,6 +1,13 @@
-import {afterEach, describe, expect, it, vi} from "vitest";
+import {afterEach, describe, expect, it, onTestFinished, vi} from "vitest";
+import {OPENAI_PROVIDER_ID} from "../../CodexAcpClient";
 import {createTestModel} from "../acp-test-utils";
 import {codexResponse, connectSession, createThread, cwd, sessionId, type PromptSession} from "./v2-prompt-harness";
+
+vi.mock("../../ModelCatalog", async (importOriginal) => ({
+    ...await importOriginal<typeof import("../../ModelCatalog")>(),
+    // The model list test reads the options of the session, not the catalog of the app-server.
+    readBundledModelCatalog: vi.fn(async () => ({models: []})),
+}));
 
 const models = [
     createTestModel({id: "default"}),
@@ -70,6 +77,25 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         expect(active.configOptions).toEqual(updated.configOptions);
         const restored = await h.request("session/resume", {cwd, sessionId, mcpServers: []});
         expect(restored.configOptions).toEqual(active.configOptions);
+    });
+
+    it("previews a new session on the default model of a model list, as session/new starts it", async () => {
+        // Codex's default model is listed, but not first.
+        vi.stubGlobal("fetch", vi.fn(async () => Response.json({object: "list", x_air: {v: 1}, data: [
+            {id: "vendor/advanced", object: "model", x_air: {v: 1, key: "advanced", behavesAs: "advanced"}},
+            {id: "default", object: "model", x_air: {v: 1, key: "default"}},
+        ]}, {headers: {"X-Air-Model-List-Revision": "1"}})));
+        onTestFinished(() => void vi.unstubAllGlobals());
+        await connect();
+        await h.request("providers/set", {
+            providerId: OPENAI_PROVIDER_ID, apiType: "openai", baseUrl: "https://gateway.example/v1/", headers: {},
+        });
+
+        const fresh = await h.request("session/options", {cwd});
+        const created = await h.request("session/new", {cwd, mcpServers: []});
+
+        expect(fresh.configOptions).toContainEqual(expect.objectContaining({[idKey]: "model", currentValue: "vendor/advanced"}));
+        expect(fresh.configOptions).toEqual(created.configOptions);
     });
 
     it("returns Resource not found for an unknown session", async () => {

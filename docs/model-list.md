@@ -170,8 +170,8 @@ The sort by `model/list` is stable, so the entries of one known model keep the l
 - With `efforts`, the default effort is the first of `defaultEffort`, the default of the known model, and `medium` that
   the efforts contain, else the lowest effort. Without `efforts`, a known model keeps its own efforts and default.
 - An entry without a known model and without `efforts` has no effort option. ACP v1 offers it with the effort `medium`.
-- A new session starts on the default model. A resumed thread whose model is not one of the listed ids takes the
-  default model too.
+- A new session starts on the default model, and `session/options` without a session previews it. A resumed thread
+  whose model is not one of the listed ids takes the default model too.
 - A session whose effort its model does not offer, for example after a new revision, takes the default effort of the
   model.
 - A model list without entries offers no model option. So does a model list with `onlyCompatible` and no
