@@ -256,7 +256,13 @@ describe("_session/history_tail", () => {
 
         expect(tail.status).toBe("ok");
         expect(tail.updates.length).toBeGreaterThan(0);
-        expect(tail.updates).toEqual(secondLoad.updates.slice(firstLoad.updates.length));
+        expect(tail.updates.flatMap(notification => {
+            const update = notification.update as {messageId?: string; sessionUpdate: string};
+            return update.messageId ? [update.messageId] : [];
+        })).toEqual(["third-input", "third-answer"]);
+        expect(tail.updates.some(notification => notification.update.sessionUpdate === "tool_call")).toBe(true);
+        expect(tail.updates.filter(notification => notification.update.sessionUpdate === "cursor_update"))
+            .toHaveLength(2);
         expect(tail).toMatchObject({cursor: {v: 1, s: {[threadId]: [secondLoad.cursor.s[threadId]![0], "third-answer"]}, end: "third-answer", turn: "third@100", turnOpen: false}, turnOpen: false});
         expect(tail).not.toHaveProperty("held");
     });
@@ -1036,7 +1042,7 @@ describe("_session/history_tail", () => {
         const grown = await setup.tail(load.cursor);
         expect(grown.status).toBe("ok");
         expect(grown.updates.map(notification => notification.update.sessionUpdate))
-            .toEqual(["user_message_chunk", "cursor_update", "agent_message_chunk"]);
+            .toEqual(["user_message_chunk", "cursor_update", "agent_message_chunk", "cursor_update"]);
     });
 
     it("answers -32002 for a thread that Codex does not have", async () => {

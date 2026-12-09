@@ -1,5 +1,17 @@
 [
   {
+    "cursorId": "after:turn-1",
+    "capabilities": {
+      "fork": {}
+    },
+    "anchor": {
+      "messageId": "agent-1",
+      "position": "after",
+      "type": "agent_message"
+    },
+    "sessionUpdate": "cursor_update"
+  },
+  {
     "cursorId": "before:turn-2",
     "capabilities": {
       "fork": {}
@@ -7,6 +19,18 @@
     "anchor": {
       "messageId": "<messageId 1>",
       "position": "before",
+      "type": "user_message"
+    },
+    "sessionUpdate": "cursor_update"
+  },
+  {
+    "cursorId": "after:turn-2",
+    "capabilities": {
+      "fork": {}
+    },
+    "anchor": {
+      "messageId": "<messageId 1>",
+      "position": "after",
       "type": "user_message"
     },
     "sessionUpdate": "cursor_update"
@@ -20,6 +44,18 @@
       "messageId": "<messageId 2>",
       "position": "before",
       "type": "user_message"
+    },
+    "sessionUpdate": "cursor_update"
+  },
+  {
+    "cursorId": "after:turn-3",
+    "capabilities": {
+      "fork": {}
+    },
+    "anchor": {
+      "messageId": "agent-3",
+      "position": "after",
+      "type": "agent_message"
     },
     "sessionUpdate": "cursor_update"
   }

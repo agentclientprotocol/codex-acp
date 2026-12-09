@@ -109,6 +109,20 @@
   },
   {
     "sessionUpdate": {
+      "cursorId": "after:turn-1",
+      "capabilities": {
+        "fork": {}
+      },
+      "anchor": {
+        "toolCallId": "unfinished",
+        "position": "after",
+        "type": "tool_call"
+      },
+      "sessionUpdate": "cursor_update"
+    }
+  },
+  {
+    "sessionUpdate": {
       "stopReason": "cancelled",
       "background": [],
       "_meta": {

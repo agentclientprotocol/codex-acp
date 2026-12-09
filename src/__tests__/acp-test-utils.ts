@@ -438,6 +438,8 @@ export function createTestSessionState(overrides?: Partial<SessionState>): Sessi
         promptTokenUsage: null,
         threadHasHistory: true,
         hasTurn: false,
+        lastEndedTurnId: null,
+        endCursorEntity: null,
         rewindable: false,
         rolloutPath: null,
         rewinding: false,

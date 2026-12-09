@@ -92,6 +92,7 @@ import type {
     ThreadGoal,
     ThreadItem,
     ThreadItemEntry,
+    ThreadItemsListResponse,
     Turn,
     TurnStatus,
     UserInput
@@ -179,12 +180,15 @@ import {isJetBrains2026_1Client} from "./JBUtils";
 import {clientSupportsNotices, createSessionNotice} from "./SessionNotice";
 import {
     beforeUserMessageCursorUpdate,
+    endCursorUpdate,
     resolveCursorTurn,
+    resolveForkTurn,
     clientSupportsCursors,
     forkCursorUpdate,
     type LastReportedEntity,
     ReplayCursors,
     withRewindCapability,
+    type CursorEntity,
     type CursorUpdate,
 } from "./SessionCursors";
 import {
@@ -214,7 +218,14 @@ import {
     type SessionReadRequest,
     type SessionReadResponse,
 } from "./SessionRead";
-import {SessionReadSnapshot, sessionReadStorageMetadata, sessionReadStorageTip} from "./SessionReadSnapshot";
+import {
+    type SessionReadChildProbe,
+    SessionReadSnapshot,
+    type SessionReadStorageObservation,
+    sessionReadChildTip,
+    sessionReadStorageMetadata,
+    sessionReadStorageTip,
+} from "./SessionReadSnapshot";
 import {asyncQuestionReplyHistory, AsyncQuestionClient, AsyncQuestionElicitations, isAsyncQuestionReplyPrompt, renderAsyncQuestionReply} from "./CodexAsyncQuestions";
 import {
     createAgentTextMessageChunk,
@@ -324,12 +335,17 @@ interface SessionOptionState {
  * state of the open session. A `_session/history_tail` replays into a detached state: it has no
  * background tasks and no title generator, and it is dropped after the replay.
  */
+/** The count of children that a quiet `_session/read` poll probes at once. */
+const SESSION_READ_PROBE_CONCURRENCY = 8;
+
 type HistoryReplayState = {
     sessionId: string;
     cwd: string;
     clientCapabilities: ClientCapabilities;
     rewindable: boolean;
     hasTurn: boolean;
+    lastEndedTurnId: string | null;
+    endCursorEntity: CursorEntity | null;
     sessionTitle: string | null;
     sessionTitleSource: SessionState["sessionTitleSource"];
     titleGen?: TitleGenerator;
@@ -337,9 +353,13 @@ type HistoryReplayState = {
     /** Absent in a detached state: the replay then restores no background terminal. */
     delivery?: AcpClientDelivery;
     strictChildHistory?: boolean;
+    /** A read collects the `disconnected` states of native children here and sends them after the history. */
+    currentState?: Array<() => Promise<void>>;
     asyncTasks?: CodexBackgroundTasks;
     availableModels?: Array<Model>;
     currentModelId?: string;
+    /** A read probes each child before it reads the child, so that a quiet poll can check the child. */
+    storage?: SessionReadStorageObservation;
 };
 
 /** Where a history replay goes: the state, the connection of its updates, and the sink that counts them. */
@@ -379,6 +399,10 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
     threadHasHistory: boolean;
     /** Whether the session has a turn that a replay sent or that started here: the next prompt then has a cursor before it. */
     hasTurn: boolean;
+    /** The newest turn that ended, as far as the adapter saw: the end cursor lies after it (see `publishEndCursor`). */
+    lastEndedTurnId: string | null;
+    /** The last entity that the client held when it got the newest end cursor. */
+    endCursorEntity: CursorEntity | null;
     /** Whether `thread/revert` takes the thread: not ephemeral, with paginated history. */
     rewindable: boolean;
     rolloutPath: string | null;
@@ -637,7 +661,9 @@ export class CodexAcpServer {
     private readonly stoppingRuntimeTurns = new Map<string, {turnId: string; release(): void}>();
     private readonly instructionUpdates = new Set<string>();
     private readonly readingSessions = new Set<string>();
-    private readonly sessionReadCheckpoints = new Map<string, {cursorId: string; metadata: string; tip: string; title: string | null}>();
+    private readonly sessionReadCheckpoints = new Map<string, {
+        cursorId: string; metadata: string; tip: string; title: string | null; children: Array<{threadId: string; tip: string}>;
+    }>();
     /**
      * Per-session callbacks that abort a v2 `session/prompt` still waiting in the turn-start FIFO
      * (queued behind a running turn, not yet inserted). `session/cancel`/`session/close` drop the
@@ -1516,7 +1542,9 @@ export class CodexAcpServer {
                     threadId => this.releaseFailedFork(threadId),
                     threadId => this.sessionIndex.forkCreated(forkRequest.sessionId, threadId),
                     previousInstructions,
-                    (sessionId, cursorId) => this.resolveSessionCursorTurn(sessionId, cursorId),
+                    (sessionId, cursorId) => resolveForkTurn(
+                        cursorId, sessionId, this.codexAcpClient.appServerClient, this.turnStartUpdates,
+                    ),
                 );
             });
         } else {
@@ -1562,6 +1590,8 @@ export class CodexAcpServer {
             promptTokenUsage: null,
             threadHasHistory: operation !== "new",
             hasTurn: false,
+            lastEndedTurnId: null,
+            endCursorEntity: null,
             rewindable: sessionMetadata.rewindable ?? false,
             rolloutPath: sessionMetadata.rolloutPath ?? null,
             rewinding: false,
@@ -1949,6 +1979,7 @@ export class CodexAcpServer {
         }
         // A turn Codex started itself counts as history for the cursor of the next prompt.
         sessionState.hasTurn = true;
+        sessionState.lastEndedTurnId = event.params.turn.id;
         if (sessionState.codexReportedRunningTurnId === event.params.turn.id) {
             sessionState.codexReportedRunningTurnId = null;
         }
@@ -1982,6 +2013,9 @@ export class CodexAcpServer {
         if (session.protocolVersion !== 2) {
             return;
         }
+        // Before the idle: the client holds the end cursor when the turn has ended.
+        const sessionState = this.sessions.get(sessionId);
+        if (state.state === "idle" && sessionState) await this.publishEndCursor(sessionState);
         try {
             await session.updateState(state);
         } catch (error) {
@@ -2141,7 +2175,7 @@ export class CodexAcpServer {
             if (previous !== undefined && cached?.cursorId === previous) {
                 metadata = await this.readSessionStorage(sessionId, assertOpen, () => client.readSessionHistoryMetadata(sessionId));
                 if (sessionReadStorageMetadata(metadata) === cached.metadata
-                    && await withRequestCancellation(this.probeSessionReadTip(sessionId), signal) === cached.tip && this.codexAcpClient === client) {
+                    && await withRequestCancellation(this.sessionReadTipsMatch(sessionId, cached, signal), signal) && this.codexAcpClient === client) {
                     assertOpen();
                     snapshot.bindScope(this.sessionReadScope(parsed, metadata));
                     const delivery = this.sessionReadDelivery(assertOpen);
@@ -2160,7 +2194,9 @@ export class CodexAcpServer {
             const checkpoint = snapshot.checkpoint();
             const storageMetadata = sessionReadStorageMetadata(thread);
             let scannedPage = anchor && storageMetadata ? snapshot.storage.scannedNewestPage() : null;
-            if (checkpoint.cursorId !== previous) {
+            // The storage check covers only the root, so a replay with child updates still gets the confirmation.
+            const rootUnchanged = () => snapshot.rendersOnlyRoot() && this.sessionReadStorageUnchanged(sessionId, storageMetadata, scannedPage, signal);
+            if (checkpoint.cursorId !== previous && !await rootUnchanged()) {
                 // The storage API pins the end item but does not pin a transaction across pages.
                 // Confirm the rendered snapshot before publishing it, in case a rewind mixed pages.
                 const confirmation = new SessionReadSnapshot(sessionId, undefined, false);
@@ -2175,9 +2211,10 @@ export class CodexAcpServer {
             const next = anchor && cursorId !== previous ? {cursorId, anchor} : null;
             // A fresh item probe could associate a later append with the cursor we are about to publish.
             const tip = scannedPage && sessionReadStorageTip(scannedPage);
+            const children = tip ? await snapshot.storage.childTips() : null;
             await snapshot.publish(next, assertOpen);
-            if (storageMetadata && tip && this.codexAcpClient === client) {
-                this.sessionReadCheckpoints.set(sessionId, {cursorId, metadata: storageMetadata, tip, title});
+            if (storageMetadata && tip && children && this.codexAcpClient === client) {
+                this.sessionReadCheckpoints.set(sessionId, {cursorId, metadata: storageMetadata, tip, title, children});
                 if (this.sessionReadCheckpoints.size > 32) {
                     this.sessionReadCheckpoints.delete(this.sessionReadCheckpoints.keys().next().value!);
                 }
@@ -2204,12 +2241,66 @@ export class CodexAcpServer {
         }
     }
 
+    /**
+     * The thread metadata and the newest item are the same after the replay as before its first page.
+     * Then the pages of the replay come from one stored state, so the replay needs no confirmation.
+     */
+    private async sessionReadStorageUnchanged(
+        sessionId: string, metadata: string | null, newestPage: ThreadItemsListResponse | null, signal?: AbortSignal,
+    ): Promise<boolean> {
+        if (metadata === null || newestPage === null) return false;
+        const client = this.codexAcpClient;
+        try {
+            const [thread, newest] = await withRequestCancellation(Promise.all([
+                this.runWithProcessCheck(() => client.readSessionHistoryMetadata(sessionId)),
+                this.runWithProcessCheck(() => client.appServerClient.threadLastItemPage(sessionId)),
+            ]), signal);
+            return this.codexAcpClient === client && sessionReadStorageMetadata(thread) === metadata && isDeepStrictEqual(newest, newestPage);
+        } catch (error) {
+            if (signal?.aborted) throw error;
+            // The check is optional. The confirmation replay still handles storage errors.
+            return false;
+        }
+    }
+
     private async probeSessionReadTip(sessionId: string): Promise<string | null> {
         const client = this.codexAcpClient.appServerClient;
         try {
             return sessionReadStorageTip(await this.runWithProcessCheck(() => client.threadLastItemPage(sessionId)));
         } catch {
             // The probe is optional. The ordinary replay still handles storage errors.
+            return null;
+        }
+    }
+
+    /** A quiet poll checks the newest item of the root, and the metadata, newest item and turn of each child that the replay read. */
+    private async sessionReadTipsMatch(
+        sessionId: string, cached: {tip: string; children: Array<{threadId: string; tip: string}>}, signal?: AbortSignal,
+    ): Promise<boolean> {
+        // A cancelled read starts no more probes, so that a retry does not overlap them.
+        if (signal?.aborted || await this.probeSessionReadTip(sessionId) !== cached.tip) return false;
+        for (let start = 0; start < cached.children.length; start += SESSION_READ_PROBE_CONCURRENCY) {
+            if (signal?.aborted) return false;
+            const tips = await Promise.all(cached.children.slice(start, start + SESSION_READ_PROBE_CONCURRENCY).map(async child => {
+                const probe = await this.probeSessionReadChild(child.threadId);
+                return probe !== null && sessionReadChildTip(probe) === child.tip;
+            }));
+            if (!tips.every(Boolean)) return false;
+        }
+        return true;
+    }
+
+    private async probeSessionReadChild(threadId: string): Promise<SessionReadChildProbe | null> {
+        const client = this.codexAcpClient.appServerClient;
+        try {
+            const [{thread}, items, turns] = await Promise.all([
+                this.runWithProcessCheck(() => client.threadRead({threadId})),
+                this.runWithProcessCheck(() => client.threadLastItemPage(threadId)),
+                this.runWithProcessCheck(() => client.threadTurnsList({threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded"})),
+            ]);
+            return {thread, items, turns};
+        } catch {
+            // The probe is optional. Without it, a quiet poll replays the history.
             return null;
         }
     }
@@ -2261,12 +2352,17 @@ export class CodexAcpServer {
             clientCapabilities: this.capabilities,
             rewindable: false,
             hasTurn: false,
+            lastEndedTurnId: null,
+            endCursorEntity: null,
             sessionTitle: null,
             sessionTitleSource: "unset",
             subagents,
             delivery,
             strictChildHistory: snapshot !== undefined,
+            ...(snapshot ? {currentState: []} : {}),
         };
+        // The confirmation replay gives no checkpoint, so it does not probe the children.
+        if (snapshot?.collects) replayState.storage = snapshot.storage;
         const history = snapshot && read.thread.historyMode === "paginated" ? snapshot.storage.observe(read.history) : read.history;
         const target: HistoryReplayTarget = {
             state: replayState,
@@ -2284,6 +2380,8 @@ export class CodexAcpServer {
         } else {
             await readHistory();
         }
+        const {currentState} = replayState;
+        if (snapshot && currentState) await snapshot.currentState(async () => { for (const send of currentState) await send(); });
         assertOpen();
         return {anchor: delivery.entities.after(sessionId), thread: read.thread, title: replayState.sessionTitle};
     }
@@ -2479,6 +2577,8 @@ export class CodexAcpServer {
             clientCapabilities: this.capabilities,
             rewindable: isRewindableThread(thread),
             hasTurn: false,
+            lastEndedTurnId: null,
+            endCursorEntity: null,
             sessionTitle: null,
             sessionTitleSource: "unset",
             subagents: new CodexSubagentEventRouter(
@@ -2588,12 +2688,13 @@ export class CodexAcpServer {
         throw RequestError.invalidParams({terminalId}, "Terminal is unknown, exited, or not cancellable");
     }
 
-    /** Finds the turns around the cursor of `sessionId`: for the methods that act at a session cursor. */
+    /** The updates that a replay sends for the first item of a turn: they decide whether the turn has a cursor before it. */
+    private readonly turnStartUpdates = async (item: ThreadItem) =>
+        item.type === "userMessage" ? this.replayedUserMessageUpdates(item, this.capabilities) : [];
+
+    /** Finds the turns around the cursor of `sessionId`: for a rewind to a session cursor. */
     private resolveSessionCursorTurn(sessionId: string, cursorId: string) {
-        return resolveCursorTurn(
-            cursorId, sessionId, this.codexAcpClient.appServerClient,
-            async item => item.type === "userMessage" ? this.replayedUserMessageUpdates(item, this.capabilities) : [],
-        );
+        return resolveCursorTurn(cursorId, sessionId, this.codexAcpClient.appServerClient, this.turnStartUpdates);
     }
 
     /**
@@ -2668,6 +2769,8 @@ export class CodexAcpServer {
                 if (this.sessions.get(sessionId) !== sessionState) return;
                 // The client drops the entities after the cut, and the prediction was for the dropped turns.
                 this.clientDelivery.entities.rewind(sessionId, cursorId);
+                // The turn that ended last is cut. The end cursor that the client keeps lies at the cut.
+                sessionState.lastEndedTurnId = null;
                 await sessionState.promptSuggestions?.clear();
             },
         }));
@@ -4483,6 +4586,8 @@ export class CodexAcpServer {
             promptTokenUsage: null,
             threadHasHistory: true,
             hasTurn: false,
+            lastEndedTurnId: null,
+            endCursorEntity: null,
             rewindable: sessionMetadata.rewindable ?? false,
             rolloutPath: sessionMetadata.rolloutPath ?? null,
             rewinding: false,
@@ -4595,27 +4700,32 @@ export class CodexAcpServer {
         const entries = untilSessionClose(historyEntries(entryPages, cursors, this.protocolVersion === 2), isOpen);
         if (this.usesStandardSubagents()) {
             await this.streamStandardHistory(session, standardHistoryItems(entries), sessionState, isOpen, cursors, thread);
-            return;
-        }
-        const itemPages = itemsOfEntries(entries);
-        if (this.supportsNativeSubagents()) {
+        } else if (this.supportsNativeSubagents()) {
             await this.streamNativeThreadHistory(
                 session,
-                itemPages,
+                itemsOfEntries(entries),
                 target,
                 new Set([sessionId]),
                 new Set(),
                 cursors,
             );
-            return;
-        }
-        const replayedEntities: ReplayedEntities = new Map();
-        for await (const items of itemPages) {
-            for (const item of items) {
-                if (!isOpen()) throw new SessionClosedDuringLoadError();
-                sink?.beginItem(sessionId, item);
-                await this.replayHistoryItem(item, sessionState, session, replayedEntities, cursors, target.entities);
+            if (sink) return;
+        } else {
+            const replayedEntities: ReplayedEntities = new Map();
+            for await (const items of itemsOfEntries(entries)) {
+                for (const item of items) {
+                    if (!isOpen()) throw new SessionClosedDuringLoadError();
+                    sink?.beginItem(sessionId, item);
+                    await this.replayHistoryItem(item, sessionState, session, replayedEntities, cursors, target.entities);
+                }
             }
+        }
+        // The end of the replayed history gets the end cursor. Not while Codex runs a turn: the last turn has not
+        // ended. And not in a `_session/read`, whose frames are a snapshot that a client pages through.
+        if (sessionState.delivery === undefined && !this.isCodexTurnRunning(sessionId)) {
+            sessionState.lastEndedTurnId = cursors.lastTurnId;
+            sessionState.endCursorEntity = null;
+            await this.publishEndCursor(sessionState, cursor => session.replayUpdate(cursor, new Map()), target.entities);
         }
     }
 
@@ -4657,7 +4767,10 @@ export class CodexAcpServer {
                         let childItems: AsyncIterable<ThreadItem[]> | null = null;
                         if (!ancestry.has(item.agentThreadId) && !unreadableChildren.has(item.agentThreadId)) {
                             try {
-                                childItems = await this.codexAcpClient.readSessionTurnItems(item.agentThreadId, generation - 1);
+                                const childThreadId = item.agentThreadId;
+                                await sessionState.storage?.probeChild(childThreadId, () => this.probeSessionReadChild(childThreadId));
+                                childItems = await this.codexAcpClient.readSessionTurnItems(childThreadId, generation - 1);
+                                if (childItems && sessionState.storage) childItems = sessionState.storage.observeChild(childItems);
                             }
                             catch (error) {
                                 if (sessionState.strictChildHistory) throw error;
@@ -4759,6 +4872,12 @@ export class CodexAcpServer {
                 await this.replayHistoryItem(item, sessionState, session, replayedEntities, cursors, target.entities);
             }
         }
+        if (sink && sessionId === sessionState.sessionId
+            && sessionState.delivery === undefined && !this.isCodexTurnRunning(sessionId)) {
+            sessionState.lastEndedTurnId = cursors.lastTurnId;
+            sessionState.endCursorEntity = null;
+            await this.publishEndCursor(sessionState, cursor => session.replayUpdate(cursor, new Map()), target.entities);
+        }
         // The states of the children that have not ended close the history of the root: the trailer of the replay.
         if (sessionId === sessionState.sessionId) sink?.bodyEnded();
         for (const [threadId, child] of announced) {
@@ -4768,11 +4887,14 @@ export class CodexAcpServer {
                 continue;
             }
             if (sessionId === sessionState.sessionId) sink?.watchChild(threadId, child.sessionId);
-            await session.update({
+            const report = () => session.update({
                 sessionUpdate: "subagent_state_update",
                 subagentSessionId: child.sessionId,
                 state: "disconnected",
             });
+            // A later root item must not move this state, so a read sends it after the history.
+            if (sessionState.currentState) sessionState.currentState.push(report);
+            else await report();
         }
     }
 
@@ -4794,7 +4916,11 @@ export class CodexAcpServer {
             if (ancestry.has(childThreadId)) { gaps.add(childThreadId); return; }
             replayed.add(childThreadId);
             try {
+                await state.storage?.probeChild(childThreadId, () => this.probeSessionReadChild(childThreadId));
                 const history = await this.codexAcpClient.readSubagentHistory(childThreadId, state.strictChildHistory);
+                const items = state.storage
+                    ? state.storage.observeChild(history.items)
+                    : history.items;
                 if (!isOpen()) throw new SessionClosedDuringLoadError();
                 const childSession = session.forSession(childId);
                 if (history.thread.name !== undefined) {
@@ -4810,7 +4936,7 @@ export class CodexAcpServer {
                 }
                 const recordedCwd = history.thread.cwd;
                 const childState = {...state, cwd: recordedCwd && isAbsoluteProtocolPath(recordedCwd) ? recordedCwd : state.cwd};
-                await this.streamStandardHistory(childSession, history.items, childState, isOpen, cursors, history.thread,
+                await this.streamStandardHistory(childSession, items, childState, isOpen, cursors, history.thread,
                     new Set([...ancestry, childThreadId]), replayed, gaps);
                 if (state.asyncTasks) {
                     await state.asyncTasks.reconcile(childThreadId, childId);
@@ -4848,6 +4974,8 @@ export class CodexAcpServer {
                     await transcript.refresh();
                     if (!isOpen()) throw new SessionClosedDuringLoadError();
                     readTranscript = true;
+                    // A quiet poll does not check the stored messages between sessions.
+                    state.storage?.readUncheckedStorage();
                 }
                 if ("turn" in entry) {
                     if (entry.turn === null) gaps.add(threadId);
@@ -5070,6 +5198,32 @@ export class CodexAcpServer {
         } catch (error) {
             logger.error("Failed to send a session cursor", error);
         }
+    }
+
+    /**
+     * Announces the cursor at the end of the session, which `session/fork` takes to keep all of it: after the
+     * newest turn that ended, placed after the last entity that the client holds. `send` sends it, as a
+     * replay does where the cursor ends one.
+     *
+     * None while the client got no entity since the end cursor before it. A turn without output that the
+     * client holds has nothing to place its end after, and the same turn gets one cursor.
+     */
+    private async publishEndCursor(
+        sessionState: HistoryReplayState,
+        send: (cursor: CursorUpdate) => Promise<void> =
+            cursor => this.publishCursor(new ACPSessionConnection(this.connection, sessionState.sessionId), cursor),
+        replayEntities?: LastReportedEntity,
+    ): Promise<void> {
+        const entities = replayEntities ?? (sessionState.delivery ?? this.clientDelivery).entities;
+        // `sending` stores a new object for each entity update, so the same object means no entity since.
+        const last = entities.last(sessionState.sessionId);
+        const anchor = entities.after(sessionState.sessionId);
+        if (sessionState.lastEndedTurnId === null || last === undefined || anchor === null) return;
+        if (last === sessionState.endCursorEntity || !clientSupportsCursors(this.clientCapabilities)) return;
+        sessionState.endCursorEntity = last;
+        const cursor = endCursorUpdate(sessionState.lastEndedTurnId, anchor);
+        entities.recordCursor(sessionState.sessionId, cursor.cursorId, last);
+        await send(cursor);
     }
 
     /** Replays `item`, then the cursor before its turn if `item` is the first user message of the turn. */
@@ -5898,7 +6052,12 @@ export class CodexAcpServer {
             await activeReservation.wait;
         }
         try {
-            return await this.promptAfterReservation(params, signal, onTurnStarted, insertion);
+            const response = await this.promptAfterReservation(params, signal, onTurnStarted, insertion);
+            // Before the response, and before the `idle` of a v2 prompt: the client holds the end cursor when the prompt has ended.
+            // Not while Codex runs the next turn: that turn may have sent the last entity, which then is no place for this end.
+            const sessionState = this.sessions.get(params.sessionId);
+            if (sessionState && sessionState.codexReportedRunningTurnId === null) await this.publishEndCursor(sessionState);
+            return response;
         } finally {
             if (ownsReservation) {
                 activeReservation.release();

@@ -1,6 +1,6 @@
 import {createHash, type Hash} from "node:crypto";
 import {z} from "zod";
-import type {Thread, ThreadItemEntry, ThreadItemsListResponse} from "./app-server/v2";
+import type {Thread, ThreadItem, ThreadItemEntry, ThreadItemsListResponse, ThreadTurnsListResponse} from "./app-server/v2";
 import type {CursorAnchor} from "./SessionCursors";
 import {invalidSessionReadCursor} from "./SessionRead";
 
@@ -12,6 +12,7 @@ const PREFIX = "read:v2:";
 const fingerprint = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const cursorSchema = z.object({
     scope: fingerprint,
+    state: z.array(fingerprint),
     sessions: z.record(fingerprint, z.object({count: z.number().int().nonnegative(), history: fingerprint, metadata: fingerprint})),
 });
 type Cursor = z.infer<typeof cursorSchema>;
@@ -25,17 +26,28 @@ type Stream = {
     prefixMatches: boolean;
 };
 
-/** A checkpoint names each session's rendered prefix. The v2 root title is current session info. */
+/**
+ * A checkpoint names each session's rendered prefix. The v2 root title is current session info.
+ * The `disconnected` state of a native child is current state too: it is out of the prefix, and a read
+ * sends each state frame that the saved cursor does not have.
+ */
 export class SessionReadSnapshot {
     readonly storage = new SessionReadStorageObservation();
     private readonly previous: Cursor | null;
     private readonly streams = new Map<string, Stream>();
     private readonly historyOrder = createHash("sha256");
     private readonly outgoing: Array<{frame: Frame; send: Send}> = [];
+    private readonly state: Array<{frame: Frame; send: Send; key: string}> = [];
+    private readingState = false;
     private scope = "";
 
     constructor(private readonly sessionId: string, cursorId?: string, private readonly collect = true) {
         this.previous = cursorId === undefined ? null : decodeCursor(cursorId);
+    }
+
+    /** A confirmation snapshot only checks a replay. It sends nothing and gives no checkpoint to cache. */
+    get collects(): boolean {
+        return this.collect;
     }
 
     bindScope(options: unknown): void {
@@ -43,7 +55,21 @@ export class SessionReadSnapshot {
         if (this.previous !== null && this.previous.scope !== this.scope) throw invalidSessionReadCursor();
     }
 
+    /** The frames of `operation` are current state. A read sends them after the history when they are new. */
+    async currentState(operation: () => Promise<void>): Promise<void> {
+        this.readingState = true;
+        try {
+            await operation();
+        } finally {
+            this.readingState = false;
+        }
+    }
+
     readonly capture: SessionReadCapture = (frame, send) => {
+        if (this.readingState) {
+            this.state.push({frame, send, key: hash(canonicalJson(frame))});
+            return Promise.resolve();
+        }
         let stream = this.streams.get(frame.sessionId);
         if (!stream) {
             const key = hash(frame.sessionId);
@@ -81,6 +107,11 @@ export class SessionReadSnapshot {
         return Promise.resolve();
     };
 
+    /** The replay sent updates for the root session only. */
+    rendersOnlyRoot(): boolean {
+        return [...this.streams.keys()].every(id => id === this.sessionId);
+    }
+
     checkpoint(): {cursorId: string; historyOrder: string} {
         const sessions: Cursor["sessions"] = {};
         for (const stream of this.streams.values()) {
@@ -92,7 +123,9 @@ export class SessionReadSnapshot {
         if (this.previous && Object.keys(this.previous.sessions).some(key => !Object.hasOwn(sessions, key))) {
             throw invalidSessionReadCursor();
         }
-        return {cursorId: encodeCursor({scope: this.scope, sessions}), historyOrder: this.historyOrder.digest("base64url")};
+        const state = [...new Set(this.state.map(({key}) => key))].sort();
+        const cursorId = encodeCursor({scope: this.scope, state, sessions});
+        return {cursorId, historyOrder: this.historyOrder.digest("base64url")};
     }
 
     async publish(next: {cursorId: string; anchor: CursorAnchor} | null, assertOpen: () => void): Promise<void> {
@@ -107,32 +140,77 @@ export class SessionReadSnapshot {
             }
             await send(frame);
         }
-        const first = this.outgoing[0];
+        const saved = new Set(this.previous?.state);
+        const state = this.collect ? this.state.filter(({key}) => !saved.has(key)) : [];
+        const first = this.outgoing[0] ?? state[0];
         if (update && !announced && first) {
             assertOpen();
             await first.send({sessionId: this.sessionId, update});
+        }
+        for (const {frame, send} of state) {
+            assertOpen();
+            await send(frame);
         }
         assertOpen();
     }
 }
 
-/** Additional evidence for reusing a rendered checkpoint while the stored root is unchanged. */
-class SessionReadStorageObservation {
+/** A native child history gives items, a standard one gives entries with an item or a turn. */
+type ChildEntry = ThreadItem | {item: ThreadItem; completed?: boolean} | {turn: unknown};
+
+/** The metadata, the newest item and the newest turn of a child in storage. */
+export type SessionReadChildProbe = {thread: Thread; items: ThreadItemsListResponse; turns: ThreadTurnsListResponse};
+
+/** Additional evidence for reusing a rendered checkpoint while the stored root and children are unchanged. */
+export class SessionReadStorageObservation {
     private newestPage: ThreadItemsListResponse | null = null;
     private lastEntry: ThreadItemEntry | undefined;
     private stable = true;
+    private readonly children = new Map<string, Promise<string | null>>();
 
     readonly observeNewestPage = (page: ThreadItemsListResponse): void => { this.newestPage = page; };
 
     async *observe(entries: AsyncIterable<ThreadItemEntry[]>): AsyncGenerator<ThreadItemEntry[]> {
         for await (const page of entries) {
             this.lastEntry = page.at(-1) ?? this.lastEntry;
-            // A child can start producing history without changing the root, even if it had no
-            // rendered stream in this snapshot. Pending items can also change behind the tip.
-            this.stable &&= !page.some(({item}) => item.type === "subAgentActivity" || item.type === "collabAgentToolCall"
-                || ("status" in item && item.status === "inProgress"));
+            this.observeItems(page.map(({item}) => item));
             yield page;
         }
+    }
+
+    /**
+     * A child can produce history without a change of the root. The replay probes each child
+     * before its first read, so a later change of the child gives a different probe.
+     */
+    async probeChild(threadId: string, probe: () => Promise<SessionReadChildProbe | null>): Promise<void> {
+        // An unstable read gives no checkpoint, so it needs no probe.
+        if (this.stable && !this.children.has(threadId)) this.children.set(threadId, probe().then(found => found && sessionReadChildTip(found)));
+        await this.children.get(threadId);
+    }
+
+    async *observeChild<T extends ChildEntry>(pages: AsyncIterable<T[]>): AsyncGenerator<T[]> {
+        for await (const page of pages) {
+            this.observeItems(page.flatMap((entry: ChildEntry) => "type" in entry ? [entry] : "item" in entry ? [entry.item] : []));
+            // A standard child renders an unfinished item only when it finishes, and the probe of the child can miss that.
+            this.stable &&= !page.some((entry: ChildEntry) => "item" in entry && entry.completed === false);
+            yield page;
+        }
+    }
+
+    /** The replay read storage that a quiet poll does not check. */
+    readUncheckedStorage(): void {
+        this.stable = false;
+    }
+
+    /** The probe of each child that the replay read, or null when a child has none. */
+    async childTips(): Promise<Array<{threadId: string; tip: string}> | null> {
+        const tips = await Promise.all([...this.children].map(async ([threadId, tip]) => ({threadId, tip: await tip})));
+        return tips.every(child => child.tip !== null) ? tips as Array<{threadId: string; tip: string}> : null;
+    }
+
+    private observeItems(items: ThreadItem[]): void {
+        // Pending items can change behind the tip.
+        this.stable &&= !items.some(item => "status" in item && item.status === "inProgress");
     }
 
     scannedNewestPage(): ThreadItemsListResponse | null {
@@ -145,6 +223,10 @@ class SessionReadStorageObservation {
 export function sessionReadStorageMetadata(thread: Thread): string | null {
     return thread.historyMode === "paginated" && thread.parentThreadId === null && !thread.ephemeral
         ? hash(canonicalJson(thread)) : null;
+}
+
+export function sessionReadChildTip(probe: SessionReadChildProbe): string {
+    return hash(canonicalJson(probe));
 }
 
 export function sessionReadStorageTip(items: ThreadItemsListResponse): string | null {

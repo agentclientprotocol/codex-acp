@@ -65,6 +65,20 @@
   },
   {
     "sessionUpdate": {
+      "cursorId": "after:turn-1",
+      "capabilities": {
+        "fork": {}
+      },
+      "anchor": {
+        "messageId": "<messageId>",
+        "position": "after",
+        "type": "user_message"
+      },
+      "sessionUpdate": "cursor_update"
+    }
+  },
+  {
+    "sessionUpdate": {
       "error": {
         "code": -32603,
         "message": "You've hit your usage limit."
