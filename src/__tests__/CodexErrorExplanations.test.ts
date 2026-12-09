@@ -65,6 +65,9 @@ describe("CodexErrorExplanations", () => {
             reloadFailure: present(new Error("failed to reload config: filesystem path `/tmp` must be absolute")),
             reloadFailureThatNeedsLogout: present(new ResponseError(-32603, "failed to reload config: "
                 + "Your refresh token was already used. Please log out and sign in again.")),
+            // The session error says why, so the config files are not the cause.
+            providerMismatchOnResume: present(new ResponseError(-32600, "failed to load configuration: "
+                + "Cannot change this thread's model provider from `wire` to `custom-gateway` on resume.")),
         };
         await expect(`${JSON.stringify(results, null, 2)}\n`)
             .toMatchFileSnapshot("data/codex-error-explanations/config-load-failures.json");

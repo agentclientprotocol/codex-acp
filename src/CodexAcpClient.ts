@@ -91,6 +91,7 @@ import {
     isThreadNotFoundError,
     isThreadNotLoadedError,
     isUnknownThreadError,
+    modelProviderRequestError,
     sessionArchivedRequestError,
     sessionNotFoundRequestError,
     threadActiveWriterRequestError,
@@ -687,8 +688,9 @@ export class CodexAcpClient {
      * would have. A thread id Codex has genuinely never seen fails both calls,
      * and the original resume error is what the caller sees.
      *
-     * A thread that another Codex client has loaded fails with a clear ACP
-     * error instead of the raw Codex message.
+     * A thread that another Codex client has loaded, or that cannot continue
+     * on the current model provider, fails with a clear ACP error instead of
+     * the raw Codex message.
      */
     private async resumeThread(params: ThreadResumeParams): Promise<ResumedThread> {
         try {
@@ -709,6 +711,8 @@ export class CodexAcpClient {
             };
         } catch (err) {
             if (isThreadActiveWriterError(err)) throw threadActiveWriterRequestError(params.threadId, err);
+            const providerError = modelProviderRequestError(params.threadId, err);
+            if (providerError !== null) throw providerError;
             if (!isMissingRolloutError(err)) throw err;
             let response;
             try {
