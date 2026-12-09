@@ -21,7 +21,7 @@ async function stored() {
     await writeFile(file, "stored transcript");
     const {mockCodexConnection} = createMockConnections();
     const client = new CodexAppServerClient(mockCodexConnection);
-    const thread = {id: "stored", path: file, historyMode: "paginated"} as Thread;
+    const thread = {id: "stored", path: file, cwd: "/repo", historyMode: "paginated"} as Thread;
     const backend = mockCodexConnection.sendRequest;
     backend.mockResolvedValue({thread});
     return {client, thread, file, backend};
@@ -41,7 +41,7 @@ describe("stored transcript text", () => {
         expect(pages).not.toHaveBeenCalled();
     });
 
-    it("projects paginated user and assistant text while excluding tools and reasoning", async () => {
+    it("projects paginated user text and assistant text as the chat shows it, excluding tools and reasoning", async () => {
         const {client, thread} = await stored();
         vi.spyOn(client, "threadItemPages").mockImplementation(async function* () {
             yield [
@@ -49,10 +49,14 @@ describe("stored transcript text", () => {
                 {type: "reasoning", id: "r", summary: ["private reasoning"], content: []},
                 {type: "commandExecution", id: "t", command: "private command", aggregatedOutput: "private output"},
             ] as ThreadItem[];
-            yield [{type: "agentMessage", id: "a", text: "assistant text"}, {type: "contextCompaction", id: "c"}] as ThreadItem[];
+            yield [
+                {type: "agentMessage", id: "a", text: "assistant text in :codex-file-citation{path=\"a.txt\"}\n<heartbeat><automation_id>m</automation_id><decision>NOTIFY</decision><message>hidden</message></heartbeat>"},
+                {type: "agentMessage", id: "h", text: "<heartbeat><automation_id>m</automation_id><decision>DONT_NOTIFY</decision></heartbeat>"},
+                {type: "contextCompaction", id: "c"},
+            ] as ThreadItem[];
         });
         const snapshot = await readTranscriptText(client, thread, "transcriptTextSnapshot");
-        expect(snapshot?.messages).toEqual([{role: "user", text: "user text"}, {role: "assistant", text: "assistant text"}]);
+        expect(snapshot?.messages).toEqual([{role: "user", text: "user text"}, {role: "assistant", text: "assistant text in [a.txt](/repo/a.txt)\n"}]);
         expect(snapshot?.truncated).toBe(true);
     });
 

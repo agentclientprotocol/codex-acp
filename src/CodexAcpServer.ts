@@ -7,7 +7,7 @@ import {isRecord} from "./permissions/json";
 import {validateInitialConfigOptions} from "./SessionConfigOptions";
 import {PermissionLifecycleContext} from "./permissions/lifecycle";
 import {CodexElicitationHandler} from "./CodexElicitationHandler";
-import {renderFileCitations} from "./CodexFileCitations";
+import {renderAgentMessageText} from "./agent-message-text/AgentMessageText";
 import {type CodexAuthRequest, getCodexAuthMethods, getCodexAuthMethodsV2, isCodexAuthRequest} from "./CodexAuthMethod";
 import {clientSupportsUrlElicitation} from "./ElicitationCapabilities";
 import type {ProviderStartupConfig} from "./CodexConfigOverride";
@@ -5035,11 +5035,14 @@ export class CodexAcpServer {
             case "subAgentActivity":
                 return [renderer.render(SubagentActivityReporter.activity(item, "completed", "start"))];
             case "agentMessage": {
+                const text = renderAgentMessageText(item.text, sessionState.cwd);
+                // A message that was only a heartbeat block has nothing to show.
+                if (text.length === 0) return [];
                 const meta = createMessagePhaseMeta(item.phase, sessionState.clientCapabilities.airClient);
                 return [{
                     sessionUpdate: "agent_message_chunk",
                     messageId: item.id,
-                    content: { type: "text", text: renderFileCitations(item.text, sessionState.cwd) },
+                    content: { type: "text", text },
                     ...(meta ? { _meta: meta } : {}),
                 }];
             }

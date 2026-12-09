@@ -1,5 +1,5 @@
 import {describe, expect, it} from "vitest";
-import {FileCitationStream, renderFileCitations} from "../CodexFileCitations";
+import {FileCitationStream, renderFileCitations} from "../agent-message-text/CodexFileCitations";
 
 const cwd = "/repo";
 
