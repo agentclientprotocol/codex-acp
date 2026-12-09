@@ -41,7 +41,7 @@ import {commandUsesTerminal} from "./tool-calls/reporters/CommandReporter";
 import {CompactionReporter} from "./tool-calls/reporters/CompactionReporter";
 import {DynamicToolReporter} from "./tool-calls/reporters/DynamicToolReporter";
 import {FileChangeReporter} from "./tool-calls/reporters/FileChangeReporter";
-import {FileCitationStream, renderFileCitations} from "./CodexFileCitations";
+import {AgentMessageTextStream, renderAgentMessageText} from "./AgentMessageText";
 import {CodexItemStreamState} from "./CodexItemStreamState";
 import {PLAIN_TOOL_CALL_ITEM_TYPES} from "./CodexSessionToolCalls";
 import {ImageGenerationReporter} from "./tool-calls/reporters/ImageGenerationReporter";
@@ -884,24 +884,25 @@ export class CodexEventHandler {
 
     private async createTextEvent(event: AgentMessageDeltaNotification): Promise<UpdateSessionEvent | null> {
         const streams = this.streamsFor(event.threadId);
-        let citations = streams.agentMessageCitations.get(event.itemId);
-        if (citations === undefined) {
-            citations = new FileCitationStream();
-            streams.agentMessageCitations.set(event.itemId, citations);
+        let stream = streams.agentMessageTexts.get(event.itemId);
+        if (stream === undefined) {
+            stream = new AgentMessageTextStream();
+            streams.agentMessageTexts.set(event.itemId, stream);
         }
-        const text = citations.push(event.delta, this.workingDirectory(event.threadId));
+        const text = stream.push(event.delta, this.workingDirectory(event.threadId));
         return this.createAgentMessageText(text, event.itemId, event.threadId);
     }
 
     /**
-     * Sends the text a file citation held back, once the message is complete. A message that
+     * Sends the text that streaming held back, once the message is complete. A message that
      * arrives whole, without deltas (an async question, for one), is sent in full.
      */
     private flushAgentMessageText(item: ThreadItem & { type: "agentMessage" }, threadId: string): UpdateSessionEvent | null {
         const streams = this.streamsFor(threadId);
-        const citations = streams.agentMessageCitations.get(item.id);
-        streams.agentMessageCitations.delete(item.id);
-        const text = citations ? citations.flush() : renderFileCitations(item.text, this.workingDirectory(threadId));
+        const stream = streams.agentMessageTexts.get(item.id);
+        streams.agentMessageTexts.delete(item.id);
+        const cwd = this.workingDirectory(threadId);
+        const text = stream ? stream.flush(cwd) : renderAgentMessageText(item.text, cwd);
         return this.createAgentMessageText(text, item.id, threadId);
     }
 

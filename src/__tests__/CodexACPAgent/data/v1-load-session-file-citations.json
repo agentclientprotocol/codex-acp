@@ -6,5 +6,13 @@
       "type": "text",
       "text": "The limit is 12.\n\n[policy.txt](/workspace/policy.txt)"
     }
+  },
+  {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "monitor-reply",
+    "content": {
+      "type": "text",
+      "text": "Nothing new.\n\n"
+    }
   }
 ]

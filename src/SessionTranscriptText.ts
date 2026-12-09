@@ -1,6 +1,7 @@
 import path from "node:path";
 import {createZstdDecompress} from "node:zlib";
 import {openRollout} from "./CodexRollout";
+import {stripHeartbeatBlock} from "./CodexHeartbeat";
 import {recordOrNull} from "./permissions/json";
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
 import {type CodexAppServerClient, HistoryReadTimeoutError} from "./CodexAppServerClient";
@@ -82,7 +83,7 @@ async function readMessages(client: CodexAppServerClient, thread: Thread, initia
         if (item.type === "userMessage") {
             message = {role: "user", text: item.content.filter(part => part.type === "text").map(part => part.text).join("\n")};
         } else if (item.type === "agentMessage") {
-            message = {role: "assistant", text: item.text};
+            message = {role: "assistant", text: stripHeartbeatBlock(item.text)};
         } else {
             if (item.type === "contextCompaction") truncated = true;
             return true;

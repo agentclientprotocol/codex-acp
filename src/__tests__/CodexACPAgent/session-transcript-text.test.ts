@@ -41,7 +41,7 @@ describe("stored transcript text", () => {
         expect(pages).not.toHaveBeenCalled();
     });
 
-    it("projects paginated user and assistant text while excluding tools and reasoning", async () => {
+    it("projects paginated user and assistant text while excluding tools, reasoning, and heartbeat blocks", async () => {
         const {client, thread} = await stored();
         vi.spyOn(client, "threadItemPages").mockImplementation(async function* () {
             yield [
@@ -49,10 +49,14 @@ describe("stored transcript text", () => {
                 {type: "reasoning", id: "r", summary: ["private reasoning"], content: []},
                 {type: "commandExecution", id: "t", command: "private command", aggregatedOutput: "private output"},
             ] as ThreadItem[];
-            yield [{type: "agentMessage", id: "a", text: "assistant text"}, {type: "contextCompaction", id: "c"}] as ThreadItem[];
+            yield [
+                {type: "agentMessage", id: "a", text: "assistant text\n<heartbeat><automation_id>m</automation_id><decision>NOTIFY</decision><message>hidden</message></heartbeat>"},
+                {type: "agentMessage", id: "h", text: "<heartbeat><automation_id>m</automation_id><decision>DONT_NOTIFY</decision></heartbeat>"},
+                {type: "contextCompaction", id: "c"},
+            ] as ThreadItem[];
         });
         const snapshot = await readTranscriptText(client, thread, "transcriptTextSnapshot");
-        expect(snapshot?.messages).toEqual([{role: "user", text: "user text"}, {role: "assistant", text: "assistant text"}]);
+        expect(snapshot?.messages).toEqual([{role: "user", text: "user text"}, {role: "assistant", text: "assistant text\n"}]);
         expect(snapshot?.truncated).toBe(true);
     });
 

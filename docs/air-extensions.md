@@ -1364,6 +1364,7 @@ Ordinary list and batch requests contain no transcript text.
 The adapter reads paginated items through the app-server. Legacy history uses a bounded full-history read.
 Archived and old sessions remain eligible, including compressed rollouts.
 The projection excludes tools, reasoning, and non-text input.
+Assistant text omits the `<heartbeat>` block that a Codex App automation adds at the end of its answer, as the chat does.
 The current app-server exposes compaction markers without summary text.
 Such a marker preserves available matches and sets `truncated: true`; it creates no synthetic summary.
 A response beyond the projection budget also preserves complete messages and sets `truncated: true`.
