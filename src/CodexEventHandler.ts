@@ -808,6 +808,7 @@ export class CodexEventHandler {
             case "thread/prediction/updated":
             case "thread/deleted":
             case "thread/search/partial": // ACP does not request streaming thread search.
+            case "thread/sample/textDelta": // Prompt suggestions use the completed sample response.
             case "thread/reverted":
             case "thread/queue/changed":
             case "project/changed":
