@@ -99,11 +99,20 @@ export function subtractTokenCounts(a: TokenCount, b: TokenCount): TokenCount {
 /** Recognizes new requests, repeated totals and inherited history for one thread. */
 export class ThreadTokenUsage {
     private modelOutputSeen = false;
-    /** The request usage accepted so far, excluding repeated totals and inherited history. */
-    summedLast: TokenCount = ZERO_TOKEN_COUNT;
-    totalWentBack = false;
+    private countedLast: TokenCount = ZERO_TOKEN_COUNT;
+    private wentBack = false;
 
     constructor(private previousTotal: TokenCount | null) {}
+
+    /** The request usage accepted so far, excluding repeated totals and inherited history. */
+    get summedLast(): TokenCount {
+        return this.countedLast;
+    }
+
+    /** Whether a total was lower than the total before it. */
+    get totalWentBack(): boolean {
+        return this.wentBack;
+    }
 
     observeModelOutput(): void {
         this.modelOutputSeen = true;
@@ -115,9 +124,9 @@ export class ThreadTokenUsage {
         this.previousTotal = total;
         if (previous === null && !this.modelOutputSeen) return "history";
         if (previous !== null && TOKEN_COUNT_FIELDS.some(field => total[field] < previous[field])) {
-            this.totalWentBack = true;
+            this.wentBack = true;
         }
-        this.summedLast = addTokenCounts(this.summedLast, last);
+        this.countedLast = addTokenCounts(this.countedLast, last);
         return "counted";
     }
 }
@@ -167,7 +176,7 @@ export class PromptTokenUsage {
         const latest = this.latestTotal;
         if (latest === null) return null;
         if (start !== null && !this.threadUsage.totalWentBack) {
-            return combine(latest, start, (x, y) => x - y);
+            return subtractTokenCounts(latest, start);
         }
         return this.threadUsage.summedLast;
     }

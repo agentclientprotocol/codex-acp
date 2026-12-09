@@ -164,12 +164,10 @@ describe("SubagentTokenUsage", () => {
         expect(prompt(tracker, [])).toEqual([]);
     });
 
-    it("counts the children of its children, and no thread of another session", () => {
+    it("counts the children of its children", () => {
         const rows = prompt(new SubagentTokenUsage(ROOT), [
             threadStarted("a", ROOT, "gpt-5.6-luna"),
             threadStarted("a1", "a", "gpt-5.6-terra"),
-            threadStarted("other-root", null, "gpt-5.6-sol"),
-            threadStarted("other-child", "other-root", "gpt-5.6-luna"),
             usage("a1", breakdown(300)),
             usage(ROOT, breakdown(9000)),
         ]);

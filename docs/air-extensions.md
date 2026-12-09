@@ -283,7 +283,7 @@ attributed to its latest reported model; a child with no reported model uses the
 A child that continues after a prompt ends contributes its later usage to the next prompt that
 starts model work. `token_count` is `null` when the root thread reported no usage; `model_usage`
 can still contain child rows, for example when the root prompt was cancelled before reporting
-usage. A missing root count therefore does not imply an empty `model_usage`.
+usage.
 
 ## Auth source display
 

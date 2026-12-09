@@ -33,6 +33,9 @@ type ChildThread = {
  *
  * Codex 0.165 sends no `thread/started` for a subagent: the tracker then learns the child from its `subAgentActivity`
  * item and its own notifications, with an unknown start, so the usage of a child counts from its first model output.
+ *
+ * The tracker counts every thread it receives except the root. The session subscription delivers only the threads
+ * of this tree.
  */
 export class SubagentTokenUsage {
     private readonly threads = new Map<string, ChildThread>();
@@ -44,7 +47,8 @@ export class SubagentTokenUsage {
             case "thread/started": {
                 const thread = notification.params.thread;
                 const parent = thread.parentThreadId;
-                // Every session gets every thread start, so only the children of this root count.
+                // Every session gets every thread start, so this keeps the starts of other sessions out of the map.
+                // A start that arrives before the tracker knows the parent is dropped: that child has an unknown start.
                 if (thread.id === this.rootThreadId || parent === null
                     || (parent !== this.rootThreadId && !this.threads.has(parent))) return;
                 // A new thread starts at zero, while a forked one starts from the usage of its history.
