@@ -281,6 +281,29 @@ describe("Gateway model discovery (providers/set)", () => {
         expect(replacement.getCodexAppServerClient().threadResume).toHaveBeenCalledTimes(2);
     });
 
+    it("gives a session that is being opened the models of a new model list revision", async () => {
+        const modelList = (revision: number, ...ids: string[]) =>
+            modelListListing(revision, ids.map(id => ({id, x_air: xAir(id)})));
+        fetchMock.mockResolvedValueOnce(modelList(1, "gpt-5.5", "gpt-5.4"));
+        const fixture = createFixture();
+        const agent = fixture.getCodexAcpAgent();
+        await agent.initialize({protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: AIR_CLIENT});
+        await agent.setProvider(withRevision(1));
+        // The open has read the models of revision 1 and waits for the account.
+        const account = deferred<{account: null, userId: null, requiresOpenaiAuth: boolean}>();
+        const getAccount = vi.spyOn(fixture.getCodexAcpClient(), "getAccount").mockReturnValueOnce(account.promise);
+        const opening = openSession(fixture, "gpt-5.5");
+        await vi.waitFor(() => expect(getAccount).toHaveBeenCalled());
+
+        fetchMock.mockResolvedValueOnce(modelList(2, "gpt-5.4"));
+        await agent.setProvider(withRevision(2));
+        account.resolve({account: null, userId: null, requiresOpenaiAuth: false});
+        const response = await opening;
+
+        expect(modelOptionValues(response)).toEqual(["gpt-5.4"]);
+        expect(agent.getSessionState(response.sessionId).currentModelId).toBe("gpt-5.4[medium]");
+    });
+
     it("narrows the models to the listed ones, ignoring case and date suffixes, with one default", async () => {
         fetchMock.mockResolvedValue(listing(["GPT-5.4-2026-03-05", "gpt-5.4-mini-20260305", "unknown-model"]));
         const fixture = createFixture();

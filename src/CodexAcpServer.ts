@@ -653,6 +653,8 @@ export class CodexAcpServer {
     private providerUpdate: Promise<void> | null = null;
     /** The last provider update failed, so the app-server may not run the routing of the agent. */
     private providerUpdateFailed = false;
+    /** Counts the in-place model updates. A session that was being opened during one takes the new models. */
+    private modelListUpdates = 0;
     /**
      * Numbers `providers/set` and `providers/disable` requests in arrival order. A listing finishing after a newer
      * request was applied is dropped; a newer request that failed drops nothing.
@@ -1471,6 +1473,7 @@ export class CodexAcpServer {
         // The app-server that loads the thread, read in the closure that loads it. A crash after the load makes the
         // session stale, see AppServerRecovery.
         let openGeneration = this.recovery?.generation ?? 0;
+        let modelListUpdates = this.modelListUpdates;
         // Registered before `thread/resume` is even sent, so a goal turn Codex auto-starts on the
         // resumed thread can't slip in before a handler exists; see `startCodexTurnTracker`.
         let settleTrackerReady: ((state: SessionState | null) => void) | null = null;
@@ -1485,6 +1488,7 @@ export class CodexAcpServer {
                 if (pendingResume) await pendingResume;
                 sessionMetadata = await this.runWithProcessCheck(() => {
                     openGeneration = this.recovery?.generation ?? 0;
+                    modelListUpdates = this.modelListUpdates;
                     mcpServerStartupVersion = readMcpServerStartupVersion();
                     return this.codexAcpClient.resumeSession(resumeRequest, () => {
                         resumeSubscribed = true;
@@ -1506,6 +1510,7 @@ export class CodexAcpServer {
             logger.log(`Fork existing session: ${forkRequest.sessionId}...`);
             sessionMetadata = await this.runWithProcessCheck(() => {
                 openGeneration = this.recovery?.generation ?? 0;
+                modelListUpdates = this.modelListUpdates;
                 mcpServerStartupVersion = readMcpServerStartupVersion();
                 return this.codexAcpClient.forkSession(
                     forkRequest,
@@ -1521,6 +1526,7 @@ export class CodexAcpServer {
             logger.log(`Create new session...`);
             sessionMetadata = await this.runWithProcessCheck(() => {
                 openGeneration = this.recovery?.generation ?? 0;
+                modelListUpdates = this.modelListUpdates;
                 mcpServerStartupVersion = readMcpServerStartupVersion();
                 return this.codexAcpClient.newSession(request as WithAcpMcpServers<acp.NewSessionRequest>);
             });
@@ -1594,6 +1600,7 @@ export class CodexAcpServer {
         }
         resumeSubscribed = false;
 
+        await this.takeModelsAfterOpen(sessionState, modelListUpdates);
         if (request.configOptions?.length) await this.applyInitialConfigOptions(sessionState, request.configOptions);
 
         const canPublishSessionUpdates = operation !== "fork";
@@ -3703,6 +3710,7 @@ export class CodexAcpServer {
      * whose options change. A new model list with the same catalog needs no app-server restart; see `setProvider`.
      */
     private async refreshSessionModels(): Promise<void> {
+        this.modelListUpdates++;
         if (this.sessions.size === 0) return;
         const appServer = this.ensureAppServer();
         if (appServer) await appServer;
@@ -3719,15 +3727,37 @@ export class CodexAcpServer {
      * session keeps its model when it can, the way a resumed thread keeps its own; see `createModelId`.
      */
     private async applySessionModels(sessionState: SessionState, client: CodexAcpClient, models: Model[]): Promise<void> {
-        await this.updateSessionConfig(sessionState, () => {
-            const {model, effort} = ModelId.fromString(sessionState.currentModelId);
-            sessionState.availableModels = models;
-            sessionState.currentModelId = client.createModelId(models, model, effort as ReasoningEffort).toString();
-            const currentModel = this.findCurrentModel(models, sessionState.currentModelId);
-            sessionState.supportedReasoningEfforts = currentModel?.supportedReasoningEfforts ?? [];
-            sessionState.supportedInputModalities = currentModel?.inputModalities ?? ["text", "image"];
-            sessionState.currentModelSupportsFast = modelSupportsFast(currentModel);
-        });
+        await this.updateSessionConfig(sessionState, () => this.setSessionModels(sessionState, client, models));
+    }
+
+    private setSessionModels(sessionState: SessionState, client: CodexAcpClient, models: Model[]): void {
+        const {model, effort} = ModelId.fromString(sessionState.currentModelId);
+        sessionState.availableModels = models;
+        sessionState.currentModelId = client.createModelId(models, model, effort as ReasoningEffort).toString();
+        const currentModel = this.findCurrentModel(models, sessionState.currentModelId);
+        sessionState.supportedReasoningEfforts = currentModel?.supportedReasoningEfforts ?? [];
+        sessionState.supportedInputModalities = currentModel?.inputModalities ?? ["text", "image"];
+        sessionState.currentModelSupportsFast = modelSupportsFast(currentModel);
+    }
+
+    /**
+     * Gives a session the current models when an in-place model update ran while the session was being opened: the
+     * update did not see the session yet. `modelListUpdates` is the count from before the open read its models. The
+     * response of the open has the models, so no `config_option_update` goes out. The open is done already, so on a
+     * failed read the session keeps the models that it was opened with.
+     */
+    private async takeModelsAfterOpen(sessionState: SessionState, modelListUpdates: number): Promise<void> {
+        if (this.modelListUpdates === modelListUpdates) return;
+        const client = this.codexAcpClient;
+        try {
+            const models = await this.runWithProcessCheck(() => client.fetchAvailableModels(), client);
+            this.setSessionModels(sessionState, client, models);
+        } catch (error) {
+            logger.log("[WARN] A session opened during a model list update keeps the models of its open", {
+                sessionId: sessionState.sessionId,
+                error: error instanceof Error ? error.message : String(error),
+            });
+        }
     }
 
     private applyModelAndEffort(sessionState: SessionOptionState, model: Model, effort: ReasoningEffort): void {
@@ -4411,12 +4441,14 @@ export class CodexAcpServer {
         // The app-server that loads the thread, read in the closure that loads it. A crash after the load makes the
         // session stale, see AppServerRecovery.
         let openGeneration = this.recovery?.generation ?? 0;
+        let modelListUpdates = this.modelListUpdates;
         try {
             try {
                 const pendingResume = this.recovery?.settleResume(request.sessionId);
                 if (pendingResume) await pendingResume;
                 sessionMetadata = await this.runWithProcessCheck(() => {
                     openGeneration = this.recovery?.generation ?? 0;
+                    modelListUpdates = this.modelListUpdates;
                     mcpServerStartupVersion = readMcpServerStartupVersion();
                     return this.codexAcpClient.loadSession(request, () => {
                         subscribed = true;
@@ -4503,6 +4535,7 @@ export class CodexAcpServer {
         }
         subscribed = false;
 
+        await this.takeModelsAfterOpen(sessionState, modelListUpdates);
         if (request.configOptions?.length) await this.applyInitialConfigOptions(sessionState, request.configOptions, settleTrackerReady);
 
         if (requestedMcpServers.length > 0 && mcpServerStartupVersion !== null) {
