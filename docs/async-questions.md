@@ -11,7 +11,8 @@ the questions were accepted, and the turn goes on.
 - If the client supports form elicitation, the adapter also sends a session-scoped
   `elicitation/create` with one field per question. A question with options offers them, plus an
   own answer the way Plan mode questions do. Fields are optional, since each question can be
-  answered on its own. The request carries `_meta.codex.delivery: "async"`.
+  answered on its own. The request carries `_meta.codex.delivery: "async"` and
+  `_meta.codex.messageId`, the ID of the agent message that asked the questions.
 - The adapter does not wait for the elicitation. On ACP v2 it does not count as a user action, so
   the session state stays `running` while the form is open.
 

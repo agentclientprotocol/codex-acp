@@ -57,7 +57,8 @@
       "message": "Codex keeps working while you answer. Your answer continues the conversation.",
       "_meta": {
         "codex": {
-          "delivery": "async"
+          "delivery": "async",
+          "messageId": "call-question"
         }
       }
     }
