@@ -7,7 +7,7 @@ import {isRecord} from "./permissions/json";
 import {validateInitialConfigOptions} from "./SessionConfigOptions";
 import {PermissionLifecycleContext} from "./permissions/lifecycle";
 import {CodexElicitationHandler} from "./CodexElicitationHandler";
-import {renderAgentMessageText} from "./AgentMessageText";
+import {renderAgentMessageText} from "./agent-message-text/AgentMessageText";
 import {type CodexAuthRequest, getCodexAuthMethods, getCodexAuthMethodsV2, isCodexAuthRequest} from "./CodexAuthMethod";
 import {clientSupportsUrlElicitation} from "./ElicitationCapabilities";
 import type {ProviderStartupConfig} from "./CodexConfigOverride";

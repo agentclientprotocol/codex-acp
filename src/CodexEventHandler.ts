@@ -41,7 +41,7 @@ import {commandUsesTerminal} from "./tool-calls/reporters/CommandReporter";
 import {CompactionReporter} from "./tool-calls/reporters/CompactionReporter";
 import {DynamicToolReporter} from "./tool-calls/reporters/DynamicToolReporter";
 import {FileChangeReporter} from "./tool-calls/reporters/FileChangeReporter";
-import {AgentMessageTextStream, renderAgentMessageText} from "./AgentMessageText";
+import {AgentMessageTextStream, renderAgentMessageText} from "./agent-message-text/AgentMessageText";
 import {CodexItemStreamState} from "./CodexItemStreamState";
 import {PLAIN_TOOL_CALL_ITEM_TYPES} from "./CodexSessionToolCalls";
 import {ImageGenerationReporter} from "./tool-calls/reporters/ImageGenerationReporter";

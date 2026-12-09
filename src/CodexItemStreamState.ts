@@ -1,4 +1,4 @@
-import {AgentMessageTextStream} from "./AgentMessageText";
+import {AgentMessageTextStream} from "./agent-message-text/AgentMessageText";
 import {CommandReporter} from "./tool-calls/reporters/CommandReporter";
 import {FuzzySearchReporter} from "./tool-calls/reporters/FuzzySearchReporter";
 import {GuardianReporter} from "./tool-calls/reporters/GuardianReporter";
