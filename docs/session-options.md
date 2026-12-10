@@ -59,4 +59,17 @@ An omitted, null, or empty `configOptions` list keeps the setup defaults. Restor
 - A malformed entry, a duplicate `configId`, or an unsupported v2 value type fails the setup request with `-32602`.
 - If the Codex process exits while applying initial values, setup returns the process error and the adapter releases the incomplete session's local state.
 
+## Speed
+
+The adapter lists the speeds that the Codex model catalog offers for the current model. The catalog is per account, so a speed that the plan does not include is not listed.
+
+| Option | Shown when the model offers | Turn `serviceTier` when on |
+| --- | --- | --- |
+| `fast-mode` | Fast (`priority`) | `fast` |
+| `ultrafast-mode` | `ultrafast` | `ultrafast` |
+
+Both options use category `speed` and the same type: a boolean for clients with boolean option support, otherwise a select with `off` and `on`. At most one is on. Turning one on turns the other off, and turning one off leaves the other as it is. With both off, the turn clears the thread's service tier.
+
+A selected speed stays selected while the current model does not offer it. Turns then clear the service tier until the user picks a model that offers it again. Without a selection, a session starts with the tier Codex reports for the thread or the configured `service_tier`. A preview ignores a configured Fast tier when `features.fast_mode = false`, and Ultrafast when `features.ultrafast_mode = false`.
+
 See the upstream [Session options RFD](https://agentclientprotocol.com/rfds/session-options).

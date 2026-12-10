@@ -65,7 +65,7 @@ Only these differences are allowed:
   the command as the title of a command approval, and `<server>: <tool>` as the title of an MCP tool call.
 - Feature changes for every client: the `/mcp` command has a new description and an input hint.
   The adapter advertises [`auth.status`](auth-status.md) and sends `auth/status_update` alongside the legacy `_auth/status_update`.
-  Session `configOptions` list model, reasoning effort, fast mode, permissions mode, and collaboration mode
+  Session `configOptions` list model, reasoning effort, Fast mode, Ultrafast mode, permissions mode, and collaboration mode
   in that order, omitting unavailable options.
   The first recorded text prompt starts automatic naming during the turn. Its text supplies the fallback title if generation or saving fails.
 - The client gets no AIR-only key.

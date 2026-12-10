@@ -24,7 +24,7 @@ import type {
     ReasoningEffort,
     ServerNotification
 } from "./app-server";
-import type {ServiceTier} from "./app-server/ServiceTier";
+import type {SpeedTier} from "./FastModeConfig";
 import type {JsonValue} from "./app-server/serde_json/JsonValue";
 import {ModelId} from "./ModelId";
 import {AgentMode, type ModeRequirements} from "./AgentMode";
@@ -1036,7 +1036,7 @@ export class CodexAcpClient {
         ]);
         const configured = (key: string) => readOption(config =>
             typeof config[key] === "string" ? config[key] : undefined) ?? null;
-        const fastMode = readOption(config => recordOrNull(config["features"])?.["fast_mode"]);
+        const feature = (key: string) => readOption(config => recordOrNull(config["features"])?.[key]);
         const models = this.filterAvailableModels(catalog);
         // A subscribed or running thread keeps its model on resume. A cold resume uses workspace
         // defaults because getResumeModelProvider always supplies an explicit provider override.
@@ -1064,7 +1064,8 @@ export class CodexAcpClient {
             ...permissions,
             ...(restored ?? {
                 collaborationMode: saved?.collaborationMode ?? "default",
-                currentServiceTier: fastMode === false ? null : tier,
+                // Codex gates Ultrafast and the other speeds with separate features.
+                currentServiceTier: feature(tier === "ultrafast" ? "ultrafast_mode" : "fast_mode") === false ? null : tier,
                 activePermissionProfileId: useSavedProfile ? savedProfile : defaultPermissionProfileId,
             }),
         };
@@ -1668,7 +1669,7 @@ export class CodexAcpClient {
         request: acp.PromptRequest,
         agentMode: AgentMode,
         modelId: ModelId,
-        serviceTier: ServiceTier | null,
+        serviceTier: SpeedTier | null,
         disableSummary: boolean,
         cwd: string,
         additionalDirectories: string[],

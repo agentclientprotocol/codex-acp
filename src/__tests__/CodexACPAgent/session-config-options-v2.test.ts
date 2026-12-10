@@ -29,7 +29,7 @@ function createSessionState() {
         currentModelId: "fast-model[medium]",
         availableModels: [fast, slow],
         supportedReasoningEfforts: [lowEffort, mediumEffort],
-        currentModelSupportsFast: true,
+        currentModelSpeedTiers: {fast: true, ultrafast: null},
     });
 }
 
@@ -147,7 +147,7 @@ describe('Session config options over ACP v2', () => {
             value: AgentMode.ReadOnly.id,
         });
 
-        expect(sessionState.fastModeEnabled).toBe(true);
+        expect(sessionState.speedTier).toBe("fast");
         expect(sessionState.agentMode).toBe(AgentMode.ReadOnly);
         await expect(dump({fastModeResponse, modeResponse}))
             .toMatchFileSnapshot('data/session-config-options-v2-set.json');
@@ -192,7 +192,7 @@ describe('Session config options over ACP v2', () => {
             ...params,
         })).rejects.toMatchObject({code: -32602});
         expect(sessionState.agentMode).toBe(AgentMode.DEFAULT_AGENT_MODE);
-        expect(sessionState.fastModeEnabled).toBe(false);
+        expect(sessionState.speedTier).toBeNull();
     });
 
     it('does not register session/set_mode on v2', async () => {

@@ -15,6 +15,10 @@ const models = [
         {reasoningEffort: "medium", description: "Balanced"},
         {reasoningEffort: "high", description: "Thorough"},
     ]}),
+    createTestModel({id: "ultra", isDefault: false, serviceTiers: [
+        {id: "priority", name: "Fast", description: "Faster responses"},
+        {id: "ultrafast", name: "Ultrafast", description: "The fastest available responses for latency-sensitive work."},
+    ]}),
 ];
 
 describe.each([1, 2] as const)("ACP v%s session options", version => {
@@ -145,21 +149,24 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         expect((await h.request("session/options", {cwd, sessionId})).configOptions).toEqual(restored.configOptions);
     });
 
-    it("retains the selected speed across a resume while the model hides it", async () => {
+    it.each([
+        {model: "advanced", speed: "fast-mode"},
+        {model: "ultra", speed: "ultrafast-mode"},
+    ])("retains the selected $speed across a resume while the model hides it", async ({model, speed}) => {
         await connect();
         const enabled = version === 1 ? "on" : true;
         await h.request("session/new", {
-            cwd, mcpServers: [], configOptions: [idValue("model", "advanced"), version === 1
-                ? idValue("fast-mode", "on") : {configId: "fast-mode", type: "boolean", value: true}],
+            cwd, mcpServers: [], configOptions: [idValue("model", model), version === 1
+                ? idValue(speed, "on") : {configId: speed, type: "boolean", value: true}],
         });
         const setModel = (model: string) => h.request("session/set_config_option", {sessionId, ...idValue("model", model)});
         await setModel("default");
         const resumed = await h.request("session/resume", {cwd, sessionId, mcpServers: []});
-        expect(resumed.configOptions).not.toContainEqual(expect.objectContaining({[idKey]: "fast-mode"}));
-        const switched = await setModel("advanced");
-        const fast = expect.objectContaining({[idKey]: "fast-mode", currentValue: enabled});
-        expect(switched.configOptions).toContainEqual(fast);
-        expect((await h.request("session/resume", {cwd, sessionId, mcpServers: []})).configOptions).toContainEqual(fast);
+        expect(resumed.configOptions).not.toContainEqual(expect.objectContaining({[idKey]: speed}));
+        const switched = await setModel(model);
+        const selected = expect.objectContaining({[idKey]: speed, currentValue: enabled});
+        expect(switched.configOptions).toContainEqual(selected);
+        expect((await h.request("session/resume", {cwd, sessionId, mcpServers: []})).configOptions).toContainEqual(selected);
     });
 
     it("resolves workspace settings and returns boolean options to a capable client", async () => {
@@ -189,6 +196,39 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         h.setCodexResponse("config/read", async () => ({config: {...config, features: {fast_mode: false}}}));
         const standard = await h.request("session/options", {cwd: project});
         expect(standard.configOptions).toContainEqual(expect.objectContaining({[idKey]: "fast-mode", currentValue: false}));
+    });
+
+    it("offers Ultrafast next to Fast and keeps only one of them on", async () => {
+        await connect({v1ClientCapabilities: {session: {configOptions: {boolean: {}}}}});
+        const toggle = (configId: string, value: boolean) => ({configId, type: "boolean", value});
+        const speed = (fast: boolean, ultrafast: boolean) => expect.arrayContaining([
+            expect.objectContaining({[idKey]: "fast-mode", type: "boolean", currentValue: fast}),
+            expect.objectContaining({
+                [idKey]: "ultrafast-mode", type: "boolean", currentValue: ultrafast, category: "speed",
+                name: "Ultrafast mode", description: "The fastest available responses for latency-sensitive work.",
+            }),
+        ]);
+        const config = {model: "ultra", service_tier: "ultrafast"};
+        h.setCodexResponse("config/read", async () => ({config}));
+        expect((await h.request("session/options", {cwd})).configOptions).toEqual(speed(false, true));
+        h.setCodexResponse("config/read", async () => ({config: {...config, features: {ultrafast_mode: false}}}));
+        expect((await h.request("session/options", {cwd})).configOptions).toEqual(speed(false, false));
+
+        const created = await h.request("session/new", {
+            cwd, mcpServers: [], configOptions: [
+                idValue("model", "ultra"), toggle("ultrafast-mode", true), toggle("fast-mode", false),
+            ],
+        });
+        expect(created.configOptions).toEqual(speed(false, true));
+        const set = (configId: string, value: boolean) =>
+            h.request("session/set_config_option", {sessionId, ...toggle(configId, value)});
+        expect((await set("fast-mode", true)).configOptions).toEqual(speed(true, false));
+        expect((await set("ultrafast-mode", true)).configOptions).toEqual(speed(false, true));
+        expect((await set("ultrafast-mode", false)).configOptions).toEqual(speed(false, false));
+
+        const fastOnly = await h.request("session/set_config_option", {sessionId, ...idValue("model", "advanced")});
+        expect(fastOnly.configOptions).toContainEqual(expect.objectContaining({[idKey]: "fast-mode"}));
+        expect(fastOnly.configOptions).not.toContainEqual(expect.objectContaining({[idKey]: "ultrafast-mode"}));
     });
 
     it("previews the unnamed mode selected by a sandbox override over a configured permission profile", async () => {
