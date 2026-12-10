@@ -188,6 +188,12 @@ describe('Token Usage Events', () => {
     });
 
     describe('PromptResponse usage of the whole turn', () => {
+        /** The tokens of the model request in each usage_update, or undefined for an update without one. */
+        const requestTokens = () => mockFixture.getAcpConnectionEvents([])
+            .map(event => event.args[0]?.update)
+            .filter(update => update?.sessionUpdate === 'usage_update')
+            .map(update => update._meta?.quota.token_count.totalTokens);
+
         function setupPrompts(
             turns: ServerNotification[][],
             state: Partial<SessionState> = {},
@@ -347,6 +353,7 @@ describe('Token Usage Events', () => {
             expect(response.usage?.totalTokens).toBe(3000);
             expect(response.usage?.inputTokens).toBe(700);
             expect(response.usage?.cachedReadTokens).toBe(2000);
+            expect(requestTokens()).toEqual([undefined, 3000]);
         });
 
         it('does not count a history of one request that Codex sends again when the turn starts', async () => {
@@ -427,6 +434,7 @@ describe('Token Usage Events', () => {
             const response = await prompt();
 
             expect(response.usage?.totalTokens).toBe(2500);
+            expect(requestTokens()).toEqual([1000, 1500, undefined]);
         });
 
         it('does not report the usage of the previous prompt for a prompt without a turn', async () => {
@@ -725,10 +733,15 @@ describe('Token Usage Events', () => {
 
             const usageUpdates = mockFixture.getAcpConnectionEvents([])
                 .filter(event => event.method === 'sessionUpdate' && event.args[0].update.sessionUpdate === 'usage_update')
-                .map(event => ({ sessionId: event.args[0].sessionId, used: event.args[0].update.used, size: event.args[0].update.size }));
+                .map(event => ({
+                    sessionId: event.args[0].sessionId,
+                    used: event.args[0].update.used,
+                    size: event.args[0].update.size,
+                    request: event.args[0].update._meta?.quota.token_count.totalTokens,
+                }));
             expect(usageUpdates).toEqual([
-                { sessionId, used: 1000, size: 128000 },
-                { sessionId: childThreadId, used: 50000, size: 200000 },
+                { sessionId, used: 1000, size: 128000, request: 1000 },
+                { sessionId: childThreadId, used: 50000, size: 200000, request: undefined },
             ]);
             expect(sessionState.lastTokenUsage?.totalTokens).toBe(1000);
             expect(sessionState.totalTokenUsage?.totalTokens).toBe(1000);

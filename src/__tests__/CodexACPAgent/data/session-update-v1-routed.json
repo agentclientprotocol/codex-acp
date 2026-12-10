@@ -16,6 +16,12 @@
         "amount": 0.25,
         "currency": "USD"
       },
+      "_meta": {
+        "quota": {
+          "token_count": null,
+          "model_usage": []
+        }
+      },
       "sessionUpdate": "usage_update"
     }
   }

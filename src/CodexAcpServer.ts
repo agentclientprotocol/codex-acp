@@ -122,7 +122,7 @@ import {PromptTokenUsage, toPromptUsage, ZERO_TOKEN_COUNT} from "./TokenCount";
 import {CodexCommands, type PromptKind} from "./CodexCommands";
 import {SteeringQueue} from "./SteeringQueue";
 import type {TurnStartReservation} from "./TurnStartReservation";
-import type {QuotaMeta} from "./QuotaMeta";
+import {type QuotaMeta, quotaMeta} from "./QuotaMeta";
 import {logger} from "./Logger";
 import {modelListCatalog, readBundledModelCatalog, writeModelCatalog} from "./ModelCatalog";
 import {settledWithin} from "./StdUtils";
@@ -6734,22 +6734,7 @@ export class CodexAcpServer {
 
     /** `_meta.quota`: the usage of the whole prompt, the same counts as {@link buildPromptUsage}. */
     private buildQuotaMeta(sessionState: SessionState): { quota: QuotaMeta } {
-        const promptTokenUsage = sessionState.promptTokenUsage?.usage() ?? null;
-
-        // Remove the "[reasoning-level]" suffix from currentModelId if present
-        const modelName = sessionState.currentModelId.replace(/\[.*?]$/, '');
-
-        // FIXME: currently all tokens are reported for the current model
-        const modelUsage = (promptTokenUsage != null)
-            ? [{ model: modelName, token_count: promptTokenUsage }]
-            : [];
-
-        return {
-            quota: {
-                token_count: promptTokenUsage,
-                model_usage: modelUsage
-            }
-        };
+        return quotaMeta(sessionState.currentModelId, sessionState.promptTokenUsage?.usage() ?? null);
     }
 
     private beginPromptTokenUsage(sessionState: SessionState): void {

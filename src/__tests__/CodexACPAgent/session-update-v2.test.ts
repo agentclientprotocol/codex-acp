@@ -15,6 +15,7 @@ const usageUpdate: acp.SessionUpdate = {
     used: 1200,
     size: 200000,
     cost: {amount: 0.25, currency: "USD"},
+    _meta: {quota: {token_count: null, model_usage: []}},
 };
 
 const sessionInfoUpdate: acp.SessionUpdate = {

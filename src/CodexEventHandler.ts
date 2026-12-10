@@ -34,7 +34,8 @@ import type {
     TurnPlanUpdatedNotification,
     WarningNotification
 } from "./app-server/v2";
-import {toTokenCount} from "./TokenCount";
+import {quotaMeta} from "./QuotaMeta";
+import {type TokenCount, toTokenCount} from "./TokenCount";
 import { stripShellPrefix } from "./CommandUtils";
 import {AcpToolCallRenderer} from "./tool-calls/AcpToolCallRenderer";
 import {commandUsesTerminal} from "./tool-calls/reporters/CommandReporter";
@@ -1426,18 +1427,21 @@ export class CodexEventHandler {
         return data;
     }
 
-    private handleTokenUsageUpdated(params: ThreadTokenUsageUpdatedNotification): void {
-        this.sessionState.lastTokenUsage = toTokenCount(params.tokenUsage.last);
+    /** @returns the usage of the model request that the update reports, or null when it is not a request of the prompt. */
+    private handleTokenUsageUpdated(params: ThreadTokenUsageUpdatedNotification): TokenCount | null {
+        const last = toTokenCount(params.tokenUsage.last);
+        this.sessionState.lastTokenUsage = last;
         this.sessionState.totalTokenUsage = toTokenCount(params.tokenUsage.total);
-        this.sessionState.promptTokenUsage?.observe(this.sessionState.totalTokenUsage, this.sessionState.lastTokenUsage);
         this.sessionState.modelContextWindow = params.tokenUsage.modelContextWindow;
+        return this.sessionState.promptTokenUsage?.observe(this.sessionState.totalTokenUsage, last) ? last : null;
     }
 
     private createUsageUpdate(params: ThreadTokenUsageUpdatedNotification): UpdateSessionEvent | null {
         let used: number | undefined;
         let size: number | null;
+        let request: TokenCount | null = null;
         if (params.threadId === this.sessionState.sessionId) {
-            this.handleTokenUsageUpdated(params);
+            request = this.handleTokenUsageUpdated(params);
             used = this.sessionState.lastTokenUsage?.totalTokens;
             size = this.sessionState.modelContextWindow;
         } else if (this.subagents.isNativeSubagentThread(params.threadId)) {
@@ -1456,6 +1460,7 @@ export class CodexEventHandler {
             sessionUpdate: "usage_update",
             used,
             size,
+            ...(request === null ? {} : {_meta: quotaMeta(this.sessionState.currentModelId, request)}),
         };
     }
 
