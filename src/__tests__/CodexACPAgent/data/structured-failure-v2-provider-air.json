@@ -1,6 +1,6 @@
 {
   "error": {
-    "code": -32603,
+    "code": -32003,
     "message": "Try again later."
   },
   "stopReason": "error",

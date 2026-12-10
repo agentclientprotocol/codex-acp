@@ -1,6 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {RequestError, type SessionId, type SessionModeState} from "@agentclientprotocol/sdk/unstable";
 import {CodexEventHandler, type CompletedPlan, failureWasShownAsMessage, SessionFailureIds} from "./CodexEventHandler";
+import {AccountQuota, readAccountQuota} from "./AccountQuota";
 import {attachmentFileUri, desktopAttachmentHistory} from "./DesktopAttachmentHistory";
 import {CodexApprovalHandler} from "./permissions/CodexApprovalHandler";
 import {isRecord} from "./permissions/json";
@@ -583,6 +584,17 @@ export class CodexAcpServer {
     private get mcpServerSignIn() { return this.peer.mcpSignIn; }
     get protocolVersion(): 1 | 2 { return this.peer.v2 ? 2 : 1; }
     private initializeResponseDelivery: "direct" | "pending" | "written" = "direct";
+    private readonly accountQuota = new AccountQuota(
+        () => {
+            const client = this.codexAcpClient;
+            return this.runWithProcessCheck(() => readAccountQuota(client), client);
+        },
+        snapshot => {
+            void (this.peer.v2 ?? this.connection).notify(acp.methods.client.quota.statusUpdate, snapshot)
+                .catch(error => logger.log("Failed to send quota update", {error: String(error)}));
+        },
+        () => this.authObserver !== null && this.initializeResponseDelivery !== "pending",
+    );
     private readonly defaultAuthRequest: CodexAuthRequest | null;
     private readonly getExitCode: () => number | null;
     private readonly getRecentStderr: () => string;
@@ -745,6 +757,7 @@ export class CodexAcpServer {
             (operation) => this.runWithProcessCheck(operation),
             () => this.refreshAuthState(null),
             this.mcpServerSignIn,
+            () => this.accountQuota.refreshAndPublish(),
         );
     }
 
@@ -947,6 +960,7 @@ export class CodexAcpServer {
             this.currentAuthStatus = null;
             this.acpAuthStatus = {state: "unknown"};
             this.observeInitializeResponse();
+            this.accountQuota.reset();
         }
         const capabilities = params.clientCapabilities;
         this.initializeRequest = params;
@@ -988,6 +1002,7 @@ export class CodexAcpServer {
                     status: {},
                 },
                 providers: {},
+                quota: {},
                 loadSession: true,
                 promptCapabilities: {
                     embeddedContext: true,
@@ -1033,6 +1048,7 @@ export class CodexAcpServer {
                     },
                 },
                 providers: {},
+                quota: {},
                 session: {
                     prompt: {
                         embeddedContext: {},
@@ -1112,6 +1128,11 @@ export class CodexAcpServer {
     async listHooks(cwd: string): Promise<HooksListEntry> {
         await this.readyForSessionlessRequest();
         return await this.runWithProcessCheck(() => listCodexHooks(this.codexAcpClient.appServerClient, cwd));
+    }
+
+    async quotaStatus(afterWrite: (callback: (successful: boolean) => void) => void): Promise<acp.QuotaStatusResponse> {
+        await this.readyForSessionlessRequest();
+        return this.accountQuota.status(afterWrite);
     }
 
     /**
@@ -1860,6 +1881,7 @@ export class CodexAcpServer {
                         false,
                         clientSupportsCompaction(this.clientCapabilities),
                         clientSupportsNotices(this.clientCapabilities),
+                        this.accountQuota,
                     );
                 }
                 await this.trackCodexForegroundWork(sessionState, event);
@@ -3043,6 +3065,7 @@ export class CodexAcpServer {
                 return;
             }
             if (this.sessions.size === 0 && !this.providerStartupConfigChanged()) {
+                this.accountQuota.reset();
                 return;
             }
 
@@ -3339,12 +3362,13 @@ export class CodexAcpServer {
     private observeAppServer(client: CodexAcpClient): void {
         this.sessionIndex.observe(client);
         if (this.authObserver?.client === client) return;
+        if (this.authObserver) this.accountQuota.reset();
         this.authObserver?.stop();
         this.authStatusVersion++;
         const stop = client.appServerClient.onClientTransportEvent(event => {
-            if (event.eventType === "notification" && event.method === "account/updated") {
-                this.handleAccountUpdated(event.params);
-            }
+            if (event.eventType !== "notification" || client !== this.codexAcpClient) return;
+            if (event.method === "account/updated") this.handleAccountUpdated(event.params);
+            if (event.method === "account/rateLimits/updated") this.accountQuota.update(event.params.rateLimits);
         });
         this.authObserver = {client, stop};
     }
@@ -3371,6 +3395,7 @@ export class CodexAcpServer {
      * login case). Reuses the session refresh read; never adds a second one.
      */
     private async refreshAuthState(authProvider: string | null): Promise<void> {
+        this.accountQuota.reset();
         const refreshed = await this.refreshSessionsAuthState(authProvider);
         if (refreshed) return;
         try {
@@ -3387,6 +3412,7 @@ export class CodexAcpServer {
 
     afterInitializeResponse(): void {
         this.initializeResponseDelivery = "written";
+        this.accountQuota.publish();
         void this.publishAuthStatusRead();
     }
 
@@ -3477,6 +3503,7 @@ export class CodexAcpServer {
      * for logins and logouts happening outside this connection.
      */
     handleAccountUpdated(notification: AccountUpdatedNotification): void {
+        if (notification.reason !== "workspaceRoutingReady") this.accountQuota.reset();
         void this.applyAccountUpdated(notification);
     }
 
@@ -3849,7 +3876,7 @@ export class CodexAcpServer {
             if (error instanceof RequestError) throw error;
             if (insertion !== undefined) {
                 const failure = toV2Failure(error);
-                throw new RequestError(failure.code, failure.message);
+                throw new RequestError(failure.code, failure.message, failure.data);
             }
             logger.error(`Steering request for session ${params.sessionId} failed`, error);
             return {outcome: "failed"};
@@ -5871,7 +5898,7 @@ export class CodexAcpServer {
                         reject(requestCancelHandled || response.stopReason === "cancelled"
                             ? RequestError.requestCancelled(undefined, notInsertedMessage)
                             : failure !== null
-                                ? new RequestError(failure.code, failure.message)
+                                ? new RequestError(failure.code, failure.message, failure.data)
                                 : RequestError.internalError(undefined, notInsertedMessage));
                         // Codex dropped the steered input before the adopted turn ended: that
                         // turn's `running` still needs exactly one matching `idle`, and nothing
@@ -6076,6 +6103,7 @@ export class CodexAcpServer {
                 agentFileChangeReportRequest !== null,
                 clientSupportsCompaction(this.clientCapabilities),
                 clientSupportsNotices(this.clientCapabilities),
+                this.accountQuota,
             );
             eventHandler = promptEventHandler;
             const permissionLifecycle = this.permissionLifecycleContext(sessionState);
@@ -6509,7 +6537,7 @@ export class CodexAcpServer {
                 _meta: this.buildQuotaMeta(sessionState),
             };
         } catch (caught) {
-            const err = this.recovery?.mapError(caught, promptClient) ?? caught;
+            const err = this.accountQuota.requestFailure(this.recovery?.mapError(caught, promptClient) ?? caught, sessionState.currentModelId);
             logger.error(`Prompt for session ${params.sessionId} failed`, err);
             const lostAppServer = this.recovery !== null
                 && err instanceof RequestError
