@@ -1,4 +1,5 @@
 import type {SessionNotification} from "@agentclientprotocol/sdk/unstable";
+import type * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type {AsyncTaskUpdate} from "./async-tasks/AcpAsyncTasks";
 import type {StandardSubagentUpdate, SubagentSpawnedUpdate, SubagentStateUpdate} from "./subagents/AcpSubagents";
 
@@ -8,7 +9,11 @@ export type AcpSessionUpdate =
     | SubagentSpawnedUpdate
     | SubagentStateUpdate
     | StandardSubagentUpdate
-    | AsyncTaskUpdate;
+    | AsyncTaskUpdate
+    | AgentMessageUpdate;
+
+/** ACP v2 only: the update of a whole agent message or thought. */
+export type AgentMessageUpdate = Extract<acpV2.SessionUpdate, {sessionUpdate: "agent_message" | "agent_thought"}>;
 
 export type AcpSessionNotification = Omit<SessionNotification, "update"> & {
     update: AcpSessionUpdate;

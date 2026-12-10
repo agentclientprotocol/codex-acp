@@ -3,6 +3,7 @@ import type * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type {ServerNotification} from '../../app-server';
 import type {ThreadItem} from '../../app-server/v2';
 import {
+    agentMessageDelta,
     connectSession,
     dump,
     itemCompleted,
@@ -102,6 +103,24 @@ describe('tool calls and messages over ACP v2', () => {
         expect(["item-reasoning", "item-agent"]).not.toContain(mintedId);
         await expect(dump(chunks).replaceAll(mintedId, "<minted-messageId>"))
             .toMatchFileSnapshot('data/tool-calls-and-messages-v2-message-ids.json');
+    });
+
+    it('clears a message that a steered message interrupts', async () => {
+        const client = await connectSession();
+        closeClient = () => client.connection.close();
+        await startTurn(client);
+
+        client.emit(agentMessageDelta("Half of an", turnId, "item-dropped"));
+        client.emit(itemStarted(userMessageItem("steered")));
+        client.emit(itemCompleted(userMessageItem("steered")));
+        client.emit(agentMessageDelta("The answer", turnId, "item-agent"));
+        await finishTurn(client);
+
+        expect(updatesTagged(client, "agent_message_chunk", "agent_message")).toEqual([
+            {sessionUpdate: "agent_message_chunk", messageId: "item-dropped", content: {type: "text", text: "Half of an"}},
+            {sessionUpdate: "agent_message", messageId: "item-dropped", content: []},
+            {sessionUpdate: "agent_message_chunk", messageId: "item-agent", content: {type: "text", text: "The answer"}},
+        ]);
     });
 
     it('renders Codex file citations split across deltas as Markdown file links', async () => {

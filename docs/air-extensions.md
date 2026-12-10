@@ -18,6 +18,7 @@ It describes only this adapter.
 - [Diff patch](#diff-patch)
 - [Permission presentation](#permission-presentation)
 - [Plan content delta and plan review](#plan-content-delta-and-plan-review)
+- [Message end](#message-end)
 - [Goal](#goal)
 - [Recommended config values](#recommended-config-values)
 - [Model reasoning efforts](#model-reasoning-efforts)
@@ -153,7 +154,7 @@ The `initialize` response carries the agent side of the extension only when the 
 }
 ```
 
-The agent list does not depend on the client capability list, except for `sessionIndex`.
+The agent list does not depend on the client capability list, except for `sessionIndex`, `sessionRewind` and `messageEnd`.
 The agent lists `sessionIndex` only when the client declared it, because AIR builds without it use
 `session/list` and `session/delete` the old way. Exactly then it also lists `sessionArchive`, `sessionRename`,
 `sessionBatchGet`, `sessionListSubscribe` and `sessionWorktrees`, which name requests and row fields of the session index; the client
@@ -168,6 +169,7 @@ A client that is not AIR gets no `jetbrains` key and no `goal` key in the `initi
 | `diffPatch` | Sends a file change as one Git patch in the diff block. | [Diff patch](#diff-patch) |
 | `rawInputRendering` | Sends no display copy of readable input in `content`. The client renders `rawInput`. | [Tool call contract](#tool-call-contract) |
 | `planContentDelta` | Streams a Markdown plan as appended text in `plan_update`. | [Plan content delta and plan review](#plan-content-delta-and-plan-review) |
+| `messageEnd` | Tells whether an agent message or thought ended whole, or was dropped. ACP v1 only. | [Message end](#message-end) |
 | `recommendedValue` | Adds the Codex recommendation to the model and effort selectors. | [Recommended config values](#recommended-config-values) |
 | `asyncTasks` | Publishes background terminal commands as async tasks. | [Async tasks](#async-tasks) |
 | `agentFileChangeReport` | Accepts a report request on `session/prompt` and sends the changed file list. | [Agent file-change report](#agent-file-change-report) |
@@ -232,6 +234,7 @@ The adapter sends these keys only to AIR. "AIR" in the gate column means that th
 | `goal` | `session_info_update._meta.jetbrains.air` | goal snapshot or `null` | AIR |
 | `diffPatch` | tool call `content[]` of type `diff`, `_meta.jetbrains.air` | `{version: 1, format: "git_patch", text}` | `diffPatch` |
 | `contentDelta` | `plan_update._meta.jetbrains.air` | string | `planContentDelta` |
+| `messageEnd` | `agent_message_chunk` and `agent_thought_chunk` `_meta.jetbrains.air` | `completed` or `dropped` | `messageEnd` |
 | `permission` | `session/request_permission` request `_meta.jetbrains.air` | `{version: 1, title, description?}` | AIR |
 | `permission` | permission option `_meta.jetbrains.air` | `{version: 1, description}` | AIR |
 | `recommendedValue` | `model` and `reasoning_effort` config options, `_meta.jetbrains.air` | option value string | `recommendedValue` |
@@ -712,6 +715,35 @@ Every client gets the same request:
 - No `_meta`.
 
 The final update of that tool call puts the decision text in `rawOutput`.
+
+## Message end
+
+Codex does not keep every message that it streams.
+When a steered message comes in, or the connection to the model breaks, Codex drops the agent message or thought that it is writing.
+It then answers again in another message.
+Without this extension, a client shows the dropped half and the whole answer one after the other.
+
+The extension is active when an ACP v1 client declares `messageEnd`. Only then the agent lists `messageEnd`.
+When a message or a thought ends, the adapter sends one more chunk with its `messageId`, with empty text:
+
+```json
+{
+  "sessionUpdate": "agent_message_chunk",
+  "messageId": "msg_1",
+  "content": { "type": "text", "text": "" },
+  "_meta": { "jetbrains": { "air": { "version": 1, "messageEnd": "dropped" } } }
+}
+```
+
+- `completed`: the message is whole.
+- `dropped`: Codex discarded the message, and no more text of it comes. The client removes it.
+  A dropped message is reported before anything that Codex sends after it: the next message, or the `sessionFailure` warning of the retry.
+
+A thought ends with an `agent_thought_chunk`.
+A message that the turn leaves unfinished, for example because the user cancelled it, gets no end. The client keeps what it shows of it.
+A replayed history has no dropped messages and reports no ends.
+
+An ACP v2 client needs no capability: the adapter clears a dropped message with an `agent_message` or `agent_thought` update whose `content` is empty.
 
 ## Goal
 

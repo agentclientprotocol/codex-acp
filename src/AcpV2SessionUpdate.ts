@@ -67,6 +67,9 @@ export function toV2SessionUpdate(update: AcpSessionUpdate): acpV2.SessionUpdate
         case "session_message":
         case "session_message_chunk":
         case "prompt_suggestions_update":
+        // Only exist on v2, see `AgentMessageUpdate`.
+        case "agent_message":
+        case "agent_thought":
             return update;
         case "config_option_update":
             return {...update, configOptions: toV2ConfigOptions(update.configOptions)};
