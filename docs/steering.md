@@ -55,8 +55,11 @@ distinguish support for a specific optional behavior, so clients check the adapt
 ## Host-owned idle fallback
 
 Without the opt-in, a steer that finds no running turn falls back to `startedNewTurn`: the
-adapter starts the turn itself. A client that wants to keep the normal prompt lifecycle
-opts in:
+adapter starts the turn itself. If a completed parent turn is still waiting for legacy
+AIR subagents, the next prompt can start while those child sessions keep running and
+publishing updates.
+
+A client that wants to keep the normal prompt lifecycle opts in:
 
 ```json
 { "_meta": { "steering": { "idleBehavior": "promptRequired" } } }
@@ -68,6 +71,10 @@ waits for the original `session/prompt` response before sending the queued input
 its normal `session/prompt` lifecycle. That request owns completion, usage, and failure
 reporting. `promptRequired` does not cancel an active prompt or answer its permission
 requests.
+
+When legacy AIR subagents are still running after the parent turn ends, the client
+can submit that prompt before the original response. The adapter completes the
+original prompt and starts the next parent turn while the child sessions continue.
 
 ## Examples
 
