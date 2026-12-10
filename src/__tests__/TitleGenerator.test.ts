@@ -1,5 +1,5 @@
 import {describe, expect, it, vi} from "vitest";
-import {TitleGenerator} from "../TitleGenerator";
+import {sessionTitlesEnabled, TitleGenerator} from "../TitleGenerator";
 import type {CodexAppServerClient} from "../CodexAppServerClient";
 import {deferred} from "./acp-test-utils";
 
@@ -127,5 +127,14 @@ describe("TitleGenerator thread config", () => {
         await generator.waitForIdle(5_000);
 
         expect(threadStart).toHaveBeenCalledWith({cwd: "/test/cwd", ephemeral: true, ...expected});
+    });
+});
+
+describe("sessionTitlesEnabled", () => {
+    /** Only the value false turns the feature off. */
+    it("is on unless CODEX_ACP_SESSION_TITLES is false", () => {
+        expect(sessionTitlesEnabled({})).toBe(true);
+        expect(sessionTitlesEnabled({CODEX_ACP_SESSION_TITLES: "true"})).toBe(true);
+        expect(sessionTitlesEnabled({CODEX_ACP_SESSION_TITLES: " False "})).toBe(false);
     });
 });

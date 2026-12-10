@@ -259,7 +259,7 @@ import {
     toAcpAuthStatus,
 } from "./AuthStatusMeta";
 import {randomUUID} from "node:crypto";
-import {TitleGenerator} from "./TitleGenerator";
+import {sessionTitlesEnabled, TitleGenerator} from "./TitleGenerator";
 import {PromptSuggestionGenerator, promptSuggestionsEnabled, promptSuggestionsMeta} from "./PromptSuggestionGenerator";
 import {once} from "node:events";
 import {
@@ -1806,7 +1806,8 @@ export class CodexAcpServer {
                 sessionState.sessionTitleSource = previous.sessionTitleSource;
             }
         } else {
-            sessionState.titleGen = this.createTitleGenerator(sessionState);
+            const titleGen = this.createTitleGenerator(sessionState);
+            if (titleGen) sessionState.titleGen = titleGen;
         }
         this.sessions.set(sessionState.sessionId, sessionState);
         this.clientDelivery.openSession(sessionState.sessionId);
@@ -4982,7 +4983,8 @@ export class CodexAcpServer {
         return generator?.isGenerating ? generator : null;
     }
 
-    private createTitleGenerator({sessionId, cwd}: SessionState): TitleGenerator {
+    private createTitleGenerator({sessionId, cwd}: SessionState): TitleGenerator | undefined {
+        if (!sessionTitlesEnabled()) return undefined;
         const lifetime = this.getSessionGeneration(sessionId);
         return new TitleGenerator(
             this.codexAcpClient.appServerClient,

@@ -2,6 +2,11 @@ import type { CodexAppServerClient } from "./CodexAppServerClient";
 import type { ThreadStartParams, Turn } from "./app-server/v2";
 import {settledWithin} from "./StdUtils";
 
+/** Tells whether session titles are generated. `CODEX_ACP_SESSION_TITLES=false` turns them off. */
+export function sessionTitlesEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+    return env["CODEX_ACP_SESSION_TITLES"]?.trim().toLowerCase() !== "false";
+}
+
 // Use cheap model to generate a title
 export const TITLE_MODEL = "gpt-5.6-luna";
 
