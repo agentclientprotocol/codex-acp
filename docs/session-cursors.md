@@ -51,3 +51,5 @@ The request fails with `-32602` for:
 - a session id that names a native subagent's child session.
 
 Without a `cursorId`, the fork behaves as before.
+
+Forks inherit the source thread's current goal snapshot, including its status, budget and accumulated usage, independently of the history cursor. Codex owns this snapshot; it is not reconstructed from messages at the fork point. A source without a goal produces a fork without one. Creating a fork does not start goal work. `/goal resume` (or `_session/goal` with `action: "resume"`) resumes the inherited goal; if Codex defers its automatic continuation, the adapter starts an explicit continuation turn when the thread is idle. A running turn is not duplicated. Goal changes in the fork do not modify the source thread.

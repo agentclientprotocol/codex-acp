@@ -1340,10 +1340,17 @@ export class CodexAcpClient {
             threadId: sessionId,
             status: "active",
         } as const;
-        if (onGoalSet === undefined && onAccepted === undefined) {
-            return await this.codexClient.runGoalSet(params, onTurnStarted);
-        }
-        return await this.codexClient.runGoalSet(params, onTurnStarted, undefined, onGoalSet, onAccepted);
+        const completed = onGoalSet === undefined && onAccepted === undefined
+            ? await this.codexClient.runGoalSet(params, onTurnStarted)
+            : await this.codexClient.runGoalSet(params, onTurnStarted, undefined, onGoalSet, onAccepted);
+        if (completed !== null || this.codexClient.runningTurnId(sessionId) !== undefined) return completed;
+        const {thread} = await this.codexClient.threadRead({threadId: sessionId});
+        if (thread.status.type !== "idle") return null;
+        // An inherited goal defers continuation until an explicit turn, even after goal/set.
+        return await this.codexClient.runTurn({
+            threadId: sessionId,
+            input: [{type: "text", text: "Resume pursuing the current goal.", text_elements: []}],
+        }, onTurnStarted);
     }
 
     async clearGoal(sessionId: string): Promise<void> {

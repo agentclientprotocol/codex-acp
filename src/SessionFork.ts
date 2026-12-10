@@ -45,6 +45,8 @@ export async function forkSession(
     );
     const response = await dependencies.codexClient.threadFork({
         excludeTurns: true,
+        // Inherit goal state without starting work before the client resumes the fork.
+        deferGoalContinuation: true,
         config,
         cwd: request.cwd,
         ...(lastTurnId !== undefined && {lastTurnId}),
