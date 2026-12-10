@@ -378,6 +378,7 @@ function turn(
     return {
         id,
         items: [],
+        clientTurnId: null,
         rootTurnId: null,
         itemsView: "notLoaded" as const,
         status,

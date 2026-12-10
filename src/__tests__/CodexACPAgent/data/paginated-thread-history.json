@@ -64,6 +64,7 @@
             "questions": null
           }
         ],
+        "clientTurnId": null,
         "rootTurnId": null,
         "itemsView": "full",
         "status": "completed",
@@ -98,6 +99,7 @@
             "questions": null
           }
         ],
+        "clientTurnId": null,
         "rootTurnId": null,
         "itemsView": "full",
         "status": "completed",
@@ -132,6 +134,7 @@
             "questions": null
           }
         ],
+        "clientTurnId": null,
         "rootTurnId": null,
         "itemsView": "full",
         "status": "completed",

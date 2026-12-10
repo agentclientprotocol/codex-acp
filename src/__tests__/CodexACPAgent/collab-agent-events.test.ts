@@ -340,6 +340,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                     turn: {
                         id: "turn-child",
                         items: [],
+                        clientTurnId: null,
                         rootTurnId: null,
                         itemsView: "notLoaded",
                         status: "completed",
@@ -357,6 +358,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                     turn: {
                         id: "turn-1",
                         items: [],
+                        clientTurnId: null,
                         rootTurnId: null,
                         itemsView: "notLoaded",
                         status: "completed",
@@ -970,6 +972,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 threadId: sessionId,
                 turn: {
                     ...completedTurn,
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     startedAt: null,
@@ -1035,6 +1038,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 threadId: sessionId,
                 turn: {
                     ...completedTurn,
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     startedAt: null,
@@ -1169,6 +1173,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: "first-child-turn",
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status: "failed",
@@ -1266,6 +1271,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                     turn: {
                         id: "turn-child-a",
                         items: [],
+                        clientTurnId: null,
                         rootTurnId: null,
                         itemsView: "notLoaded",
                         status: "completed",
@@ -1292,6 +1298,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
         const turn = (id: string, status: "inProgress" | "completed") => ({
             id,
             items: [],
+            clientTurnId: null,
             rootTurnId: null,
             itemsView: "notLoaded" as const,
             status,
@@ -1444,6 +1451,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: `child-turn-${status}`,
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status,
@@ -1528,6 +1536,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id,
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status,
@@ -1642,6 +1651,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: `turn-${threadId}`,
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status: "completed",
@@ -1869,6 +1879,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: "atomic-turn",
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status: "completed",
@@ -1931,6 +1942,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: `${threadId}-turn`,
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status,

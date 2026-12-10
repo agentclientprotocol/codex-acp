@@ -662,6 +662,7 @@ function turnCompleted(threadId: string) {
             turn: {
                 id: "turn-id",
                 items: [],
+                clientTurnId: null,
                 rootTurnId: null,
                 itemsView: "notLoaded" as const,
                 status: "completed" as const,

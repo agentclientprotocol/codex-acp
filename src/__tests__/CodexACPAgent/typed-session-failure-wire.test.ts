@@ -858,6 +858,7 @@ function createTurn(status: "inProgress" | "completed") {
     return {
         id: "turn-id",
         items: [],
+        clientTurnId: null,
         rootTurnId: null,
         itemsView: "notLoaded" as const,
         status,
