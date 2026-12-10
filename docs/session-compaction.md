@@ -22,6 +22,6 @@ For compatibility with older clients, the adapter includes the current `status` 
 
 Codex's app-server compaction items expose lifecycle identity without a user-displayable summary. The adapter therefore omits `summary` and does not emit `compaction_summary_chunk`. It does not extract internal replacement history or encrypted compaction data. Context utilization continues to arrive separately through `usage_update`.
 
-The adapter reports `used` from Codex's most recent model request and `size` from its reported context window. On v2, an unknown window clears the previous size with `size: null` and the client still receives `used`. On v1, a usage update requires both counts. Codex supplies no cumulative cost, so the adapter omits `cost`.
+On both ACP versions, each `usage_update` carries a numeric `used` from Codex's most recent model request and a positive `size` from its reported context window. If either count is unavailable, the adapter waits for a complete measurement. Codex supplies no cumulative cost, so the adapter omits `cost`.
 
 When a v1 client omits `session.compaction` or sets it to `null`, the adapter preserves its synthetic tool-call and text-message fallback. The synthetic tool call carries the AIR `contextCompaction` key, see [AIR extensions](air-extensions.md#context-compaction).

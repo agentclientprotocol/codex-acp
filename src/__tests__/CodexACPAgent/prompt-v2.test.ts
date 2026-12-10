@@ -306,7 +306,7 @@ describe('session/prompt over ACP v2', () => {
         await client.promptRunFinished(1);
     });
 
-    it('clears an unknown context window while reporting usage through the end of the turn', async () => {
+    it('sends usage with both counts and preserves turn totals when the context window is unknown', async () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
 
@@ -319,7 +319,7 @@ describe('session/prompt over ACP v2', () => {
             outputTokens: 200,
             reasoningOutputTokens: 50,
         };
-        for (const modelContextWindow of [200000, null]) {
+        for (const modelContextWindow of [200000, 0, 100000, null]) {
             client.emit({
                 method: "thread/tokenUsage/updated",
                 params: {threadId: sessionId, turnId, tokenUsage: {total: breakdown, last: breakdown, modelContextWindow}},
@@ -332,7 +332,7 @@ describe('session/prompt over ACP v2', () => {
         expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
         expect(sessionUpdates(client.transcript).filter(update => update.sessionUpdate === "usage_update")).toEqual([
             {sessionUpdate: "usage_update", used: 1200, size: 200000},
-            {sessionUpdate: "usage_update", used: 1200, size: null},
+            {sessionUpdate: "usage_update", used: 1200, size: 100000},
         ]);
         const idle = sessionUpdates(client.transcript).at(-1);
         await expect(dump(idle)).toMatchFileSnapshot('data/prompt-v2-idle-usage-and-quota.json');

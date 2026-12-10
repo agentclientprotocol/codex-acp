@@ -495,8 +495,6 @@ export class ACPSessionConnection {
 
     /** On v2, the view renders the update in the v2 shape (`extensionOnlyV1View`). */
     async update(update: UpdateSessionEvent, sessionId: string = this.sessionId) {
-        // V1 requires both counts. V2 can clear a count the client previously received.
-        if (!this.v2Connection && update.sessionUpdate === "usage_update" && (update.used == null || update.size == null)) return;
         await this.connection.notify(acp.methods.client.session.update, asSdkSessionNotification({
             sessionId,
             update: update

@@ -1442,10 +1442,12 @@ export class CodexEventHandler {
         }
         // A child's update is routed to its own session and leaves the parent's counts alone.
         const {last, modelContextWindow} = params.tokenUsage;
+        // TODO: Once ACP v2 is stable, send its usage fields independently. Current clients expect both counts.
+        if (last.totalTokens == null || modelContextWindow == null || modelContextWindow <= 0) return null;
         return {
             sessionUpdate: "usage_update",
             used: last.totalTokens,
-            size: modelContextWindow != null && modelContextWindow > 0 ? modelContextWindow : null,
+            size: modelContextWindow,
         };
     }
 
