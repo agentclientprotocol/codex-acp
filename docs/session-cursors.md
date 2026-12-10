@@ -50,4 +50,4 @@ The request fails with `-32602` for:
 - a `cursorId` together with a `jetbrains.air.fork` [fork point](air-extensions.md#session-fork-point);
 - a session id that names a native subagent's child session.
 
-Without a `cursorId`, the fork behaves as before.
+To copy the session through a particular position, send the cursor that advertises `fork` there. To copy through the last completed turn, use its end cursor. If you have no cursor for the position, omit `cursorId` or send `null`. Codex then chooses the latest history it can copy. The response gives the new session ID and its settings.
