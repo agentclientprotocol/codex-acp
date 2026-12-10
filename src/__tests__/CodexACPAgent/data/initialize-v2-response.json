@@ -29,7 +29,8 @@
         "authStatus": {}
       }
     },
-    "providers": {}
+    "providers": {},
+    "quota": {}
   },
   "authMethods": [
     {

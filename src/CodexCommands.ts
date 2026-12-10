@@ -5,7 +5,7 @@ import {AIR_COMMAND_ACTION_KEY, AIR_SKILL_PATH_KEY, airOnlyMeta} from "./AirExte
 import type {CodexAcpClient} from "./CodexAcpClient";
 import type {RateLimitSnapshot, ReviewTarget, SkillsListEntry, SkillsListParams, SpendControlUnit, TurnCompletedNotification} from "./app-server/v2";
 import type {SessionState} from "./CodexAcpServer";
-import {createRateLimitsMap, type RateLimitsMap} from "./RateLimitsMap";
+import type {RateLimitsMap} from "./RateLimitsMap";
 import type {TokenCount} from "./TokenCount";
 import {logger} from "./Logger";
 import {MCP_COMMAND_INPUT_HINT, McpCommand} from "./mcp/McpCommand";
@@ -76,6 +76,7 @@ export class CodexCommands {
         runWithProcessCheck: <T>(operation: () => Promise<T>) => Promise<T>,
         onLogout: LogoutHandler,
         mcpServerSignIn: McpServerSignIn,
+        private readonly readRateLimits: () => Promise<RateLimitsMap>,
     ) {
         this.connection = connection;
         this.codexAcpClient = codexAcpClient;
@@ -602,10 +603,8 @@ export class CodexCommands {
 
     private async refreshRateLimits(sessionState: SessionState, signal?: AbortSignal): Promise<void> {
         try {
-            const response = await this.runWithProcessCheck(() => this.codexAcpClient.getRateLimits());
-            if (response && !signal?.aborted) {
-                sessionState.rateLimits = createRateLimitsMap(response);
-            }
+            const rates = await this.readRateLimits();
+            if (!signal?.aborted) sessionState.rateLimits = rates;
         } catch (err) {
             logger.error(`Failed to refresh rate limits for session ${sessionState.sessionId}`, err);
         }

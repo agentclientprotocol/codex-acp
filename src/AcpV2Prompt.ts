@@ -3,6 +3,7 @@ import type * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type {ServerNotification} from "./app-server";
 import {readableServiceErrorMessage, userFacingFailureMessage} from "./ServiceErrorMessage";
 import {ErrorCodes, ResponseError} from "vscode-jsonrpc";
+import {QuotaExceededError} from "./AccountQuota";
 import {createHash} from "node:crypto";
 
 // Keep the derivation stable: changing it would make stored receipts look unused.
@@ -152,6 +153,7 @@ export function toV2IdleState(response: acp.PromptResponse, failure?: acpV2.Erro
 
 /** The v2 failure of a prompt, with only its {@link userFacingFailureMessage}. */
 export function toV2Failure(error: unknown): acpV2.Error {
+    if (error instanceof QuotaExceededError) return error.toAcpError();
     const code = error instanceof acp.RequestError || error instanceof ResponseError ? error.code : ErrorCodes.InternalError;
     return {code, message: readableServiceErrorMessage(userFacingFailureMessage(error))};
 }
