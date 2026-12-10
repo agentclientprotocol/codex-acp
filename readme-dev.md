@@ -149,14 +149,14 @@ The adapter restarts the Codex app-server when it dies (for example, killed for 
   client starts a new session. A provider restart still completes for the agent and the other sessions.
   A `providers/set` with the routing (base URL, API type, headers) that the last `providers/set` applied does not
   restart the app-server: it waits for a provider update in flight and succeeds. After a failed provider update it
-  restarts again.
+  restarts again, and so does a new model list revision whose model catalog changes.
 - The app-server starts with the provider of the routing as `-c model_provider=…` and `-c model_providers.<id>=…`
   overrides, for that process only; the user's `config.toml` is not changed. The provider is the gateway of
   `providers/set` or of the `gateway` auth method, else `MODEL_PROVIDER`, else `model_provider` of `CODEX_CONFIG`.
   Header values go in `CODEX_ACP_PROVIDER_HEADER_<n>` environment variables through `env_http_headers`, so that they
   are not in the process arguments. Codex 0.166 and later refuse input for a thread whose provider is not the one of
-  its app-server, so a `providers/set`, `providers/disable` or `authenticate` that changes the provider restarts the
-  app-server even when no session is open.
+  its app-server, so a `providers/set`, `providers/disable` or `authenticate` that changes the provider or the model
+  catalog restarts the app-server even when no session is open.
 - Every thread that the adapter starts for a `providers/set` or `gateway` auth gateway, the title thread included,
   gets `features.unbounded_connection_retries = false`.
   Codex otherwise retries a refused connection to the gateway without a limit ("Reconnecting... waiting for network"),
@@ -346,6 +346,10 @@ narrowed. A failed listing (network error, a status other than 2xx or 4xx, malfo
 `invalid_params`. A listing that finishes after a newer `providers/set` or `providers/disable` was applied is
 dropped. The `gateway` auth method and providers from
 the Codex config are not listed.
+
+For AIR, the listing can carry a model list (`x_air` of version 1). The models are then the ones of the model list,
+and the app-server starts with a model catalog for them (`-c model_catalog_json=<file>`). Contract:
+[Model list](docs/model-list.md).
 
 #### Known gaps
 
