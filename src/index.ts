@@ -13,6 +13,7 @@ import {runLoginCommand} from "./login";
 import {runCodexCli} from "./CodexCli";
 import {prepareCodexHookConfig} from "./CodexHookConfig";
 import {createAcpAgentRouter} from "./AcpAgentRouter";
+import {OpenAiPricingProvider} from "./PricingProvider";
 import type {AcpClientConnection, AcpV2Connection} from "./ACPSessionConnection";
 import type {McpOverAcpToHttp} from "./McpServerConfig";
 
@@ -95,6 +96,7 @@ function startAcpServer() {
             undefined,
             undefined,
             codexProcessState,
+            new OpenAiPricingProvider(),
         );
     }
 

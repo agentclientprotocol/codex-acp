@@ -233,6 +233,8 @@ import {
     type ThreadGoalSnapshot,
     toThreadGoalSnapshot,
 } from "./ThreadGoalSnapshot";
+import type {PricingProvider} from "./PricingProvider";
+import {SessionCostTracker} from "./SessionCostTracker";
 import {
     subagentProtocol,
     type SubagentAwareSessionCapabilities,
@@ -397,6 +399,7 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
     sessionTitle: string | null;
     sessionTitleSource: "unset" | "fallback" | "explicit" | "unknown";
     sessionFailure?: SessionFailure;
+    costTracker: SessionCostTracker;
     titleGen?: TitleGenerator;
     /** Predicts the follow-up prompt of a finished turn; set for AIR clients only. */
     promptSuggestions?: PromptSuggestionGenerator | undefined;
@@ -587,6 +590,7 @@ export class CodexAcpServer {
     private readonly getExitCode: () => number | null;
     private readonly getRecentStderr: () => string;
     private readonly sessionFailureIds: SessionFailureIds;
+    private readonly pricingProvider: PricingProvider | undefined;
     private availableCommands: CodexCommands;
     private get clientCapabilities() { return this.initializeRequest?.clientCapabilities ?? null; }
     /** The capability choices of the client for tool call and plan reports. */
@@ -690,6 +694,7 @@ export class CodexAcpServer {
         getExitCode?: () => number | null,
         getRecentStderr?: () => string,
         codexProcessState?: CodexProcessState,
+        pricingProvider?: PricingProvider,
     ) {
         this.sessions = new Map();
         this.pendingTurnStarts = new Map();
@@ -710,6 +715,7 @@ export class CodexAcpServer {
         this.getExitCode = getExitCode ?? (() => this.codexProcessState?.connection.process.exitCode ?? null);
         this.getRecentStderr = getRecentStderr ?? (() => this.codexProcessState?.stderr ?? "");
         this.sessionFailureIds = new SessionFailureIds(randomUUID());
+        this.pricingProvider = pricingProvider;
         this.capabilities = ClientCapabilities.DEFAULT;
         this.booleanConfigOptionsSupported = false;
         this.currentAuthStatus = null;
@@ -1537,11 +1543,13 @@ export class CodexAcpServer {
             });
         }
 
-        const {sessionId} = sessionMetadata;
+        const {sessionId, models} = sessionMetadata;
         const authProvider = sessionMetadata.modelProvider ?? this.codexAcpClient.getModelProvider();
         let authState: ActiveAuthState;
+        let costTracker: SessionCostTracker;
         try {
             authState = await this.getAuthStateForProvider(authProvider, knownAccount);
+            costTracker = await this.createSessionCostTracker(models, authProvider, "sessionId" in request);
         } catch (err) {
             settleTrackerReady?.(null);
             if (resumeSubscribed && requestedSessionGeneration !== null) {
@@ -1589,6 +1597,7 @@ export class CodexAcpServer {
             goalRevision: 0,
             sessionTitle: sessionMetadata.sessionTitle ?? sessionMetadata.sessionPreviewTitle ?? null,
             sessionTitleSource: sessionMetadata.sessionTitle ? "explicit" : operation === "resume" ? "unknown" : "unset",
+            costTracker,
             subagents: this.createSubagentRouter(sessionId, false, sessionMetadata.rolloutPath),
             asyncTasks: this.createAsyncTasks(sessionId),
             compactions: new CodexSessionCompactions(),
@@ -1768,6 +1777,18 @@ export class CodexAcpServer {
 
     private authProviderUsesOpenAiAccount(authProvider: string | null): boolean {
         return authProvider === null || authProvider === "openai";
+    }
+
+    private async createSessionCostTracker(
+        models: readonly Model[],
+        authProvider: string | null,
+        baselineInitialUsage: boolean,
+    ): Promise<SessionCostTracker> {
+        if (!this.pricingProvider || !this.authProviderUsesOpenAiAccount(authProvider)) {
+            return SessionCostTracker.disabled();
+        }
+        const pricing = await this.pricingProvider.getPricing(models);
+        return new SessionCostTracker(pricing, baselineInitialUsage);
     }
 
     private authProvidersMatch(a: string | null, b: string | null): boolean {
@@ -4486,11 +4507,13 @@ export class CodexAcpServer {
             throw err;
         }
 
-        const {sessionId, thread} = sessionMetadata;
+        const {sessionId, models, thread} = sessionMetadata;
         const authProvider = sessionMetadata.modelProvider ?? this.codexAcpClient.getModelProvider();
         let authState: ActiveAuthState;
+        let costTracker: SessionCostTracker;
         try {
             authState = await this.getAuthStateForProvider(authProvider, knownAccount === "pending" ? "unavailable" : knownAccount);
+            costTracker = await this.createSessionCostTracker(models, authProvider, true);
         } catch (err) {
             settleTrackerReady(null);
             if (subscribed) {
@@ -4534,6 +4557,7 @@ export class CodexAcpServer {
             goalRevision: 0,
             sessionTitle: savedTitle,
             sessionTitleSource: savedTitle === null ? "unset" : "explicit",
+            costTracker,
             subagents: this.createSubagentRouter(sessionId, true, sessionMetadata.rolloutPath),
             asyncTasks: this.createAsyncTasks(sessionId),
             compactions: new CodexSessionCompactions(),

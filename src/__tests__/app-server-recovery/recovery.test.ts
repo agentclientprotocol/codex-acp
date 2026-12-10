@@ -1,3 +1,4 @@
+import {resolve} from "node:path";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {describe, expect, it, vi} from "vitest";
 import {ConnectionError, ConnectionErrors, ResponseError} from "vscode-jsonrpc/node";
@@ -97,7 +98,7 @@ describe("app-server recovery", () => {
         await initialize(fixture, true, {_meta: {jetbrains: {air: {version: 1, capabilities: ["sessionFailure", "sessionIndex"]}}}});
         fixture.answers.set("thread/read", (params) => ({thread: {
             ...resumed((params as {threadId: string}).threadId).thread,
-            preview: "hi", source: "vscode", path: "/codex-home/sessions/t.jsonl", recencyAt: null, name: `title ${fixture.servers.length}`,
+            cwd: resolve("/work"), preview: "hi", source: "vscode", path: "/codex-home/sessions/t.jsonl", recencyAt: null, name: `title ${fixture.servers.length}`,
         }}));
         const {subscriptionId} = await fixture.agent.sessionIndex.subscribeList({cwd: "/work"});
         const changes = () => fixture.acp.notify.mock.calls.filter(call => (call as unknown[])[0] === "_session/list/changes")
@@ -146,7 +147,7 @@ describe("app-server recovery", () => {
         const fixture = createRecoveryFixture();
         await initialize(fixture, true, {_meta: {jetbrains: {air: {version: 1, capabilities: ["sessionFailure", "sessionIndex"]}}}});
         const row = (status: {type: string}) => ({...resumed("thread-a").thread, preview: "hi", source: "vscode", recencyAt: null,
-            path: "/codex-home/sessions/t.jsonl", status});
+            cwd: resolve("/work"), path: "/codex-home/sessions/t.jsonl", status});
         let loaded = true;
         fixture.answers.set("thread/list", (params) => ({
             data: (params as {archived?: boolean, cwd?: unknown}).archived || (params as {cwd?: unknown}).cwd === undefined
