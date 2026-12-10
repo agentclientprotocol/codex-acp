@@ -119,7 +119,7 @@
   },
   {
     "sessionUpdate": {
-      "cursorId": "after:@thread-1:turn-2",
+      "cursorId": "after:turn-2",
       "capabilities": {
         "fork": {}
       },

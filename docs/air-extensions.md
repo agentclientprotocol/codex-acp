@@ -1534,7 +1534,7 @@ AIR edits a user message by removing that message and everything after it from t
 `_session/rewind` asks the agent for that, at a [session cursor](session-cursors.md):
 
 ```json
-{ "sessionId": "0f7c…", "cursorId": "<cursorId from this session’s cursor_update>" }
+{ "sessionId": "0f7c…", "cursorId": "before:<turn id>" }
 ```
 
 The response is `{ "rewound": true }`, which means that the cut is live and persisted, or `{ "rewound": false, "reason": "<reason>" }` when nothing changed.

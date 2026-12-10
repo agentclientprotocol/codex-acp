@@ -24,7 +24,7 @@
     "sessionUpdate": "user_message_chunk"
   },
   {
-    "cursorId": "before:@thread-1:turn-2",
+    "cursorId": "before:turn-2",
     "capabilities": {
       "fork": {}
     },
@@ -92,7 +92,7 @@
     "sessionUpdate": "user_message_chunk"
   },
   {
-    "cursorId": "before:@thread-1:turn-5",
+    "cursorId": "before:turn-5",
     "capabilities": {
       "fork": {}
     },
@@ -112,7 +112,7 @@
     "sessionUpdate": "agent_message_chunk"
   },
   {
-    "cursorId": "after:@thread-1:turn-5",
+    "cursorId": "after:turn-5",
     "capabilities": {
       "fork": {}
     },

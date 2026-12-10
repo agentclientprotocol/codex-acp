@@ -1,7 +1,7 @@
 [
   {
     "sessionUpdate": "cursor_update",
-    "cursorId": "before:@thread-1:turn-2",
+    "cursorId": "before:turn-2",
     "capabilities": {
       "fork": {},
       "rewind": {}
@@ -14,7 +14,7 @@
   },
   {
     "sessionUpdate": "cursor_update",
-    "cursorId": "before:@thread-1:turn-3",
+    "cursorId": "before:turn-3",
     "capabilities": {
       "fork": {},
       "rewind": {}
@@ -27,7 +27,7 @@
   },
   {
     "sessionUpdate": "cursor_update",
-    "cursorId": "before:@thread-1:turn-3b",
+    "cursorId": "before:turn-3b",
     "capabilities": {
       "fork": {},
       "rewind": {}

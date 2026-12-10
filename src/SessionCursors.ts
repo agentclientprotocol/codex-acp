@@ -17,13 +17,13 @@ import type {ThreadItem} from "./app-server/v2";
  *   replay (see {@link endCursorUpdate}). A fork at it keeps the session up to the turn that
  *   ended, whatever ran since.
  *
- * Codex preserves turn IDs when forking. Including the session ID keeps cursors local to their
- * session and stable across replay and restart.
+ * The `cursorId` is derived from the turn id, which Codex stores. So it is the same live, in
+ * every replay and after a restart, and the adapter keeps no cursors of its own.
  */
 
-/** Prefix of a cursor before a turn. */
+/** What the id of a cursor before a turn starts with. The rest is the id of that turn. */
 const BEFORE_TURN = "before:";
-/** Prefix of a cursor after a turn. */
+/** What the id of an end cursor starts with. The rest is the id of the turn that the cursor lies after. */
 const AFTER_TURN = "after:";
 
 export type CursorUpdate = Extract<UpdateSessionEvent, {sessionUpdate: "cursor_update"}>;
@@ -37,25 +37,15 @@ export type CursorEntity =
 /** The side of its {@link CursorEntity} that a cursor lies on. */
 export type CursorAnchor = CursorEntity & {position: "before" | "after"};
 
-function sessionPrefix(sessionId: string): string {
-    return `@${encodeURIComponent(sessionId)}:`;
+export function cursorIdForTurn(turnId: string): string {
+    return `${BEFORE_TURN}${turnId}`;
 }
 
-export function cursorIdForTurn(sessionId: string, turnId: string): string {
-    return `${BEFORE_TURN}${sessionPrefix(sessionId)}${turnId}`;
-}
-
-/** Strip the session prefix, accepting the unqualified turn IDs issued by older releases. */
-function cursorTurnId(cursorId: string, side: string, sessionId: string): string | null {
-    if (!cursorId.startsWith(side)) return null;
-    const value = cursorId.slice(side.length);
-    if (!value.startsWith("@")) return value || null;
-    const scope = sessionPrefix(sessionId);
-    return value.startsWith(scope) ? value.slice(scope.length) || null : null;
-}
-
-export function turnIdOfCursor(cursorId: string, sessionId: string): string | null {
-    return cursorTurnId(cursorId, BEFORE_TURN, sessionId);
+/** The id of the turn that `cursorId` lies before, or `null` for an id that is no cursor. */
+export function turnIdOfCursor(cursorId: string): string | null {
+    return cursorId.startsWith(BEFORE_TURN) && cursorId.length > BEFORE_TURN.length
+        ? cursorId.slice(BEFORE_TURN.length)
+        : null;
 }
 
 /** v1 clients opt in with `session.cursors`. The v2 view of the capabilities always has it. */
@@ -70,10 +60,10 @@ export function withRewindCapability(update: CursorUpdate): CursorUpdate {
 }
 
 /** The cursor before the turn `turnId`, placed by `anchor`. */
-export function forkCursorUpdate(sessionId: string, turnId: string, anchor: CursorAnchor): CursorUpdate {
+export function forkCursorUpdate(turnId: string, anchor: CursorAnchor): CursorUpdate {
     return {
         sessionUpdate: "cursor_update",
-        cursorId: cursorIdForTurn(sessionId, turnId),
+        cursorId: cursorIdForTurn(turnId),
         capabilities: {fork: {}},
         anchor,
     };
@@ -83,18 +73,18 @@ export function forkCursorUpdate(sessionId: string, turnId: string, anchor: Curs
  * The cursor after the turn `turnId`, which was the end of the session when the adapter announced
  * it. `anchor` places it after the last entity that the client holds.
  */
-export function endCursorUpdate(sessionId: string, turnId: string, anchor: CursorAnchor): CursorUpdate {
+export function endCursorUpdate(turnId: string, anchor: CursorAnchor): CursorUpdate {
     return {
         sessionUpdate: "cursor_update",
-        cursorId: `${AFTER_TURN}${sessionPrefix(sessionId)}${turnId}`,
+        cursorId: `${AFTER_TURN}${turnId}`,
         capabilities: {fork: {}},
         anchor,
     };
 }
 
 /** The cursor before the turn `turnId`, placed before the user message `messageId` that starts it. */
-export function beforeUserMessageCursorUpdate(sessionId: string, turnId: string, messageId: string): CursorUpdate {
-    return forkCursorUpdate(sessionId, turnId, {type: "user_message", messageId, position: "before"});
+export function beforeUserMessageCursorUpdate(turnId: string, messageId: string): CursorUpdate {
+    return forkCursorUpdate(turnId, {type: "user_message", messageId, position: "before"});
 }
 
 /**
@@ -175,8 +165,6 @@ export class LastReportedEntity {
      */
     rewind(sessionId: string, cursorId: string): void {
         const records = this.beforeCursor.get(sessionId);
-        const turnId = turnIdOfCursor(cursorId, sessionId);
-        if (turnId && !records?.has(cursorId)) cursorId = cursorIdForTurn(sessionId, turnId);
         const before = records?.get(cursorId);
         if (before) this.bySession.set(sessionId, before);
         else this.bySession.delete(sessionId);
@@ -223,9 +211,9 @@ export class ReplayCursors {
      * The cursor update to send after the replayed `updates` of `item`, or `null` if `item` has none.
      * A first user message that the client does not see (hidden, or shown as something else) has none.
      */
-    cursorAfter(sessionId: string, item: ThreadItem, updates: readonly UpdateSessionEvent[]): CursorUpdate | null {
+    cursorAfter(item: ThreadItem, updates: readonly UpdateSessionEvent[]): CursorUpdate | null {
         const turnId = this.turnStarts.get(item);
-        return turnId === undefined ? null : turnStartCursor(sessionId, turnId, item, updates);
+        return turnId === undefined ? null : turnStartCursor(turnId, item, updates);
     }
 }
 
@@ -234,24 +222,13 @@ export class ReplayCursors {
  * as, or `null` if the client has none. A first user message that the client does not see (hidden,
  * or shown as something else) has none.
  */
-function turnStartCursor(sessionId: string, turnId: string, firstItem: ThreadItem, updates: readonly UpdateSessionEvent[]): CursorUpdate | null {
+function turnStartCursor(turnId: string, firstItem: ThreadItem, updates: readonly UpdateSessionEvent[]): CursorUpdate | null {
     if (firstItem.type !== "userMessage") return null;
     for (const update of [...updates].reverse()) {
         if (update.sessionUpdate !== "user_message_chunk") continue;
-        return update.messageId ? beforeUserMessageCursorUpdate(sessionId, turnId, update.messageId) : null;
+        return update.messageId ? beforeUserMessageCursorUpdate(turnId, update.messageId) : null;
     }
     return null;
-}
-
-type CursorReader = Pick<CodexAppServerClient, "threadRead" | "threadTurnPages">;
-
-/** Codex copies turn IDs on fork. Only turns started after the fork are unambiguous in the old format. */
-async function checkLegacyCursor(cursorId: string, side: string, threadId: string, startedAt: number | null, reader: CursorReader): Promise<void> {
-    if (cursorId.startsWith(`${side}@`)) return;
-    const {thread} = await reader.threadRead({threadId, includeTurns: false});
-    if (thread.forkedFromId && (startedAt == null || startedAt <= thread.createdAt)) {
-        throw RequestError.invalidParams({cursorId}, "This old cursor may name copied history. Replay the fork to get its cursors");
-    }
 }
 
 /** The turn that a cursor lies before, and the turn that precedes it: the last one that stays. */
@@ -265,10 +242,10 @@ export type CursorTurn = {turnId: string; previousTurnId: string};
 export async function resolveCursorTurn(
     cursorId: string,
     threadId: string,
-    codexClient: CursorReader,
+    codexClient: Pick<CodexAppServerClient, "threadTurnPages">,
     historyUpdates: (item: ThreadItem) => Promise<UpdateSessionEvent[]>,
 ): Promise<CursorTurn> {
-    const turnId = turnIdOfCursor(cursorId, threadId);
+    const turnId = turnIdOfCursor(cursorId);
     if (turnId === null) {
         throw RequestError.invalidParams({cursorId}, `"${cursorId}" is not a session cursor. Use a cursorId from a cursor_update of the session`);
     }
@@ -287,10 +264,9 @@ export async function resolveCursorTurn(
                 throw RequestError.invalidParams({cursorId}, `The turn of cursor ${cursorId} or the one before it is still running. Cancel it or wait until it ends`);
             }
             const first = turn.items[0];
-            if (first === undefined || turnStartCursor(threadId, turnId, first, await historyUpdates(first)) === null) {
+            if (first === undefined || turnStartCursor(turnId, first, await historyUpdates(first)) === null) {
                 throw RequestError.invalidParams({cursorId}, `Cursor ${cursorId} is not one that the session announced: its turn does not start with a visible user message. Use a cursorId from a cursor_update of the session`);
             }
-            await checkLegacyCursor(cursorId, BEFORE_TURN, threadId, turn.startedAt, codexClient);
             return {turnId, previousTurnId: previous.id};
         }
     }
@@ -305,21 +281,19 @@ export async function resolveCursorTurn(
 export async function resolveForkTurn(
     cursorId: string,
     threadId: string,
-    codexClient: CursorReader,
+    codexClient: Pick<CodexAppServerClient, "threadTurnPages">,
     historyUpdates: (item: ThreadItem) => Promise<UpdateSessionEvent[]>,
 ): Promise<string> {
     if (!cursorId.startsWith(AFTER_TURN)) {
         return (await resolveCursorTurn(cursorId, threadId, codexClient, historyUpdates)).previousTurnId;
     }
-    const turnId = cursorTurnId(cursorId, AFTER_TURN, threadId);
-    if (turnId === null) throw RequestError.invalidParams({cursorId}, `Cursor ${cursorId} is not in session ${threadId}`);
+    const turnId = cursorId.slice(AFTER_TURN.length);
     for await (const page of codexClient.threadTurnPages({threadId, limit: 100, sortDirection: "asc", itemsView: "notLoaded"})) {
         const turn = page.find(candidate => candidate.id === turnId);
         if (turn === undefined) continue;
         if (turn.status === "inProgress") {
             throw RequestError.invalidParams({cursorId}, `The turn of cursor ${cursorId} is still running. Cancel it or wait until it ends`);
         }
-        await checkLegacyCursor(cursorId, AFTER_TURN, threadId, turn.startedAt, codexClient);
         return turnId;
     }
     throw RequestError.invalidParams({cursorId}, `Cursor ${cursorId} is not in session ${threadId}. Use a cursorId from a cursor_update of the session`);

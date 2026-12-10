@@ -10,7 +10,7 @@ The adapter announces them with `cursor_update` and accepts them in `session/for
 The adapter announces two kinds: the position before a turn, and the [end of the session](#the-end-of-the-session).
 Codex cuts whole turns, so a cursor lies at a turn boundary.
 
-- Each `cursorId` identifies a position in one session. Pass the opaque ID from that session’s `cursor_update`. The ID includes the session because Codex preserves turn IDs when it copies history. The same position has the same ID live, on replay and after a restart.
+- `cursorId` is `before:<turnId>`, or `after:<turnId>` for the end of the session. Codex stores the turn id, so the id is the same live, in every replay and after a restart. The adapter keeps no cursors of its own.
 - ACP v1 clients opt in with `clientCapabilities.session.cursors`. A client that does not declare it gets none. ACP v2 clients always get them.
 - `capabilities` is `{ "fork": {} }`. A declared v1 AIR client with `sessionRewind` gets `{ "fork": {}, "rewind": {} }` on the cursors before a turn of a session whose thread has paginated, non-ephemeral history. An end cursor has no `rewind`, and neither has ACP v2.
 
@@ -30,7 +30,7 @@ A turn gets a cursor before it when it starts with a visible user message and is
 
 ## The end of the session
 
-The end cursor lies after the newest turn that ended. A fork at it contains every turn up to and including that turn, also when later turns ran or run.
+The end cursor `after:<turnId>` lies after the newest turn that ended. A fork at it contains every turn up to and including that turn, also when later turns ran or run.
 
 The adapter announces it, anchored `after` the last entity that the client holds:
 
@@ -42,7 +42,7 @@ It announces none when the client got no entity since the last end cursor, such 
 
 ## Fork at a cursor
 
-`session/fork` takes the `cursorId` of the standard request. A cursor before a turn copies everything up to that turn. An end cursor also includes the turn that ended.
+`session/fork` takes the `cursorId` of the standard request. The fork contains every turn before the turn of a `before:` cursor, and every turn up to and including the turn of an `after:` cursor.
 The request fails with `-32602` for:
 
 - a `cursorId` that is not a cursor of the session: an unknown id, an id that is no cursor, the cursor of the first turn, of a turn without a visible first user message, or of a turn that is still running (or follows one that is);
@@ -50,8 +50,6 @@ The request fails with `-32602` for:
 - a `cursorId` together with a `jetbrains.air.fork` [fork point](air-extensions.md#session-fork-point);
 - a session id that names a native subagent's child session.
 
-To copy the session through a particular position, send the cursor that advertises `fork` there. To copy through the last completed turn, use its end cursor. If you have no cursor for the position, omit `cursorId` or send `null`. Codex then chooses the latest history it can copy. The response gives the new session ID and its settings. The new session is ready for prompts immediately. The source session keeps its history and cursors.
+To copy the session through a particular position, send the cursor that advertises `fork` there. To copy through the last completed turn, use its end cursor. If you have no cursor for the position, omit `cursorId` or send `null`. Codex then chooses the latest history it can copy. The response gives the new session ID and its settings.
 
-To display the copied history and learn the fork’s own cursors, call `session/load` on v1 or `session/resume` with `replayFrom: {"type":"start"}` on v2. An unknown source session returns `-32002`.
-
-Older adapter releases issued IDs containing only a turn ID. These still work on the original session and for turns known to have started after a fork was created. For older cursors that could refer to copied history, replay the fork to get its current IDs.
+The new session is ready for prompts immediately. To display the copied history and its cursors, call `session/load` on v1 or `session/resume` with `replayFrom: {"type":"start"}` on v2. An unknown source session returns `-32002`.
