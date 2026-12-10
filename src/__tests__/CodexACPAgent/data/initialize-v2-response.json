@@ -93,6 +93,7 @@
           "agentFileChangeReport",
           "customInstructions",
           "recommendedValue",
+          "modelList",
           "knownModels"
         ]
       }

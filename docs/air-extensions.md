@@ -67,7 +67,7 @@ Only these differences are allowed:
   the command as the title of a command approval, and `<server>: <tool>` as the title of an MCP tool call.
 - Feature changes for every client: the `/mcp` command has a new description and an input hint.
   The adapter advertises [`auth.status`](auth-status.md) and sends `auth/status_update` alongside the legacy `_auth/status_update`.
-  Session `configOptions` list model, reasoning effort, fast mode, permissions mode, and collaboration mode
+  Session `configOptions` list model, reasoning effort, Fast mode, Ultrafast mode, permissions mode, and collaboration mode
   in that order, omitting unavailable options.
   The first recorded text prompt starts automatic naming during the turn. Its text supplies the fallback title if generation or saving fails.
 - The client gets no AIR-only key.
@@ -147,6 +147,7 @@ The `initialize` response carries the agent side of the extension only when the 
           "planContentDelta",
           "codexHooks",
           "historyTail",
+          "modelList",
           "knownModels"
         ]
       }
@@ -191,10 +192,11 @@ Five agent capabilities come with `sessionIndex` and are listed exactly when it 
 | `sessionListSubscribe` | The agent serves `_session/list/subscribe` and `_session/list/unsubscribe` and sends `_session/list/changes`. | [Session list subscription](#session-list-subscription) |
 | `sessionWorktrees` | A list row of a thread in a linked Git worktree that Codex made carries `agentWorktree: true`. | [Agent worktrees](#agent-worktrees) |
 
-One agent capability needs no client declaration and is listed for every AIR client:
+Two agent capabilities need no client declaration and are listed for every AIR client:
 
 | Agent capability | What it tells the client | Section |
 | --- | --- | --- |
+| `modelList` | AIR may send `modelList.revision` in `providers/set`. The agent lists the gateway models again for a new revision. The agent reads an `x_air` model list of the listing for any client. | [Model list](model-list.md) |
 | `knownModels` | The agent serves `_providers/models` without a session. The answer gives the Codex models, and the candidates that match one, each with the `knownId` of its Codex model. | [Known models](known-models.md) |
 
 The goal extension has no client capability.
@@ -245,6 +247,7 @@ The adapter sends these keys only to AIR. "AIR" in the gate column means that th
 | `sessionFailure` | `session_info_update._meta.jetbrains.air` or `PromptResponse._meta.jetbrains.air` | failure record | `sessionFailure` |
 | `subagent` | `tool_call._meta.jetbrains.air` of a `spawnAgent` collaboration item or a subagent activity item | `true` | AIR |
 | `contextCompaction` | `tool_call` and `tool_call_update` `_meta.jetbrains.air` of the synthetic compaction tool call | `{version: 1}` | AIR, when the client has no ACP compaction |
+| `modelList` | `providers/set` request `_meta.jetbrains.air` (client to agent) | `{revision}` | none |
 | `fork` | `session/fork` request `_meta.jetbrains.air` (client to agent) | `{version: 1, messageId, messageFingerprint?, messageOccurrence?}` | none |
 | `phase` | `agent_message_chunk._meta.jetbrains.air` | Codex message phase string | AIR |
 | `kind` | session mode `_meta.jetbrains.air` and `mode` config option value `_meta.jetbrains.air` | `standard`, `auto_review`, or `full_access` | AIR |
@@ -1370,6 +1373,8 @@ Ordinary list and batch requests contain no transcript text.
 The adapter reads paginated items through the app-server. Legacy history uses a bounded full-history read.
 Archived and old sessions remain eligible, including compressed rollouts.
 The projection excludes tools, reasoning, and non-text input.
+Assistant text is converted as in the chat: file citations become Markdown links resolved in the thread's directory,
+and the `<heartbeat>` block that a Codex App automation adds at the end of its answer is omitted.
 The current app-server exposes compaction markers without summary text.
 Such a marker preserves available matches and sets `truncated: true`; it creates no synthetic summary.
 A response beyond the projection budget also preserves complete messages and sets `truncated: true`.

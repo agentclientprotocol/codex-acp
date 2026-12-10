@@ -1,6 +1,7 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
+import {ResponseError} from 'vscode-jsonrpc/node';
 import {createAcpAgentRouter} from '../../AcpAgentRouter';
 import {AcpV2Connection} from '../../ACPSessionConnection';
 import {CodexAcpServer, type SessionFailure} from '../../CodexAcpServer';
@@ -600,6 +601,18 @@ describe('Session lifecycle over ACP v2', () => {
         expect(codexRequests).toEqual([]);
         expect(() => agent().getSessionState(sessionId)).toThrow(`Session ${sessionId} not found`);
         await expect(dump(error)).toMatchFileSnapshot('data/session-lifecycle-v2-resume-unknown-replay.json');
+    });
+
+    it('rejects resume of a session that cannot continue on the current model provider, same as v1', async () => {
+        const {connection, agent} = await connectV2Client({failMethod: {method: "thread/resume", error: new ResponseError(-32600,
+            "failed to load configuration: Cannot change this thread's model provider from `wire` to `custom-gateway` on resume.")}});
+        closeClient = () => connection.close();
+
+        const error = await connection.agent.request(acpV2.methods.agent.session.resume, {sessionId, cwd})
+            .then(() => null, (err) => ({code: err.code, message: err.message, data: err.data}));
+
+        expect(() => agent().getSessionState(sessionId)).toThrow(`Session ${sessionId} not found`);
+        await expect(dump(error)).toMatchFileSnapshot('data/session-lifecycle-v2-resume-provider-mismatch.json');
     });
 
     /** A turn with a prompt-inserted user message, a legacy one, an agent message and a tool call. */

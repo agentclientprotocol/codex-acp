@@ -31,6 +31,7 @@ export const AIR_CAPABILITY_NAMES = [
     "planContentDelta",
     "codexHooks",
     "historyTail",
+    "modelList",
 ];
 
 /** The client capabilities of each client profile. */

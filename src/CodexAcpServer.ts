@@ -7,7 +7,7 @@ import {isRecord} from "./permissions/json";
 import {validateInitialConfigOptions} from "./SessionConfigOptions";
 import {PermissionLifecycleContext} from "./permissions/lifecycle";
 import {CodexElicitationHandler} from "./CodexElicitationHandler";
-import {renderFileCitations} from "./CodexFileCitations";
+import {renderAgentMessageText} from "./agent-message-text/AgentMessageText";
 import {type CodexAuthRequest, getCodexAuthMethods, getCodexAuthMethodsV2, isCodexAuthRequest} from "./CodexAuthMethod";
 import {clientSupportsUrlElicitation} from "./ElicitationCapabilities";
 import type {ProviderStartupConfig} from "./CodexConfigOverride";
@@ -17,6 +17,7 @@ import {attributeMcpRequest} from "./mcp/McpRequestAttribution";
 import {getRequestedMcpServerNames, McpSessionStartup, parseMcpStartupAwaitTimeoutMs} from "./mcp/McpSessionStartup";
 import {
     CodexAcpClient,
+    type GatewayConfig,
     type JsonObject,
     OPENAI_PROVIDER_ID,
     type SessionMetadata,
@@ -124,6 +125,7 @@ import {SteeringQueue} from "./SteeringQueue";
 import type {TurnStartReservation} from "./TurnStartReservation";
 import type {QuotaMeta} from "./QuotaMeta";
 import {logger} from "./Logger";
+import {modelListCatalog, readBundledModelCatalog, writeModelCatalog} from "./ModelCatalog";
 import {settledWithin} from "./StdUtils";
 import type {ToolCallReports} from "./ToolCallReports";
 import {AcpClientDelivery} from "./AcpClientDelivery";
@@ -166,13 +168,18 @@ import {SubagentActivityReporter} from "./tool-calls/reporters/SubagentActivityR
 import {WebSearchReporter} from "./tool-calls/reporters/WebSearchReporter";
 import {
     clientSupportsBooleanConfigOptions,
+    changeSpeedTier,
     createFastModeConfigOption,
+    createUltrafastModeConfigOption,
     FAST_MODE_CONFIG_ID,
     FAST_MODE_OFF,
     FAST_MODE_ON,
-    modelSupportsFast,
-    resolveFastServiceTier,
-    serviceTierEnablesFast,
+    modelSpeedTiers,
+    type ModelSpeedTiers,
+    resolveServiceTier,
+    type SpeedTier,
+    speedTierFromServiceTier,
+    ULTRAFAST_MODE_CONFIG_ID,
 } from "./FastModeConfig";
 import packageJson from "../package.json";
 import {SteerLanding} from "./SteerLanding";
@@ -283,6 +290,7 @@ import {
     AIR_GOAL_KEY,
     AIR_EXTENSION_VERSION_KEY,
     AIR_META_KEY,
+    AIR_MODEL_LIST_KEY,
     AIR_KNOWN_MODELS_KEY,
     AIR_SESSION_FAILURE_KEY,
     AIR_SESSION_REWIND_KEY,
@@ -325,8 +333,8 @@ interface SessionOptionState {
     agentMode: AgentMode,
     availableAgentModes: AgentMode[],
     collaborationMode: ModeKind,
-    fastModeEnabled: boolean;
-    currentModelSupportsFast: boolean;
+    speedTier: SpeedTier | null;
+    currentModelSpeedTiers: ModelSpeedTiers;
     clientCapabilities: ClientCapabilities;
 }
 
@@ -684,6 +692,8 @@ export class CodexAcpServer {
     private providerUpdate: Promise<void> | null = null;
     /** The last provider update failed, so the app-server may not run the routing of the agent. */
     private providerUpdateFailed = false;
+    /** Counts the in-place model updates. A session that was being opened during one takes the new models. */
+    private modelListUpdates = 0;
     /**
      * Numbers `providers/set` and `providers/disable` requests in arrival order. A listing finishing after a newer
      * request was applied is dropped; a newer request that failed drops nothing.
@@ -1100,6 +1110,7 @@ export class CodexAcpServer {
                 AIR_CODEX_HOOKS_KEY,
                 AIR_HISTORY_TAIL_KEY,
                 ...(this.supportsSessionRewind() ? [AIR_SESSION_REWIND_KEY] : []),
+                AIR_MODEL_LIST_KEY,
                 AIR_KNOWN_MODELS_KEY,
                 ...this.sessionIndex.agentCapabilities(),
             ]
@@ -1108,6 +1119,7 @@ export class CodexAcpServer {
                 AIR_AGENT_FILE_CHANGE_REPORT_KEY,
                 AIR_CUSTOM_INSTRUCTIONS_KEY,
                 AIR_RECOMMENDED_CONFIG_VALUE_KEY,
+                AIR_MODEL_LIST_KEY,
                 AIR_KNOWN_MODELS_KEY,
                 ...this.sessionIndex.agentCapabilities(),
             ];
@@ -1282,7 +1294,7 @@ export class CodexAcpServer {
                 logger.log("Authentication completed");
             } else {
                 logger.log("Authentication required but no default auth request provided, return to IDE");
-                throw RequestError.authRequired();
+                throw RequestError.authRequired(undefined, requirement.reason);
             }
             return null;
         }
@@ -1501,6 +1513,7 @@ export class CodexAcpServer {
         // The app-server that loads the thread, read in the closure that loads it. A crash after the load makes the
         // session stale, see AppServerRecovery.
         let openGeneration = this.recovery?.generation ?? 0;
+        let modelListUpdates = this.modelListUpdates;
         // Registered before `thread/resume` is even sent, so a goal turn Codex auto-starts on the
         // resumed thread can't slip in before a handler exists; see `startCodexTurnTracker`.
         let settleTrackerReady: ((state: SessionState | null) => void) | null = null;
@@ -1515,6 +1528,7 @@ export class CodexAcpServer {
                 if (pendingResume) await pendingResume;
                 sessionMetadata = await this.runWithProcessCheck(() => {
                     openGeneration = this.recovery?.generation ?? 0;
+                    modelListUpdates = this.modelListUpdates;
                     mcpServerStartupVersion = readMcpServerStartupVersion();
                     return this.codexAcpClient.resumeSession(resumeRequest, () => {
                         resumeSubscribed = true;
@@ -1536,6 +1550,7 @@ export class CodexAcpServer {
             logger.log(`Fork existing session: ${forkRequest.sessionId}...`);
             sessionMetadata = await this.runWithProcessCheck(() => {
                 openGeneration = this.recovery?.generation ?? 0;
+                modelListUpdates = this.modelListUpdates;
                 mcpServerStartupVersion = readMcpServerStartupVersion();
                 return this.codexAcpClient.forkSession(
                     forkRequest,
@@ -1551,6 +1566,7 @@ export class CodexAcpServer {
             logger.log(`Create new session...`);
             sessionMetadata = await this.runWithProcessCheck(() => {
                 openGeneration = this.recovery?.generation ?? 0;
+                modelListUpdates = this.modelListUpdates;
                 mcpServerStartupVersion = readMcpServerStartupVersion();
                 return this.codexAcpClient.newSession(request as WithAcpMcpServers<acp.NewSessionRequest>);
             });
@@ -1624,6 +1640,7 @@ export class CodexAcpServer {
         }
         resumeSubscribed = false;
 
+        await this.takeModelsAfterOpen(sessionState, modelListUpdates);
         if (request.configOptions?.length) await this.applyInitialConfigOptions(sessionState, request.configOptions);
 
         const canPublishSessionUpdates = operation !== "fork";
@@ -1731,9 +1748,8 @@ export class CodexAcpServer {
      * A newer status, from any source, also makes it old. An old answer changes nothing.
      *
      * - A read that found no login needed sets the account of the session and pushes the auth status.
-     * - A read that found that the agent needs a login (`auth_required`), or that failed because the login
-     *   does not work ({@link isAccountReadAuthFailureError}, for example a revoked token), clears the account
-     *   and pushes the `none` status at once, with no second read. The client then shows a login request,
+     * - A read that found that the agent needs a login (`auth_required`) clears the account and pushes
+     *   the `none` status at once, with no second read. The client then shows a login request,
      *   as it does for an `auth_required` error of the load.
      * - A read that failed because another client logged in or out reads the account again and pushes it.
      * - An unavailable read changes nothing.
@@ -1767,7 +1783,7 @@ export class CodexAcpServer {
             },
             async error => {
                 if (!answerIsCurrent()) return;
-                if (isAuthRequiredError(error) || isAccountReadAuthFailureError(error)) {
+                if (isAuthRequiredError(error)) {
                     logger.log("A late account read found that the agent needs a login", {error: String(error)});
                     this.lastAccountRead = {account: null, requiresOpenaiAuth: true};
                     sessionState.account = null;
@@ -2970,7 +2986,7 @@ export class CodexAcpServer {
     private liveSessionOptions(previous: SessionState | undefined) {
         return previous && (this.recovery === null || this.recovery.sessionIsLive(previous)) ? {
             collaborationMode: previous.collaborationMode,
-            currentServiceTier: previous.fastModeEnabled ? "fast" : null,
+            currentServiceTier: previous.speedTier,
             activePermissionProfileId: previous.agentMode.permissionProfileId,
         } : undefined;
     }
@@ -3137,22 +3153,56 @@ export class CodexAcpServer {
         const request = ++this.providerRequests;
         // A provider restart can replace the client while the models are listed, so the routing goes to the current one.
         const gatewayConfig = await this.codexAcpClient.prepareProvider(params);
+        gatewayConfig.modelCatalog = await this.writeModelCatalogFile(gatewayConfig);
         if (this.appliedProviderRequest > request) {
             logger.log("providers/set dropped: a newer provider request was applied while the models were listed");
             return { };
         }
         this.appliedProviderRequest = request;
-        if (this.codexAcpClient.hasProviderRouting(gatewayConfig) && !this.providerUpdateFailed) {
+        const sameRouting = this.codexAcpClient.hasProviderRouting(gatewayConfig);
+        if (sameRouting && this.codexAcpClient.hasModelListRevision(gatewayConfig) && !this.providerUpdateFailed) {
             // The same routing again needs no restart. A restart would lose every session that Codex has not
             // persisted yet (no model turn). An update in flight that applies this routing still has to finish.
             logger.log("providers/set unchanged: the app-server is not restarted");
             await this.waitForProviderUpdate();
             return { };
         }
+        // A new revision with the same catalog: Codex reads nothing new, so the app-server stays.
+        const inPlace = sameRouting && this.codexAcpClient.hasModelCatalog(gatewayConfig);
+        if (sameRouting) {
+            logger.log(inPlace
+                ? "providers/set: a new model list revision with the same catalog; the sessions take the new models"
+                : "providers/set: a new model catalog of the same routing", {
+                revision: gatewayConfig.modelListRevision,
+            });
+        }
         this.codexAcpClient.setProvider(gatewayConfig);
         // The restarted app-server takes the listing too and does not list the models again.
-        await this.enqueueProviderUpdate((client) => client.setProvider(gatewayConfig));
+        await this.enqueueProviderUpdate((client) => client.setProvider(gatewayConfig), inPlace);
         return { };
+    }
+
+    /**
+     * Writes the model catalog file for the model list of `gatewayConfig` and returns its path, see
+     * `GatewayConfig.modelCatalog`. A `model_catalog_json` of the Codex config wins. When the bundled catalog cannot be
+     * read, Codex uses its fallback metadata for each model of the model list that it does not know, as without a catalog.
+     */
+    private async writeModelCatalogFile(gatewayConfig: GatewayConfig): Promise<string | null> {
+        const modelList = gatewayConfig.modelList;
+        const state = this.codexProcessState;
+        if (modelList === null || state?.config?.["model_catalog_json"] !== undefined) return null;
+        try {
+            const catalog = modelListCatalog(await readBundledModelCatalog(state?.codexPath), modelList);
+            if (catalog === null) return null;
+            const file = writeModelCatalog(catalog);
+            logger.log("The app-server gets the model catalog of the model list", {file});
+            return file;
+        } catch (error) {
+            logger.log("[WARN] The bundled model catalog of Codex cannot be read; the model list gets no catalog", {
+                error: error instanceof Error ? error.message : String(error),
+            });
+            return null;
+        }
     }
 
     async disableProvider(params: acp.DisableProviderRequest): Promise<acp.DisableProviderResponse> {
@@ -3165,9 +3215,19 @@ export class CodexAcpServer {
         return { };
     }
 
-    private async enqueueProviderUpdate(apply: (client: CodexAcpClient) => void): Promise<void> {
+    /**
+     * Queues a provider update. With `inPlace`, the open sessions take the new models without a restart, unless the
+     * update before it failed; then the app-server restarts.
+     */
+    private async enqueueProviderUpdate(apply: (client: CodexAcpClient) => void, inPlace = false): Promise<void> {
         const previous = this.providerUpdate?.catch(() => undefined) ?? Promise.resolve();
         const update = previous.then(async () => {
+            if (inPlace && !this.providerUpdateFailed) {
+                // A restart before this update may have replaced the client.
+                apply(this.codexAcpClient);
+                await this.refreshSessionModels();
+                return;
+            }
             if (this.sessions.size === 0 && !this.providerStartupConfigChanged()) {
                 return;
             }
@@ -3265,7 +3325,7 @@ export class CodexAcpServer {
                     session.asyncTasks.refresh();
                     settleTrackerReady(session);
                     logger.log("Resumed session after provider restart", {sessionId: session.sessionId});
-                    if (resumed) await this.applyResumedModels(session, replacement, resumed);
+                    if (resumed) await this.applySessionModels(session, replacement, (resumed as SessionMetadata).models);
                 } catch (error) {
                     settleTrackerReady(null);
                     if (error instanceof ThreadRefusedError || error instanceof SessionReplacedError
@@ -3431,7 +3491,7 @@ export class CodexAcpServer {
                     mcpServers: session.mcpServers ?? [],
                 }, onSubscribed, session.instructions);
                 // A session the provider restart failed to resume gets the models of the routing here.
-                await this.applyResumedModels(session, client, metadata);
+                await this.applySessionModels(session, client, metadata.models);
                 return {collaborationMode: metadata.collaborationMode};
             },
             applyCollaborationMode: (session, client) =>
@@ -3740,7 +3800,10 @@ export class CodexAcpServer {
     private changeLocalConfigOption(state: SessionOptionState, params: acp.InitialSessionConfigOption, preferredEffort?: string): void {
         switch (params.configId) {
             case FAST_MODE_CONFIG_ID:
-                this.applyFastModeChange(state, params);
+                this.applySpeedChange(state, "fast", params);
+                break;
+            case ULTRAFAST_MODE_CONFIG_ID:
+                this.applySpeedChange(state, "ultrafast", params);
                 break;
             case MODE_CONFIG_ID:
                 this.applyModeChange(state, this.stringConfigValue(params));
@@ -3770,16 +3833,13 @@ export class CodexAcpServer {
         }
     }
 
-    private applyFastModeChange(sessionState: SessionOptionState, params: acp.InitialSessionConfigOption): void {
+    private applySpeedChange(sessionState: SessionOptionState, tier: SpeedTier, params: acp.InitialSessionConfigOption): void {
         const value = params.value;
-        if (typeof value === "boolean") {
-            sessionState.fastModeEnabled = value;
-            return;
-        }
-        if (value !== FAST_MODE_ON && value !== FAST_MODE_OFF) {
+        if (typeof value !== "boolean" && value !== FAST_MODE_ON && value !== FAST_MODE_OFF) {
             throw RequestError.invalidParams();
         }
-        sessionState.fastModeEnabled = value === FAST_MODE_ON;
+        const enabled = value === true || value === FAST_MODE_ON;
+        sessionState.speedTier = changeSpeedTier(sessionState.speedTier, tier, enabled);
     }
 
     private stringConfigValue(params: acp.InitialSessionConfigOption): string {
@@ -3836,26 +3896,65 @@ export class CodexAcpServer {
     }
 
     /**
-     * Takes the models of a session that a provider restart resumed: the provider decides which models there are.
-     * The session keeps its model when it can, the way a resumed thread keeps its own; see `createModelId`.
+     * Gives each open session the models of the current routing in place, with a `config_option_update` for each one
+     * whose options change. A new model list with the same catalog needs no app-server restart; see `setProvider`.
      */
-    private async applyResumedModels(sessionState: SessionState, client: CodexAcpClient, resumed: SessionMetadata): Promise<void> {
-        await this.updateSessionConfig(sessionState, () => {
-            const {model, effort} = ModelId.fromString(sessionState.currentModelId);
-            sessionState.availableModels = resumed.models;
-            sessionState.currentModelId = client.createModelId(resumed.models, model, effort as ReasoningEffort).toString();
-            const currentModel = this.findCurrentModel(resumed.models, sessionState.currentModelId);
-            sessionState.supportedReasoningEfforts = currentModel?.supportedReasoningEfforts ?? [];
-            sessionState.supportedInputModalities = currentModel?.inputModalities ?? ["text", "image"];
-            sessionState.currentModelSupportsFast = modelSupportsFast(currentModel);
-        });
+    private async refreshSessionModels(): Promise<void> {
+        this.modelListUpdates++;
+        if (this.sessions.size === 0) return;
+        const appServer = this.ensureAppServer();
+        if (appServer) await appServer;
+        const client = this.codexAcpClient;
+        const models = await this.runWithProcessCheck(() => client.fetchAvailableModels(), client);
+        for (const session of this.sessions.values()) {
+            await this.applySessionModels(session, client, models);
+        }
+    }
+
+    /**
+     * Takes the models of a session after a provider change: of a session that a provider restart resumed, or of an
+     * open session for a new model list with the same catalog. The provider decides which models there are. The
+     * session keeps its model when it can, the way a resumed thread keeps its own; see `createModelId`.
+     */
+    private async applySessionModels(sessionState: SessionState, client: CodexAcpClient, models: Model[]): Promise<void> {
+        await this.updateSessionConfig(sessionState, () => this.setSessionModels(sessionState, client, models));
+    }
+
+    private setSessionModels(sessionState: SessionState, client: CodexAcpClient, models: Model[]): void {
+        const {model, effort} = ModelId.fromString(sessionState.currentModelId);
+        sessionState.availableModels = models;
+        sessionState.currentModelId = client.createModelId(models, model, effort as ReasoningEffort).toString();
+        const currentModel = this.findCurrentModel(models, sessionState.currentModelId);
+        sessionState.supportedReasoningEfforts = currentModel?.supportedReasoningEfforts ?? [];
+        sessionState.supportedInputModalities = currentModel?.inputModalities ?? ["text", "image"];
+        sessionState.currentModelSpeedTiers = modelSpeedTiers(currentModel);
+    }
+
+    /**
+     * Gives a session the current models when an in-place model update ran while the session was being opened: the
+     * update did not see the session yet. `modelListUpdates` is the count from before the open read its models. The
+     * response of the open has the models, so no `config_option_update` goes out. The open is done already, so on a
+     * failed read the session keeps the models that it was opened with.
+     */
+    private async takeModelsAfterOpen(sessionState: SessionState, modelListUpdates: number): Promise<void> {
+        if (this.modelListUpdates === modelListUpdates) return;
+        const client = this.codexAcpClient;
+        try {
+            const models = await this.runWithProcessCheck(() => client.fetchAvailableModels(), client);
+            this.setSessionModels(sessionState, client, models);
+        } catch (error) {
+            logger.log("[WARN] A session opened during a model list update keeps the models of its open", {
+                sessionId: sessionState.sessionId,
+                error: error instanceof Error ? error.message : String(error),
+            });
+        }
     }
 
     private applyModelAndEffort(sessionState: SessionOptionState, model: Model, effort: ReasoningEffort): void {
         sessionState.currentModelId = ModelId.fromComponents(model, effort).toString();
         sessionState.supportedReasoningEfforts = model.supportedReasoningEfforts;
         sessionState.supportedInputModalities = model.inputModalities;
-        sessionState.currentModelSupportsFast = modelSupportsFast(model);
+        sessionState.currentModelSpeedTiers = modelSpeedTiers(model);
     }
 
     async unstable_setSessionModel(params: LegacySetSessionModelRequest): Promise<LegacySetSessionModelResponse> {
@@ -3875,7 +3974,8 @@ export class CodexAcpServer {
         if (!model) throw new Error(`Unknown model ${params.modelId}`);
 
         let reasoningEffort: ReasoningEffort;
-        if (requestedEffort) {
+        // A model without effort options takes its default effort; see `createModelState`.
+        if (requestedEffort && model.supportedReasoningEfforts.length > 0) {
             const matchedEffort = findSupportedEffort(model.supportedReasoningEfforts, requestedEffort);
             if (!matchedEffort) {
                 throw new Error(`Unsupported reasoning effort ${requestedEffort} for model ${requestedModelName}`);
@@ -4250,8 +4350,8 @@ export class CodexAcpServer {
             agentMode: AgentMode.getInitialAgentMode(availableAgentModes, metadata.activePermissionProfileId),
             availableAgentModes,
             collaborationMode: metadata.collaborationMode,
-            fastModeEnabled: serviceTierEnablesFast(metadata.currentServiceTier),
-            currentModelSupportsFast: modelSupportsFast(model),
+            speedTier: speedTierFromServiceTier(metadata.currentServiceTier),
+            currentModelSpeedTiers: modelSpeedTiers(model),
             clientCapabilities: this.capabilities,
         };
         if (previous?.localConfigOverrides) {
@@ -4260,7 +4360,8 @@ export class CodexAcpServer {
             const selections: acp.InitialSessionConfigOption[] = [
                 {configId: MODEL_CONFIG_ID, value: model},
                 {configId: REASONING_EFFORT_CONFIG_ID, value: effort},
-                {configId: FAST_MODE_CONFIG_ID, type: "boolean", value: previous.fastModeEnabled},
+                {configId: FAST_MODE_CONFIG_ID, type: "boolean", value: previous.speedTier === "fast"},
+                {configId: ULTRAFAST_MODE_CONFIG_ID, type: "boolean", value: previous.speedTier === "ultrafast"},
                 {configId: MODE_CONFIG_ID, value: previous.agentMode.id},
             ];
             for (const entry of selections) {
@@ -4305,9 +4406,17 @@ export class CodexAcpServer {
                 ),
             );
         }
-        if (sessionState.currentModelSupportsFast) {
+        const speedTiers = sessionState.currentModelSpeedTiers;
+        if (speedTiers.fast) {
             configOptions.push(createFastModeConfigOption(
-                sessionState.fastModeEnabled,
+                sessionState.speedTier === "fast",
+                this.booleanConfigOptionsSupported,
+            ));
+        }
+        if (speedTiers.ultrafast) {
+            configOptions.push(createUltrafastModeConfigOption(
+                sessionState.speedTier === "ultrafast",
+                speedTiers.ultrafast,
                 this.booleanConfigOptionsSupported,
             ));
         }
@@ -4468,13 +4577,18 @@ export class CodexAcpServer {
 
     private createModelState(availableModels: Model[], selectedModelId: string): LegacySessionModelState {
         const allowedModels = availableModels
-            .flatMap((model) =>
-                model.supportedReasoningEfforts.map((effort) => ({
+            .flatMap((model) => {
+                // A model of the model list that Codex does not know can have no effort options. Offer it with its default effort.
+                const hasEfforts = model.supportedReasoningEfforts.length > 0;
+                const efforts = hasEfforts
+                    ? model.supportedReasoningEfforts
+                    : [{reasoningEffort: model.defaultReasoningEffort, description: ""}];
+                return efforts.map((effort) => ({
                     modelId: ModelId.fromComponents(model, effort.reasoningEffort).toString(),
                     name: `${formatModelDisplayName(model.displayName)} (${effort.reasoningEffort})`,
-                    description: `${model.description} ${effort.description}`,
-                }))
-            );
+                    description: hasEfforts ? `${model.description} ${effort.description}` : model.description,
+                }));
+            });
         return {
             availableModels: allowedModels,
             currentModelId: selectedModelId,
@@ -4526,12 +4640,14 @@ export class CodexAcpServer {
         // The app-server that loads the thread, read in the closure that loads it. A crash after the load makes the
         // session stale, see AppServerRecovery.
         let openGeneration = this.recovery?.generation ?? 0;
+        let modelListUpdates = this.modelListUpdates;
         try {
             try {
                 const pendingResume = this.recovery?.settleResume(request.sessionId);
                 if (pendingResume) await pendingResume;
                 sessionMetadata = await this.runWithProcessCheck(() => {
                     openGeneration = this.recovery?.generation ?? 0;
+                    modelListUpdates = this.modelListUpdates;
                     mcpServerStartupVersion = readMcpServerStartupVersion();
                     return this.codexAcpClient.loadSession(request, () => {
                         subscribed = true;
@@ -4618,6 +4734,7 @@ export class CodexAcpServer {
         }
         subscribed = false;
 
+        await this.takeModelsAfterOpen(sessionState, modelListUpdates);
         if (request.configOptions?.length) await this.applyInitialConfigOptions(sessionState, request.configOptions, settleTrackerReady);
 
         if (requestedMcpServers.length > 0 && mcpServerStartupVersion !== null) {
@@ -5259,11 +5376,14 @@ export class CodexAcpServer {
             case "subAgentActivity":
                 return [renderer.render(SubagentActivityReporter.activity(item, "completed", "start"))];
             case "agentMessage": {
+                const text = renderAgentMessageText(item.text, sessionState.cwd);
+                // A message that was only a heartbeat block has nothing to show.
+                if (text.length === 0) return [];
                 const meta = createMessagePhaseMeta(item.phase, sessionState.clientCapabilities.airClient);
                 return [{
                     sessionUpdate: "agent_message_chunk",
                     messageId: item.id,
-                    content: { type: "text", text: renderFileCitations(item.text, sessionState.cwd) },
+                    content: { type: "text", text },
                     ...(meta ? { _meta: meta } : {}),
                 }];
             }
@@ -6374,10 +6494,7 @@ export class CodexAcpServer {
                 throw RequestError.invalidRequest("The current model does not support image input");
             }
             const agentMode = sessionState.agentMode;
-            const serviceTier = resolveFastServiceTier(
-                sessionState.fastModeEnabled,
-                sessionState.currentModelSupportsFast,
-            );
+            const serviceTier = resolveServiceTier(sessionState.speedTier, sessionState.currentModelSpeedTiers);
             this.beginPromptTokenUsage(sessionState);
             ensurePendingTurnStart();
             // Snapshot right before dispatch (no await in between): if a turn is already

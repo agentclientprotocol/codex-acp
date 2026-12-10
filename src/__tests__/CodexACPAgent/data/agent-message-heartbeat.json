@@ -1,0 +1,16 @@
+{
+  "method": "sessionUpdate",
+  "args": [
+    {
+      "sessionId": "test-session-id",
+      "update": {
+        "sessionUpdate": "agent_message_chunk",
+        "messageId": "final-message",
+        "content": {
+          "type": "text",
+          "text": "Nothing new in [tickets.md](/test/cwd/tickets.md).\n\n"
+        }
+      }
+    }
+  ]
+}

@@ -491,7 +491,7 @@ describe('ACP v2 resume replay: native path primers and determinism', () => {
     });
 });
 
-describe('resume replay of Codex file citations', () => {
+describe('resume replay of Codex file citations and heartbeat blocks', () => {
     const citationTurns: Thread["turns"] = [{
         id: T2_ID,
         rootTurnId: null,
@@ -510,7 +510,13 @@ describe('resume replay of Codex file citations', () => {
             memoryCitation: null,
             delivery: null,
             questions: null,
-        }],
+        }, ...[
+            ["monitor-reply", "Nothing new.\n\n<heartbeat>\n<automation_id>monitor</automation_id>\n<decision>NOTIFY</decision>\n<message>Done.</message>\n</heartbeat>"],
+            ["heartbeat-only-reply", "<heartbeat><automation_id>monitor</automation_id><decision>DONT_NOTIFY</decision></heartbeat>"],
+        ].map(([id, text]) => ({
+            type: "agentMessage" as const, id: id!, text: text!,
+            phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null,
+        }))],
     }];
 
     afterEach(() => {
@@ -518,7 +524,7 @@ describe('resume replay of Codex file citations', () => {
         expectConformingV2SessionUpdates();
     });
 
-    it('replays citations as Markdown file links on v2', async () => {
+    it('replays citations as Markdown file links and drops heartbeat blocks on v2', async () => {
         const {connection, updates} = await connectV2Client({replayTurns: citationTurns});
         try {
             await connection.agent.request(acpV2.methods.agent.session.resume, {
@@ -534,7 +540,7 @@ describe('resume replay of Codex file citations', () => {
         await expect(dump(chunks)).toMatchFileSnapshot('data/v2-resume-replay-file-citations.json');
     });
 
-    it('replays citations as Markdown file links on v1', async () => {
+    it('replays citations as Markdown file links and drops heartbeat blocks on v1', async () => {
         const fixture = createCodexMockTestFixture();
         const agent = fixture.getCodexAcpAgent();
         const codexAcpClient = fixture.getCodexAcpClient();

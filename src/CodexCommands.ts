@@ -3,7 +3,7 @@ import type {AvailableCommand} from "@agentclientprotocol/sdk/unstable";
 import {ACPSessionConnection, type AcpClientConnection} from "./ACPSessionConnection";
 import {AIR_COMMAND_ACTION_KEY, AIR_SKILL_PATH_KEY, airOnlyMeta} from "./AirExtension";
 import type {CodexAcpClient} from "./CodexAcpClient";
-import type {RateLimitSnapshot, ReviewTarget, SkillsListEntry, SkillsListParams, TurnCompletedNotification} from "./app-server/v2";
+import type {RateLimitSnapshot, ReviewTarget, SkillsListEntry, SkillsListParams, SpendControlUnit, TurnCompletedNotification} from "./app-server/v2";
 import type {SessionState} from "./CodexAcpServer";
 import {createRateLimitsMap, type RateLimitsMap} from "./RateLimitsMap";
 import type {TokenCount} from "./TokenCount";
@@ -694,14 +694,16 @@ export class CodexCommands {
 
         if (rateLimits.individualLimit) {
             const limit = rateLimits.individualLimit;
-            const used = this.formatCreditAmount(limit.used);
-            const total = this.formatCreditAmount(limit.limit);
+            const unit = limit.unit ?? "credit";
+            const used = this.formatSpendAmount(limit.used, unit);
+            const total = this.formatSpendAmount(limit.limit, unit);
             if (used !== null && total !== null) {
                 const percentLeft = Math.round(Math.min(100, Math.max(0, limit.remainingPercent)));
                 const resetDate = new Date(limit.resetsAt * 1000)
                     .toLocaleDateString("en-US", {month: "short", day: "numeric"});
+                const units = unit === "credit" ? " credits" : "";
                 lines.push(
-                    `**${prefix}individual spend limit:** ${percentLeft}% left (${used} of ${total} credits used; resets ${resetDate})`,
+                    `**${prefix}individual spend limit:** ${percentLeft}% left (${used} of ${total}${units} used; resets ${resetDate})`,
                 );
             }
         }
@@ -709,7 +711,7 @@ export class CodexCommands {
         return lines;
     }
 
-    private formatCreditAmount(raw: string): string | null {
+    private formatSpendAmount(raw: string, unit: SpendControlUnit): string | null {
         const trimmed = raw.trim();
         if (trimmed.length === 0) {
             return null;
@@ -717,6 +719,9 @@ export class CodexCommands {
         const value = Number(trimmed);
         if (!Number.isFinite(value) || value < 0) {
             return null;
+        }
+        if (unit === "usd") {
+            return value.toLocaleString("en-US", {style: "currency", currency: "USD"});
         }
         return Math.round(value).toLocaleString("en-US");
     }

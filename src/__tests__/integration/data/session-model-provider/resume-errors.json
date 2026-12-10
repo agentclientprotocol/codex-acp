@@ -1,0 +1,19 @@
+{
+  "mismatch": {
+    "code": -32600,
+    "data": {
+      "reason": "model_provider_mismatch",
+      "sessionId": "<mock chat>",
+      "modelProvider": "mock",
+      "currentModelProvider": "custom-gateway"
+    }
+  },
+  "notConfigured": {
+    "code": -32600,
+    "data": {
+      "reason": "model_provider_not_configured",
+      "sessionId": "<gateway chat>",
+      "modelProvider": "custom-gateway"
+    }
+  }
+}
