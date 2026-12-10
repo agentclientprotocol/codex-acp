@@ -834,21 +834,6 @@ describe('Session lifecycle over ACP v2', () => {
         await expect(dump(error)).toMatchFileSnapshot('data/session-lifecycle-v2-fork-invalid-params.json');
     });
 
-    it('rejects fork of an unknown session with its ACP ID', async () => {
-        const {connection} = await connectV2Client({
-            failMethod: {method: "thread/fork", error: new Error("no rollout found for thread id unknown-source")},
-        });
-        closeClient = () => connection.close();
-
-        const error = await connection.agent.request(acpV2.methods.agent.session.fork, {
-            sessionId: "unknown-source",
-            cwd,
-            mcpServers: [],
-        }).then(() => null, (err) => ({code: err.code, message: err.message, data: err.data}));
-
-        await expect(dump(error)).toMatchFileSnapshot('data/session-lifecycle-v2-fork-unknown-session.json');
-    });
-
     it('does not register session/load on v2', async () => {
         const {connection} = await connectV2Client();
         closeClient = () => connection.close();

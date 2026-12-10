@@ -625,7 +625,7 @@ describe("_session/rewind, cursor anchors after a load", () => {
             await settle();
 
             expect(wireCursors(client).at(-1)).toMatchObject({
-                cursorId: "before:turn-2b",
+                cursorId: `before:@${sessionId}:turn-2b`,
                 anchor: {type: "agent_message", messageId: "agent-1", position: "after"},
             });
         } finally {

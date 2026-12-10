@@ -5114,7 +5114,7 @@ export class CodexAcpServer {
         if (sessionState.lastEndedTurnId === null || last === undefined || anchor === null) return;
         if (last === sessionState.endCursorEntity || !clientSupportsCursors(this.clientCapabilities)) return;
         sessionState.endCursorEntity = last;
-        const cursor = endCursorUpdate(sessionState.lastEndedTurnId, anchor);
+        const cursor = endCursorUpdate(sessionState.sessionId, sessionState.lastEndedTurnId, anchor);
         entities.recordCursor(sessionState.sessionId, cursor.cursorId, last);
         await send(cursor);
     }
@@ -5133,7 +5133,7 @@ export class CodexAcpServer {
         for (const update of updates) {
             await session.replayUpdate(update, replayedEntities);
         }
-        const cursor = cursors.cursorAfter(item, updates);
+        const cursor = cursors.cursorAfter(session.sessionId, item, updates);
         if (cursor !== null && clientSupportsCursors(this.clientCapabilities)) {
             entities.recordCursor(session.sessionId, cursor.cursorId, before);
             await session.replayUpdate(this.cursorForClient(cursor, sessionState), replayedEntities);
@@ -5834,7 +5834,7 @@ export class CodexAcpServer {
                 }
                 // The cursor anchors before a message that the client does not hold.
                 if (messageSent && startedTurn?.cursor) {
-                    await this.publishCursor(session, beforeUserMessageCursorUpdate(startedTurn.turnId, messageId));
+                    await this.publishCursor(session, beforeUserMessageCursorUpdate(sessionId, startedTurn.turnId, messageId));
                 }
                 resolve({messageId});
                 if (startedTurn?.adopted) {
@@ -6302,7 +6302,7 @@ export class CodexAcpServer {
                         pendingTurnStart?.resolve(turnId);
                         // v2 reports its cursor when the user message is inserted.
                         if (cursor && liveCursorAnchor !== null && this.protocolVersion === 1) {
-                            const cursorUpdate = forkCursorUpdate(turnId, liveCursorAnchor);
+                            const cursorUpdate = forkCursorUpdate(params.sessionId, turnId, liveCursorAnchor);
                             this.clientDelivery.entities.recordCursor(params.sessionId, cursorUpdate.cursorId, liveCursorBefore);
                             void this.publishCursor(
                                 new ACPSessionConnection(this.connection, params.sessionId),

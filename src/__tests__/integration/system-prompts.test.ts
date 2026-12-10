@@ -96,7 +96,7 @@ describeIntegration("integration: client system prompts", () => {
         try {
             const initialized = await request("initialize", version === 1 ? {
                 protocolVersion: 1, clientInfo: {name: "prompt-test", version: "1"},
-                clientCapabilities: {auth: {_meta: {gateway: true}}},
+                clientCapabilities: {auth: {_meta: {gateway: true}}, session: {cursors: {}}},
             } : {
                 protocolVersion: 2, info: {name: "prompt-test", version: "1"},
                 capabilities: {auth: {_meta: {gateway: true}}},
@@ -123,11 +123,29 @@ describeIntegration("integration: client system prompts", () => {
             await run(sessionId, "/compact");
             await expectInstructions(sessionId, "UPDATED_CLIENT_INSTRUCTIONS", "ORIGINAL_CLIENT_INSTRUCTIONS");
 
+            const sourceCursor = updates.filter(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "cursor_update"
+                && entry.update.anchor.position === "after").at(-1)?.update.cursorId;
+            expect(sourceCursor).toBeDefined();
+            const forkBoundary = updates.length;
             const fork = await request("session/fork", {
                 sessionId, cwd, mcpServers: [], systemPrompt: systemPrompt("FORK_CLIENT_INSTRUCTIONS"),
             });
+            expect(updates.slice(forkBoundary).filter(entry => entry.sessionId === fork.sessionId)
+                .some(({update}) => ["user_message_chunk", "agent_message_chunk", "cursor_update"].includes(update.sessionUpdate))).toBe(false);
+            await expect(context.request("session/fork", {sessionId: fork.sessionId, cwd, mcpServers: [], cursorId: sourceCursor},
+                {cancellationSignal: AbortSignal.timeout(15_000)})).rejects.toMatchObject({code: -32602});
             await run(fork.sessionId, "/compact");
             await expectInstructions(fork.sessionId, "FORK_CLIENT_INSTRUCTIONS", "UPDATED_CLIENT_INSTRUCTIONS");
+
+            await request(version === 1 ? "session/load" : "session/resume", {sessionId: fork.sessionId, cwd, mcpServers: [],
+                ...(version === 2 ? {replayFrom: {type: "start"}} : {})});
+            const forkCursors = updates.filter(entry => entry.sessionId === fork.sessionId && entry.update.sessionUpdate === "cursor_update");
+            expect(forkCursors.length).toBeGreaterThan(0);
+            expect(forkCursors.map(({update}) => update.cursorId)).not.toContain(sourceCursor);
+            const refork = await request("session/fork", {
+                sessionId: fork.sessionId, cwd, mcpServers: [], cursorId: forkCursors.at(-1)!.update.cursorId,
+            });
+            await request("session/close", {sessionId: refork.sessionId});
 
             await request(version === 1 ? "session/load" : "session/resume", {
                 sessionId, cwd, mcpServers: [], systemPrompt: systemPrompt("REPLAY_CLIENT_INSTRUCTIONS"),

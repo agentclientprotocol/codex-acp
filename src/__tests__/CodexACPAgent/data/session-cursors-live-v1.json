@@ -1,6 +1,6 @@
 [
   {
-    "cursorId": "after:turn-1",
+    "cursorId": "after:@thread-1:turn-1",
     "capabilities": {
       "fork": {}
     },
@@ -12,7 +12,7 @@
     "sessionUpdate": "cursor_update"
   },
   {
-    "cursorId": "before:turn-2",
+    "cursorId": "before:@thread-1:turn-2",
     "capabilities": {
       "fork": {}
     },
@@ -24,7 +24,7 @@
     "sessionUpdate": "cursor_update"
   },
   {
-    "cursorId": "before:turn-3",
+    "cursorId": "before:@thread-1:turn-3",
     "capabilities": {
       "fork": {}
     },
@@ -36,7 +36,7 @@
     "sessionUpdate": "cursor_update"
   },
   {
-    "cursorId": "after:turn-3",
+    "cursorId": "after:@thread-1:turn-3",
     "capabilities": {
       "fork": {}
     },

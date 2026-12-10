@@ -55,9 +55,12 @@ async function runTurn(client: PromptSession, version: 1 | 2, index: number, id:
 
 describe("session cursors: cursor ids", () => {
     it("round-trips a turn id and rejects ids that are no cursor", () => {
-        expect(turnIdOfCursor(cursorIdForTurn("turn-7"))).toBe("turn-7");
-        expect(turnIdOfCursor("turn-7")).toBeNull();
-        expect(turnIdOfCursor("before:")).toBeNull();
+        const owner = "parent:fork/%";
+        const id = cursorIdForTurn(owner, "turn-7");
+        expect(turnIdOfCursor(id, owner)).toBe("turn-7");
+        expect(turnIdOfCursor(id, "parent")).toBeNull();
+        expect(turnIdOfCursor("turn-7", sessionId)).toBeNull();
+        expect(turnIdOfCursor("before:", sessionId)).toBeNull();
     });
 });
 
@@ -88,9 +91,9 @@ describe.each([1, 2] as const)("session cursors, live, ACP v%s", version => {
 
         // v2 reports the end of a turn that Codex started itself, with its `idle`. v1 has no such state.
         expect(cursors(client).map(cursor => cursor["cursorId"])).toEqual([
-            ...(version === 2 ? ["after:goal-turn"] : []),
-            "before:turn-1",
-            "after:turn-1",
+            ...(version === 2 ? [`after:@${sessionId}:goal-turn`] : []),
+            `before:@${sessionId}:turn-1`,
+            `after:@${sessionId}:turn-1`,
         ]);
     });
 
@@ -255,16 +258,16 @@ describe("session cursors, replay", () => {
 
         // v1 anchors after the reply of the first prompt, v2 before the user message.
         await runTurn(client, version, 1, "turn-7");
-        expect(beforeCursorIds(client)).toEqual(["before:turn-7"]);
+        expect(beforeCursorIds(client)).toEqual([`before:@${sessionId}:turn-7`]);
     });
 
     it("anchors the live cursor of a v1 prompt after the last replayed entity", async () => {
         await load(1, cursorCapabilities);
         await runTurn(client, 1, 0, "turn-6");
 
-        expect(cursors(client).find(cursor => cursor["cursorId"] === "before:turn-6")).toEqual({
+        expect(cursors(client).find(cursor => cursor["cursorId"] === `before:@${sessionId}:turn-6`)).toEqual({
             sessionUpdate: "cursor_update",
-            cursorId: "before:turn-6",
+            cursorId: `before:@${sessionId}:turn-6`,
             capabilities: {fork: {}},
             anchor: {type: "agent_message", messageId: "a5", position: "after"},
         });

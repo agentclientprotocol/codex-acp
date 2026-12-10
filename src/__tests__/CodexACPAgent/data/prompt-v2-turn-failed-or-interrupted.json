@@ -65,7 +65,7 @@
       },
       {
         "sessionUpdate": {
-          "cursorId": "after:turn-1",
+          "cursorId": "after:@thread-1:turn-1",
           "capabilities": {
             "fork": {}
           },
@@ -155,7 +155,7 @@
       },
       {
         "sessionUpdate": {
-          "cursorId": "before:turn-2",
+          "cursorId": "before:@thread-1:turn-2",
           "capabilities": {
             "fork": {}
           },
@@ -177,7 +177,7 @@
       },
       {
         "sessionUpdate": {
-          "cursorId": "after:turn-2",
+          "cursorId": "after:@thread-1:turn-2",
           "capabilities": {
             "fork": {}
           },

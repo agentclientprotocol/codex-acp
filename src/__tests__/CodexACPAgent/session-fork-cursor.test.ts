@@ -80,6 +80,24 @@ describe.each([1, 2] as const)("session/fork at a cursor, ACP v%s", version => {
         expect(forkParams).toEqual([]);
     });
 
+    it("reports the missing source session ID even when no cursor was requested", async () => {
+        await connect();
+        client.setCodexResponse("thread/fork", async () => { throw new Error("no rollout found for thread id unknown-source"); });
+        const error = await fork({sessionId: "unknown-source"}).then(() => null, err =>
+            ({code: err.code, message: err.message, data: err.data}));
+        await expect(dump(error)).toMatchFileSnapshot("data/session-fork-unknown-source.json");
+    });
+
+    it("accepts a legacy cursor on a fork only for a turn known to have started after the fork", async () => {
+        await connect();
+        client.setCodexResponse("thread/read", async () => ({thread: {...createThread(), id: forkId, forkedFromId: sessionId, createdAt: 200}}));
+        client.setCodexResponse("thread/turns/list", async () => ({data: turns.map(turn => ({
+            ...turn, startedAt: turn.id === "turn-3" ? 201 : 199,
+        })), nextCursor: null}));
+        await expect(fork({sessionId: forkId, cursorId: "after:turn-1"})).rejects.toMatchObject({code: -32602});
+        await expect(fork({sessionId: forkId, cursorId: "before:turn-3"})).resolves.toHaveProperty("sessionId");
+    });
+
     it("rejects a cursor on a subagent session", async () => {
         await connect();
         vi.spyOn(client.agent as unknown as {isRestrictedChild(id: string): boolean}, "isRestrictedChild").mockReturnValue(true);

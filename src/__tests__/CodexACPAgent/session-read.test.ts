@@ -365,7 +365,7 @@ describe("_session/read", () => {
                 const cursor = v1Updates.find(u => u.update.sessionUpdate === "cursor_update");
                 expect(cursor?.update).toMatchObject({
                     sessionUpdate: "cursor_update",
-                    cursorId: "before:019c6e27-0000-7000-8000-000000000002",
+                    cursorId: `before:@${sessionId}:019c6e27-0000-7000-8000-000000000002`,
                     capabilities: {fork: {}},
                 });
             } else {
@@ -1117,7 +1117,7 @@ describe("_session/read", () => {
         const sent = retry.updates.map(({update}) => update);
         const user = sent.findIndex(update => update.sessionUpdate === "user_message_chunk");
         expect(user).toBeGreaterThanOrEqual(0);
-        expect(sent[user + 1]).toMatchObject({cursorId: `before:${turnId}`, capabilities: {fork: {}}, anchor: {position: "before"}});
+        expect(sent[user + 1]).toMatchObject({cursorId: `before:@${sessionId}:${turnId}`, capabilities: {fork: {}}, anchor: {position: "before"}});
         expect(agentTexts(retry.updates)).toEqual([[sessionId, "APPENDED MESSAGE"]]);
         expect(terminalOutput(retry.updates)).toEqual([version === 1 ? "APPENDED OUTPUT\n" : "APPENDED OUTPUT\r\n"]);
         expect([...transcript(first.updates), ...transcript(retry.updates)]).toEqual(transcript((await read()).updates));
