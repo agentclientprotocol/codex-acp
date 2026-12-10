@@ -92,7 +92,7 @@ async function serve(request: acp.McpOperationContext): Promise<acp.McpOutcome> 
 }
 
 /** Inspect the HTTP stream directly: the app-server tool-call response contains only its final result. */
-async function expectProgressAndError(http: acp.McpServerHttp) {
+async function callMissingTool(http: acp.McpServerHttp) {
     const response = await fetch(http.url, {
         method: "POST",
         signal: AbortSignal.timeout(5000),
@@ -104,12 +104,11 @@ async function expectProgressAndError(http: acp.McpServerHttp) {
         body: JSON.stringify({jsonrpc: "2.0", id: 7, method: "tools/call",
             params: acp.withMcpRequestMeta({name: "missing", _meta: {progressToken: progress.progressToken}})}),
     });
-    expect(response.headers.get("content-type")).toContain("text/event-stream");
+    const type = response.headers.get("content-type");
+    if (type?.includes("application/json")) return [await response.json()];
+    expect(type).toContain("text/event-stream");
     const data = (await response.text()).split("\n").filter(line => line.startsWith("data:"));
-    expect(data.map(line => JSON.parse(line.slice(5)))).toEqual([
-        {jsonrpc: "2.0", method: "notifications/progress", params: progress},
-        {jsonrpc: "2.0", id: 7, error},
-    ]);
+    return data.map(line => JSON.parse(line.slice(5)));
 }
 
 // Drive the bundled Codex MCP client directly; no model, API key, or external MCP server.
@@ -140,7 +139,10 @@ describeIntegration("integration: MCP-over-ACP", () => {
             });
             return new CodexAcpServer(connection, client);
         });
-        const routed = router.connect(acp.ndJsonStream(outgoing.writable, incoming.readable));
+        const outerErrors: number[] = [];
+        const routed = router.connect(acp.ndJsonStream(outgoing.writable, observed(incoming.readable, message => {
+            if (message.error) outerErrors.push(message.error.code);
+        })));
         const stream = acp.ndJsonStream(incoming.writable, outgoing.readable);
         const provider = new acp.McpOverAcpProvider();
         const requests: acp.McpOperationContext[] = [];
@@ -160,10 +162,11 @@ describeIntegration("integration: MCP-over-ACP", () => {
                 }
             }
             const {agent, closeSession} = await connectClient(version, stream, provider);
-            const {declaration} = provider.registerServer(agent, {name: "client tools", handler: request => {
+            const registration = provider.registerServer(agent, {name: "client tools", handler: request => {
                 requests.push(request);
                 return serve(request);
             }});
+            const {declaration} = registration;
             const session = await agent.buildSession(cwd)
                 .withMcpServer(declaration)
                 .withMcpServer({type: "http", name: "legacy_http", url: legacy.url, headers: []})
@@ -190,7 +193,14 @@ describeIntegration("integration: MCP-over-ACP", () => {
 
             await closeSession(session.sessionId);
             expect((await fetch(endpoint.url)).status).toBe(401);
-            await expectProgressAndError(endpoint); // The registration belongs to the connection, not the session.
+            expect(await callMissingTool(endpoint)).toEqual([
+                {jsonrpc: "2.0", method: "notifications/progress", params: progress},
+                {jsonrpc: "2.0", id: 7, error},
+            ]);
+            expect(outerErrors).toEqual([]);
+            await registration.dispose();
+            expect(await callMissingTool(endpoint)).toMatchObject([{id: 7, error: {code: -33001}}]);
+            expect(outerErrors).toEqual([-32002]);
         } finally {
             await incoming.writable.close();
             await routed.closed;

@@ -19,7 +19,7 @@ Use `session/options` to populate a settings picker before opening a session. Ch
 }
 ```
 
-`cwd` is required. It and every entry in `additionalDirectories` must be absolute paths. An omitted or null directory list means no additional roots. Omit `sessionId` or pass null for a new session. To preview a restore or fork, pass the existing session's ID and workspace.
+`cwd` is required. It and every entry in `additionalDirectories` must be absolute paths. Omit `additionalDirectories` or send `[]` to use only `cwd`. Omit `sessionId` or pass null for a new session. To preview a restore or fork, pass the existing session's ID and workspace.
 
 The adapter reads workspace configuration, the model catalog, and available thread settings. A preview leaves session history and `session/list` unchanged and emits no `session/update`. Supply MCP servers on the setup request only. The v2 preview includes built-in commands. Use the setup response and subsequent command updates for the session's full command list.
 
@@ -52,7 +52,7 @@ Send the chosen entries in the order shown by the preview. This example uses ACP
 
 Use each option's `id` in v1 or `configId` in v2 as the entry's `configId`. For a select option, send a string value ID. V1 lets you omit `type: "id"`. For a boolean option, send `type: "boolean"` and a boolean value. V1 clients receive boolean options when they advertise `clientCapabilities.session.configOptions.boolean: {}`.
 
-An omitted, null, or empty `configOptions` list keeps the setup defaults. Restore requests apply entries on top of the restored settings, before any v2 history replay. Fork requests apply them to the new fork. The requesting client receives the final values in the setup response without a separate `config_option_update` for these entries.
+When sending `configOptions`, use an array. Omit it or send `[]` to keep the setup defaults. Restore requests apply entries on top of the restored settings, before any v2 history replay. Fork requests apply them to the new fork. The requesting client receives the final values in the setup response without a separate `config_option_update` for these entries.
 
 - The adapter applies entries in order. Selecting a model can change the reasoning efforts and speed settings available to the next entry.
 - An unknown option, a stale value, a supported value type that no longer matches the option, or a value refused by Codex is skipped. Later entries still apply.
