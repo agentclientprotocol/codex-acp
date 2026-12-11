@@ -454,6 +454,10 @@ const PLAN_IMPLEMENTATION_MESSAGE_ID_PREFIX = "codex-acp:plan-implementation:";
 const NO_ACTIVE_TURN_RETRY_DELAYS_MS = [25, 50, 100, 200, 400];
 const AUTH_STATUS_QUERY_TIMEOUT_MS = 100;
 
+function foregroundFromThreadStatus(status?: Thread["status"]): boolean | "unknown" {
+    return status?.type === "notLoaded" ? "unknown" : status?.type === "active";
+}
+
 /**
  * How long after its start `session/load` waits for the account read when `thread/resume` is done or failed.
  * A missing login needs no network call, so the read answers fast and the load fails with `auth_required`.
@@ -1518,8 +1522,9 @@ export class CodexAcpServer {
                     openGeneration = this.recovery?.generation ?? 0;
                     modelListUpdates = this.modelListUpdates;
                     mcpServerStartupVersion = readMcpServerStartupVersion();
-                    return this.codexAcpClient.resumeSession(resumeRequest, () => {
+                    return this.codexAcpClient.resumeSession(resumeRequest, status => {
                         resumeSubscribed = true;
+                        this.queueResumedForeground(resumeRequest.sessionId, trackerReady, status);
                     }, previousInstructions, this.liveSessionOptions(this.sessions.get(resumeRequest.sessionId)));
                 });
             } catch (err) {
@@ -1834,7 +1839,7 @@ export class CodexAcpServer {
         this.clientDelivery.openSession(sessionState.sessionId);
         const v2 = AcpV2Connection.of(this.connection);
         if (v2) {
-            v2.restoreForegroundState(sessionState.sessionId, threadStatus?.type === "notLoaded" ? "unknown" : threadStatus?.type === "active");
+            v2.restoreForegroundState(sessionState.sessionId, foregroundFromThreadStatus(threadStatus));
             const metadata = threadStatus ? {codex: {threadStatus}} : null;
             // Seeding is queued before new live events; metadata belongs to the active session lifetime.
             if (previous) {
@@ -1942,9 +1947,14 @@ export class CodexAcpServer {
         }
         // Active with no waits means Codex is running, even when no item is currently streaming.
         // Nonempty flags only count pending requests; they do not prove aggregate blocking.
-        if (event.method === "thread/status/changed" && event.params.threadId === sessionState.sessionId
-            && event.params.status.type === "active" && event.params.status.activeFlags.length === 0) {
-            await this.reportCodexTurnState(sessionState.sessionId, {state: "running"});
+        if (event.method === "thread/status/changed" && event.params.threadId === sessionState.sessionId) {
+            const status = event.params.status;
+            if (status.type === "active" && status.activeFlags.length === 0) {
+                await this.reportCodexTurnState(sessionState.sessionId, {state: "running"});
+            } else if (status.type === "idle" && !this.isSessionBusy(sessionState.sessionId)
+                && v2?.restoreForegroundState(sessionState.sessionId, false)) {
+                await v2.snapshotForegroundState(sessionState.sessionId);
+            }
         }
         if ((event.method === "item/started" || event.method === "item/completed")
             && event.params.threadId === sessionState.sessionId
@@ -2518,6 +2528,19 @@ export class CodexAcpServer {
             await v2.snapshotSessionInfo(sessionId, state.sessionTitle);
             v2.setBackgroundSync([sessionId], false);
             await v2.snapshotForegroundState(sessionId);
+        });
+    }
+
+    /** Order the resume reply after earlier unloads and before work received during the rest of setup. */
+    private queueResumedForeground(sessionId: string, ready: Promise<SessionState | null>, status: Thread["status"]): void {
+        const v2 = AcpV2Connection.of(this.connection);
+        if (!v2) return;
+        const client = this.codexAcpClient;
+        client.enqueueSessionNotification(sessionId, async () => {
+            const state = await ready;
+            if (state && client === this.codexAcpClient && this.sessions.get(sessionId) === state) {
+                v2.restoreForegroundState(sessionId, foregroundFromThreadStatus(status));
+            }
         });
     }
 
@@ -4516,8 +4539,9 @@ export class CodexAcpServer {
                     openGeneration = this.recovery?.generation ?? 0;
                     modelListUpdates = this.modelListUpdates;
                     mcpServerStartupVersion = readMcpServerStartupVersion();
-                    return this.codexAcpClient.loadSession(request, () => {
+                    return this.codexAcpClient.loadSession(request, status => {
                         subscribed = true;
+                        this.queueResumedForeground(request.sessionId, trackerReady, status);
                     }, previousInstructions, this.liveSessionOptions(this.sessions.get(request.sessionId)));
                 });
             } catch (err) {

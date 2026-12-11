@@ -4,8 +4,10 @@
  */
 
 import path from "node:path";
+import {RequestError} from "@agentclientprotocol/sdk/unstable";
 import type {CodexAppServerClient} from "./CodexAppServerClient";
 import {
+    errorText,
     isInvalidThreadIdError,
     isMissingArchivedRolloutError,
     isMissingRolloutError,
@@ -105,6 +107,10 @@ export async function deleteThread(client: CodexAppServerClient, threadId: strin
         return "done";
     } catch (err) {
         if (isMissingThreadError(err)) return "missing";
+        const details = errorText(err);
+        if (details === `cannot delete thread ${threadId}: forked history still references it`) {
+            throw RequestError.invalidRequest({reason: "forked_history_in_use", sessionId: threadId, details}, details);
+        }
         throw err;
     }
 }

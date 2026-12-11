@@ -418,7 +418,7 @@ describe("ACP session close", () => {
         const codexAcpClient = fixture.getCodexAcpClient();
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
         vi.spyOn(codexAcpClient, "resumeSession").mockImplementation(async (_request, onSubscribed) => {
-            onSubscribed?.();
+            onSubscribed?.({type: "idle"});
             throw new Error("model list failed");
         });
         const closeSessionSpy = vi.spyOn(codexAcpClient, "closeSession").mockResolvedValue();
@@ -438,7 +438,7 @@ describe("ACP session close", () => {
         const codexAcpClient = fixture.getCodexAcpClient();
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
         vi.spyOn(codexAcpClient, "resumeSession").mockImplementation(async (_request, onSubscribed) => {
-            onSubscribed?.();
+            onSubscribed?.({type: "idle"});
             return createSessionMetadata();
         });
         vi.spyOn(codexAcpClient, "getAccount").mockRejectedValue(new Error("account read failed"));

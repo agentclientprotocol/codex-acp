@@ -5,6 +5,7 @@ import {
     sessionId,
     turnId,
     cwd,
+    codexResponse,
     connectSession,
     userMessageItem,
     itemCompleted,
@@ -178,11 +179,18 @@ describe('agent-initiated Codex turns over ACP v2', () => {
     it('reports lost root observability as unknown, then uses the fresh resume observation', async () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
+        const unload = () => client.emit({method: "thread/status/changed", params: {threadId: sessionId, status: {type: "notLoaded"}}});
         client.emit(turnStarted("unowned"));
-        client.emit({method: "thread/status/changed", params: {threadId: sessionId, status: {type: "notLoaded"}}});
+        unload();
         await client.waitForNotifications();
         await client.request("session/resume", {sessionId, cwd});
         expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "unknown"}, {state: "idle"}]);
+        client.setCodexResponse("model/list", async () => {
+            unload();
+            return codexResponse("model/list");
+        });
+        await client.request("session/resume", {sessionId, cwd});
+        expect(stateUpdates(client.transcript).at(-1)).toEqual({state: "unknown"});
     });
 
     it('withdraws an unowned turn’s pending approval without waiting for a late answer', async () => {
