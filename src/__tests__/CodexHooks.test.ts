@@ -1,6 +1,6 @@
 import {describe, expect, it, vi} from "vitest";
 import type {CodexAppServerClient} from "../CodexAppServerClient";
-import {prepareCodexHookConfig} from "../CodexHookConfig";
+import {prepareCodexStartupConfig} from "../CodexConfigOverride";
 import {listCodexHooks, trustCodexHooks} from "../CodexHookTrust";
 import type {HooksListResponse} from "../app-server/v2/HooksListResponse";
 
@@ -83,20 +83,35 @@ describe("Codex hook trust", () => {
     });
 });
 
-describe("Codex hook configuration", () => {
+describe("Codex startup configuration", () => {
     it("keeps other config in the session and moves hooks to App Server startup", async () => {
         const hooks = {
             PostToolUse: [{matcher: "Bash", hooks: [{type: "command", command: "echo ready"}]}],
         };
-        const prepared = prepareCodexHookConfig({model: "gpt-5", hooks});
+        const prepared = prepareCodexStartupConfig({model: "gpt-5", hooks});
 
         expect(prepared.sessionConfig).toEqual({model: "gpt-5"});
         expect(prepared.appServerStartupArgs.slice(0, 2)).toEqual(["app-server", "-c"]);
         await expect(`${prepared.appServerStartupArgs[2]}\n`).toMatchFileSnapshot("data/codex-hook-config-override.txt");
     });
 
-    it("keeps the existing path when config has no hooks", () => {
-        expect(prepareCodexHookConfig({model: "gpt-5"})).toEqual({
+    it("keeps project paths intact when combining nested and dotted trust settings", () => {
+        const config = {
+            model: "gpt-5",
+            projects: {"/work/app.v2": {trust_level: "trusted"}},
+            "projects./work/app.v2.trust_level": "untrusted",
+            "projects./work/other.v1": {trust_level: "trusted"},
+        };
+        expect(prepareCodexStartupConfig(config)).toEqual({
+            appServerStartupArgs: ["app-server", "-c",
+                'projects={ "/work/app.v2" = { "trust_level" = "untrusted" }, "/work/other.v1" = { "trust_level" = "trusted" } }'],
+            sessionConfig: {model: "gpt-5"},
+        });
+        expect(config.projects["/work/app.v2"].trust_level).toBe("trusted");
+    });
+
+    it("keeps ordinary overrides in the session", () => {
+        expect(prepareCodexStartupConfig({model: "gpt-5"})).toEqual({
             sessionConfig: {model: "gpt-5"},
             appServerStartupArgs: ["app-server"],
         });

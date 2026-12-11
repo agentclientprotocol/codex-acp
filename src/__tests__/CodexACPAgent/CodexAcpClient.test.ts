@@ -1,6 +1,9 @@
 // noinspection ES6RedundantAwait
 
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, onTestFinished, vi} from 'vitest';
+import {mkdir, mkdtemp, realpath, rm, symlink, writeFile} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import {CODEX_API_KEY_ENV_VAR, OPENAI_API_KEY_ENV_VAR, type CodexAuthRequest} from "../../CodexAuthMethod";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import {
@@ -648,7 +651,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             approvalPolicy: "on-request",
             approvalsReviewer: "user",
         };
-        vi.spyOn(codexAppServerClient, "threadStart").mockResolvedValue(threadResponse as any);
+        const threadStart = vi.spyOn(codexAppServerClient, "threadStart").mockResolvedValue(threadResponse as any);
         vi.spyOn(codexAppServerClient, "threadResume").mockResolvedValue(threadResponse as any);
         vi.spyOn(codexAppServerClient, "threadFork").mockResolvedValue(threadResponse as any);
         vi.spyOn(codexAppServerClient, "threadReadWithHistory").mockResolvedValue({thread: threadResponse.thread} as any);
@@ -656,8 +659,31 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             data: [createTestModel({id: "gpt-5"})],
             nextCursor: null,
         });
-        return {codexAcpAgent, listPermissionProfilesSpy, configReadSpy};
+        return {codexAcpAgent, listPermissionProfilesSpy, configReadSpy, threadStart};
     }
+
+    it("preserves inherited trust for additional directories outside the working directory's config layers", async () => {
+        const dir = await realpath(await mkdtemp(join(tmpdir(), "codex-acp-roots-")));
+        onTestFinished(() => rm(dir, {recursive: true, force: true}));
+        const cwd = join(dir, "workspace");
+        const project = join(dir, "project");
+        const child = join(project, "child");
+        const alias = join(dir, "alias");
+        await mkdir(cwd);
+        await mkdir(child, {recursive: true});
+        await writeFile(join(project, "project.marker"), "");
+        await symlink(child, alias, "junction");
+        const {codexAcpAgent, threadStart} = createPermissionProfileFixture({
+            project_root_markers: ["project.marker"], projects: {[project]: {trust_level: "untrusted"}},
+        });
+
+        await codexAcpAgent.newSession({cwd, additionalDirectories: [child, alias], mcpServers: []});
+
+        expect(threadStart.mock.calls[0]![0].config).toMatchObject({
+            sandbox_workspace_write: {writable_roots: [child, alias]},
+        });
+        expect(threadStart.mock.calls[0]![0].config?.["projects"]).toEqual({[cwd]: {trust_level: "trusted"}});
+    });
 
     it.each([
         "newSession", "loadSession", "resumeSession", "forkSession",

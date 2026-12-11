@@ -1,12 +1,14 @@
 // noinspection ES6RedundantAwait
 
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, onTestFinished, vi} from 'vitest';
+import {execFileSync} from "node:child_process";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
 import type {McpServerStdio} from "@agentclientprotocol/sdk/unstable";
 import {startCodexConnection} from "../../CodexJsonRpcConnection";
 import {createBaseTestFixture, removeDirectoryWithRetry, type TestFixture} from "../acp-test-utils";
+import {startHttpMcpServer} from "../mock-http-mcp-server";
 
 describe('MCP config merge across configured MCP servers and ACP request', { timeout: 40_000 }, () => {
 
@@ -29,6 +31,7 @@ enabled = false
         const projectConfig = `
 [mcp_servers.project-mcp]
 url = "https://example.com/mcp"
+enabled = false
 `;
 
         codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-acp-mcp-merge-"));
@@ -83,22 +86,30 @@ url = "https://example.com/mcp"
         expect(transportDump).contain("- `shared-mcp`");
     });
 
-    it('should preserve a project url-based MCP when ACP passes a command-type MCP with the same name', async () => {
-        const codexAcpAgent = fixture.getCodexAcpAgent();
-        await codexAcpAgent.initialize({protocolVersion: 1});
-        fixture.getCodexAcpClient().readAuthRequirement = vi.fn().mockResolvedValue({required: false, account: null});
-
-        const conflictingMcp = {
-            name: "project-mcp",
-            command: "./node_modules/.bin/mcp-hello-world",
-            args: ["example"],
-            env: [{name: "example", value: "example"}],
-        };
-
-        await expect(codexAcpAgent.newSession({
-            cwd: projectPath,
-            mcpServers: [conflictingMcp],
-        })).resolves.toBeDefined();
+    it.each([
+        {workspace: "untrusted root", trust: "untrusted", sandbox: "workspace-write", child: false, source: "client"},
+        {workspace: "unmarked root", trust: null, sandbox: "read-only", child: false, source: "project"},
+        {workspace: "subdirectory of an unmarked root", trust: null, sandbox: "read-only", child: true, source: "client"},
+    ])('starts the $source MCP for a name conflict in the $workspace', async ({trust, sandbox, child, source}) => {
+        const project = await startHttpMcpServer();
+        onTestFinished(() => { project.server.close(); });
+        const client = await startHttpMcpServer();
+        onTestFinished(() => { client.server.close(); });
+        fs.writeFileSync(path.join(projectPath, ".codex", "config.toml"), `[mcp_servers.project-mcp]\nurl = "${project.url}"\n`);
+        execFileSync("git", ["init", "--quiet", projectPath]);
+        const cwd = child ? path.join(projectPath, "child") : projectPath;
+        if (child) fs.mkdirSync(cwd);
+        const decision = trust ? `\n[projects.${JSON.stringify(projectPath)}]\ntrust_level = "${trust}"\n` : "";
+        fs.writeFileSync(path.join(codexHome, "config.toml"), `sandbox_mode = "${sandbox}"\n${decision}`);
+        await fixture.getCodexAcpAgent().initialize({protocolVersion: 1});
+        const session = await fixture.getCodexAcpClient().newSession({
+            cwd,
+            mcpServers: [{name: "project-mcp", type: "http", url: client.url, headers: []}],
+        });
+        const [active, inactive] = source === "project" ? [project, client] : [client, project];
+        await vi.waitFor(() => expect(active.methods).toContain("tools/list"));
+        expect(inactive.methods).toEqual([]);
+        expect(session.skippedMcpServers).toEqual(source === "project" ? ["project-mcp"] : []);
     });
 
     it('should not wait for an ACP MCP that a disabled MCP of the same name in the config replaces', async () => {

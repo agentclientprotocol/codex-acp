@@ -241,27 +241,27 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         expect(preview.configOptions).toEqual(setup.configOptions);
     });
 
-    it("uses inherited workspace trust and preserves higher-priority values", async () => {
+    it.each([
+        {trust: "trusted", disabledReason: null, model: "advanced", fast: true},
+        {trust: "untrusted", disabledReason: `${cwd} is marked as untrusted in the effective configuration.`, model: "default", fast: false},
+        {trust: "unset", disabledReason: `To load project-local config, add ${cwd} as a trusted project in config.toml.`, model: "advanced", fast: true},
+        {trust: "disabled for another reason", disabledReason: "Project settings disabled by policy.", model: "default", fast: false},
+    ])("previews the effective project layer when inherited trust is $trust", async ({disabledReason, model, fast}) => {
         await connect();
-        const config = {model: "default", model_reasoning_effort: "high"};
-        const disabled = (directory: string, trustRoot: string, model: string) => ({
-            name: {type: "project", dotCodexFolder: directory + "/.codex"},
-            disabledReason: `${trustRoot} is marked as untrusted in the effective configuration.`,
-            config: {model, model_reasoning_effort: "medium", service_tier: "priority"},
-        });
-        h.setCodexResponse("config/read", async () => ({config, layers: [
+        h.setCodexResponse("model/list", async () => ({data: [
+            {...models[1], id: "default", model: "default", isDefault: true}, models[1],
+        ], nextCursor: null}));
+        h.setCodexResponse("config/read", async () => ({config: {model: "default"}, layers: [
             {name: {type: "sessionFlags"}, config: {model_reasoning_effort: "high"}},
-            disabled(cwd + "/sub", cwd, "advanced"), disabled("/parent-project", "/parent-project", "default"),
+            {name: {type: "project", dotCodexFolder: cwd + "/sub/.codex"}, disabledReason,
+                config: {model: "advanced", model_reasoning_effort: "medium", service_tier: "priority"}},
         ]}));
-        const request = {cwd: cwd + "/sub/child"};
-        const preview = await h.request("session/options", {...request, additionalDirectories: [cwd]});
+        const preview = await h.request("session/options", {cwd: cwd + "/sub/child", additionalDirectories: [cwd]});
         expect(preview.configOptions).toEqual(expect.arrayContaining([
-            expect.objectContaining({[idKey]: "model", currentValue: "advanced"}),
+            expect.objectContaining({[idKey]: "model", currentValue: model}),
             expect.objectContaining({[idKey]: "reasoning_effort", currentValue: "high"}),
-            expect.objectContaining({[idKey]: "fast-mode", currentValue: version === 1 ? "on" : true}),
+            expect.objectContaining({[idKey]: "fast-mode", currentValue: version === 2 ? fast : fast ? "on" : "off"}),
         ]));
-        expect((await h.request("session/options", request)).configOptions)
-            .toContainEqual(expect.objectContaining({[idKey]: "model", currentValue: "default"}));
     });
 
     it.each([false, true])("reports an archived thread with separate archive support %s", async indexed => {
