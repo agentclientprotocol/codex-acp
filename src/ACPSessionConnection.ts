@@ -215,8 +215,8 @@ export class AcpV2Connection {
         return this.foregroundFor(sessionId).completeItem(itemId);
     }
 
-    restoreForegroundState(sessionId: string, running: boolean | "unknown"): void {
-        this.foregroundFor(sessionId, running).restore(running);
+    restoreForegroundState(sessionId: string, running: boolean | "unknown"): boolean {
+        return this.foregroundFor(sessionId, running).restore(running);
     }
 
     forgetSession(sessionId: string): void {

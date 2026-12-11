@@ -773,7 +773,7 @@ export class CodexAcpClient {
 
     async resumeSession(
         request: WithAcpMcpServers<acp.ResumeSessionRequest>,
-        onSubscribed?: () => void,
+        onSubscribed?: (status: Thread["status"]) => void,
         previousInstructions?: SessionInstructions,
         live?: LiveSessionOptions,
     ): Promise<SessionMetadata> {
@@ -791,7 +791,7 @@ export class CodexAcpClient {
             threadId: request.sessionId,
             ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
         }, request, previousInstructions);
-        onSubscribed?.();
+        onSubscribed?.(response.thread.status);
         const codexModels = await this.fetchAvailableModels();
         const currentModelId = this.createModelId(codexModels, response.model, response.reasoningEffort).toString();
         const sessionTitle = normalizeSessionTitle(response.thread.name);
@@ -842,7 +842,7 @@ export class CodexAcpClient {
 
     async loadSession(
         request: WithAcpMcpServers<acp.LoadSessionRequest>,
-        onSubscribed?: () => void,
+        onSubscribed?: (status: Thread["status"]) => void,
         previousInstructions?: SessionInstructions,
         live?: LiveSessionOptions,
     ): Promise<SessionMetadataWithThread> {
@@ -860,7 +860,7 @@ export class CodexAcpClient {
             threadId: request.sessionId,
             ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
         }, request, previousInstructions);
-        onSubscribed?.();
+        onSubscribed?.(response.thread.status);
         // Resume cursors bound durable history; later turns arrive through live events.
         // A null paginated cursor means there was no durable history at resume time.
         let thread: Thread = {...response.thread, turns: []};
@@ -1654,7 +1654,7 @@ export class CodexAcpClient {
         }
     }
 
-    private enqueueSessionNotification(sessionId: string, operation: () => void | Promise<void>): void {
+    enqueueSessionNotification(sessionId: string, operation: () => void | Promise<void>): void {
         const run = async () => {
             try {
                 await operation();

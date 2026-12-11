@@ -96,7 +96,8 @@ describeIntegration("integration: ACP v2 prompt retries", () => {
                 await agent.request(methods.session.close, {sessionId: fork.sessionId});
                 await agent.request(methods.session.close, {sessionId});
                 await expect(agent.request(methods.session.delete, {sessionId})).rejects.toMatchObject({
-                    data: {details: expect.stringContaining("forked history still references it")},
+                    code: -32600,
+                    data: {reason: "forked_history_in_use", sessionId, details: expect.stringContaining("forked history still references it")},
                 });
                 await agent.request(methods.session.delete, {sessionId: fork.sessionId});
                 // Deleting the inactive session must also make its retained receipt unreachable.

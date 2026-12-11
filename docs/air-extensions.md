@@ -1270,7 +1270,8 @@ A thread that is not loaded here has no `state`. A change of `state` is a row ch
   - `session/load` and `session/resume` of an archived thread fail, and do not unarchive it.
 - Errors:
   - A thread that another Codex process holds fails with the `thread_active_writer` reason in `data.reason`.
-  - If a fork still references the thread's history, Codex refuses permanent deletion and returns the reason.
+  - If a fork still reads the thread's history, deletion fails with `-32600`, `data.reason: "forked_history_in_use"`
+    and the parent's `data.sessionId`. Retry after deleting the dependent forks.
   - A thread that Codex does not have, or has deleted, fails with `-32002`, as does a thread that `thread/read`
     shows without a rollout. V2 `session/delete` succeeds if the thread is already gone. Unarchive never brings back a deleted thread.
 - Without `sessionIndex` the three `_session/*` methods answer method-not-found. Ordinary ACP v2 clients

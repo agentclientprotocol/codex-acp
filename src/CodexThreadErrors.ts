@@ -10,7 +10,7 @@
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
 import type {ModelProviderError} from "./app-server/v2";
 
-function errorText(err: unknown): string {
+export function errorText(err: unknown): string {
     if (err instanceof Error) return err.message;
     if (typeof err === "string") return err;
     if (err !== null && typeof err === "object" && "message" in err) {

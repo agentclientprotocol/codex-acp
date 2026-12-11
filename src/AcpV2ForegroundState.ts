@@ -91,9 +91,11 @@ export class AcpV2ForegroundState {
     }
 
     /** A fresh observation can replace unknown without overwriting a live requires_action snapshot. */
-    restore(running: boolean | "unknown"): void {
+    restore(running: boolean | "unknown"): boolean {
+        const previous = this.activity;
         if (running === "unknown") this.invalidate();
         else if (this.activity === "unknown") this.activity = running ? "running" : "idle";
+        return this.activity !== previous;
     }
 
     dispose(): void {
