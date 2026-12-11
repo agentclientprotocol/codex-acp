@@ -15,6 +15,7 @@ type TurnCompletion = {
     turn: {
         id: string;
         items: never[];
+        clientTurnId: null;
         rootTurnId: null;
         itemsView: "notLoaded";
         status: "completed" | "failed";
@@ -34,6 +35,7 @@ type TurnStartResponse = {
     turn: {
         id: string;
         items: never[];
+        clientTurnId: null;
         rootTurnId: null;
         itemsView: "notLoaded";
         status: "inProgress";
@@ -89,6 +91,7 @@ describe("CodexACPAgent - plan review", () => {
                 turn: {
                     id: "plan-turn",
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status: "inProgress",
@@ -102,6 +105,7 @@ describe("CodexACPAgent - plan review", () => {
                 turn: {
                     id: "implementation-turn",
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status: "inProgress",
@@ -149,6 +153,7 @@ describe("CodexACPAgent - plan review", () => {
             turn: {
                 id: "plan-turn",
                 items: [],
+                clientTurnId: null,
                 rootTurnId: null,
                 itemsView: "notLoaded",
                 status: "completed",
@@ -262,6 +267,7 @@ describe("CodexACPAgent - plan review", () => {
             turn: {
                 id: "implementation-turn",
                 items: [],
+                clientTurnId: null,
                 rootTurnId: null,
                 itemsView: "notLoaded",
                 status: "completed",
@@ -410,6 +416,7 @@ describe("CodexACPAgent - plan review", () => {
             turn: {
                 id: "implementation-turn",
                 items: [],
+                clientTurnId: null,
                 rootTurnId: null,
                 itemsView: "notLoaded",
                 status: "completed",
@@ -458,6 +465,7 @@ describe("CodexACPAgent - plan review", () => {
             turn: {
                 id: "implementation-turn",
                 items: [],
+                clientTurnId: null,
                 rootTurnId: null,
                 itemsView: "notLoaded",
                 status: "failed",
@@ -520,6 +528,7 @@ describe("CodexACPAgent - plan review", () => {
             turn: {
                 id: "implementation-turn",
                 items: [],
+                clientTurnId: null,
                 rootTurnId: null,
                 itemsView: "notLoaded",
                 status: "inProgress",
@@ -534,6 +543,7 @@ describe("CodexACPAgent - plan review", () => {
             turn: {
                 id: "implementation-turn",
                 items: [],
+                clientTurnId: null,
                 rootTurnId: null,
                 itemsView: "notLoaded",
                 status: "completed",

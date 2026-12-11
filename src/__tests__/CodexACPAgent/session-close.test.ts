@@ -564,6 +564,7 @@ function createTurnStartResponse(turnId: string): TurnStartResponse {
         turn: {
             id: turnId,
             items: [],
+            clientTurnId: null,
             rootTurnId: null,
             itemsView: "notLoaded",
             status: "inProgress",
@@ -579,6 +580,7 @@ function createCompletedTurn(turnId: string): TurnStartResponse["turn"] {
     return {
         id: turnId,
         items: [],
+        clientTurnId: null,
         rootTurnId: null,
         itemsView: "notLoaded",
         status: "completed",

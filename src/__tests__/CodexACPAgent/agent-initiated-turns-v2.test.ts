@@ -161,7 +161,7 @@ describe('agent-initiated Codex turns over ACP v2', () => {
         await client.request("session/list", {});
         expect(userMessageChunks(client.transcript.slice(start))).toEqual([]);
         client.emit({method: "turn/completed", params: {threadId: sessionId, turn: {
-            id: "turn-2", rootTurnId: null, items: [], itemsView: "notLoaded", status: "interrupted",
+            id: "turn-2", clientTurnId: null, rootTurnId: null, items: [], itemsView: "notLoaded", status: "interrupted",
             error: null, startedAt: null, completedAt: null, durationMs: null,
         }}});
         await next;

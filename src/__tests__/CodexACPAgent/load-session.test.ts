@@ -151,6 +151,7 @@ describe("CodexACPAgent - loadSession", () => {
             name: null,
             turns: [{
                 id: `turn-${id}`,
+                clientTurnId: null,
                 rootTurnId: null,
                 itemsView: "full",
                 status: "completed",
@@ -238,6 +239,7 @@ describe("CodexACPAgent - loadSession", () => {
         const firstChildTurn = child.turns[0]!;
         child.turns.push({
             id: "turn-child-history-2",
+            clientTurnId: null,
             rootTurnId: firstChildTurn.rootTurnId,
             itemsView: firstChildTurn.itemsView,
             status: firstChildTurn.status,
@@ -323,6 +325,7 @@ describe("CodexACPAgent - loadSession", () => {
         appServer.listModels = vi.fn().mockResolvedValue({data: [model], nextCursor: null});
         const turn = (id: string, items: Thread["turns"][number]["items"]): Thread["turns"][number] => ({
             id,
+            clientTurnId: null,
             rootTurnId: null,
             itemsView: "full",
             status: "completed",
@@ -471,6 +474,7 @@ describe("CodexACPAgent - loadSession", () => {
         appServer.listModels = vi.fn().mockResolvedValue({data: [model], nextCursor: null});
         const turn = (id: string, items: Thread["turns"][number]["items"]): Thread["turns"][number] => ({
             id,
+            clientTurnId: null,
             rootTurnId: null,
             itemsView: "full",
             status: "completed",
@@ -662,6 +666,7 @@ describe("CodexACPAgent - loadSession", () => {
             turns: [
                 {
                     id: "turn-1",
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "full",
                     status: "completed",
