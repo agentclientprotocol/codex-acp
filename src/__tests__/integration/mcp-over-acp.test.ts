@@ -3,8 +3,6 @@ import * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
 import {appendFileSync, mkdirSync, mkdtempSync} from "node:fs";
-import {createServer} from "node:http";
-import type {AddressInfo} from "node:net";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {Readable, Writable} from "node:stream";
@@ -18,6 +16,7 @@ import {CodexAppServerClient} from "../../CodexAppServerClient";
 import {startCodexConnection} from "../../CodexJsonRpcConnection";
 import {removeDirectoryWithRetry, writeCodexHomeConfig} from "../acp-test-utils";
 import {describeIntegration, INTEGRATION_MODEL_ID} from "./integration-fixture";
+import {startHttpMcpServer} from "../mock-http-mcp-server";
 import {functionCallResponse, startMockResponsesServer, textResponse} from "./mock-responses-server";
 
 async function connectClient(
@@ -50,26 +49,6 @@ function observed(output: ReadableStream<Uint8Array>, observe: (message: any) =>
 const progress = {progressToken: "missing-tool", progress: 1};
 const error = {code: -32000, message: "Unknown tool", data: null};
 const cache = {ttlMs: 0, cacheScope: "private"};
-
-/** An HTTP server that only speaks the initialize-based protocol. */
-async function legacyHttpServer() {
-    const methods: string[] = [];
-    const server = createServer(async (req, res) => {
-        if (req.method !== "POST") { res.writeHead(405).end(); return; }
-        const chunks = [];
-        for await (const chunk of req) chunks.push(chunk);
-        const {id, method} = JSON.parse(Buffer.concat(chunks).toString());
-        methods.push(method);
-        if (id == null) { res.writeHead(202).end(); return; }
-        const outcome = method === "initialize" ? {result: {
-            protocolVersion: "2025-06-18", serverInfo: {name: "legacy", version: "1"}, capabilities: {tools: {}},
-        }} : method === "tools/list" ? {result: {tools: []}} : {error: {code: -32601, message: "Method not found"}};
-        res.writeHead(200, {"content-type": "application/json"}).end(JSON.stringify({jsonrpc: "2.0", id, ...outcome}));
-    });
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    return {server, methods, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`};
-}
 
 async function serve(request: acp.McpOperationContext): Promise<acp.McpOutcome> {
     switch (request.method) {
@@ -121,7 +100,7 @@ describeIntegration("integration: MCP-over-ACP", () => {
             "model_providers.offline.base_url": "http://127.0.0.1:1/v1",
             "model_providers.offline.wire_api": "responses",
         });
-        const legacy = await legacyHttpServer();
+        const legacy = await startHttpMcpServer();
         const overrides = {mcp_servers: {legacy_stdio: {
             command: process.execPath, args: [fileURLToPath(import.meta.resolve("mcp-hello-world/build/stdio.js"))],
         }}};

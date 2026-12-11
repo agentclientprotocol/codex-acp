@@ -106,7 +106,7 @@ import {
 } from "./GatewayModelDiscovery";
 import {listGatewayModelsOfRevision, type ModelList, modelListModels, readModelList} from "./ModelList";
 import {findSupportedEffort} from "./ModelConfigOption";
-import {type ProviderStartupConfig, configOverride, expandConfigTables, NO_PROVIDER_STARTUP_CONFIG, workspaceOptionReader} from "./CodexConfigOverride";
+import {type ProviderStartupConfig, configOverride, expandConfigTables, NO_PROVIDER_STARTUP_CONFIG, sessionWorkspaceConfig} from "./CodexConfigOverride";
 import {recordOrNull} from "./permissions/json";
 import {disableUnsupportedSkills, withoutUnsupportedSkills} from "./UnsupportedSkills";
 export type {SessionMetadata, SessionMetadataWithThread} from "./SessionMetadata";
@@ -1367,7 +1367,6 @@ export class CodexAcpClient {
         additionalDirectories: string[],
         mcpServers: Array<AcpMcpServer>
     ): Promise<SessionConfig> {
-        const sessionRoots = [projectPath, ...additionalDirectories];
         const activeProvider = this.gatewayConfig
             ? {
                 apiType: gatewayApiTypeFromConfig(this.gatewayConfig),
@@ -1382,14 +1381,12 @@ export class CodexAcpClient {
             baseUrl: activeProvider.baseUrl,
         });
         const overrides = mcpServers.length ? expandConfigTables(this.config, "mcp_servers", "features") : this.config;
-        const mergedConfig = {
-            ...disableUnsupportedSkills(forceGitRootTurnDiffPaths(mergeGatewayConfig(overrides, this.gatewayConfig))),
-            projects: Object.fromEntries(sessionRoots.map(root => [root, {
-                trust_level: "trusted",
-            }])),
-        };
-        const configWithWorkspaceRoots = mergeSandboxWorkspaceWriteRoots(mergedConfig, additionalDirectories);
-        const {effectiveConfig, permissionProfileMetadata} = await this.readWorkspaceConfig(projectPath, additionalDirectories);
+        const mergedConfig = disableUnsupportedSkills(forceGitRootTurnDiffPaths(mergeGatewayConfig(overrides, this.gatewayConfig)));
+        const {effectiveConfig, projects, permissionProfileMetadata} = await this.readWorkspaceConfig(projectPath, additionalDirectories);
+        const configWithWorkspaceRoots = mergeSandboxWorkspaceWriteRoots(
+            projects ? {...mergedConfig, projects} : mergedConfig,
+            additionalDirectories,
+        );
         if (mcpServers.length === 0) {
             return {config: configWithWorkspaceRoots, skippedMcpServers: [], ...permissionProfileMetadata};
         }
@@ -1453,8 +1450,10 @@ export class CodexAcpClient {
             this.fetchPermissionProfiles(projectPath),
             this.readModeRequirements(),
         ]);
-        const effectiveConfig = await this.codexClient.configRead({includeLayers: true, cwd: projectPath});
-        const readOption = workspaceOptionReader(effectiveConfig, [projectPath, ...additionalDirectories], expandConfigTables(this.config, "features"));
+        const response = await this.codexClient.configRead({includeLayers: true, cwd: projectPath});
+        const {effectiveConfig, projects, readOption} = sessionWorkspaceConfig(
+            response, projectPath, additionalDirectories, expandConfigTables(this.config, "features"),
+        );
         // A layer's sandbox_mode selects legacy permissions and supersedes a lower layer's named profile.
         const defaultPermissionProfileId = readOption(config => {
             if (typeof config["default_permissions"] === "string") return config["default_permissions"];
@@ -1469,7 +1468,7 @@ export class CodexAcpClient {
             ...(effectiveConfig?.config?.approval_policy != null && {approvalPolicy: effectiveConfig.config.approval_policy}),
             ...(effectiveConfig?.config?.approvals_reviewer != null && {approvalsReviewer: effectiveConfig.config.approvals_reviewer}),
         };
-        return {effectiveConfig, readOption, permissionProfileMetadata};
+        return {effectiveConfig, projects, readOption, permissionProfileMetadata};
     }
 
     private async readModeRequirements(): Promise<ModeRequirements | null> {
