@@ -56,8 +56,7 @@ export function clientSupportsCursors(capabilities?: ClientCapabilities | null):
 
 /** Clients opt in to `session/rewind` with `session.rewind`, on v1 and v2. A client without cursors has none to name. */
 export function clientSupportsRewind(capabilities?: ClientCapabilities | null): boolean {
-    const rewind = capabilities?.session?.rewind;
-    return clientSupportsCursors(capabilities) && typeof rewind === "object" && rewind !== null && !Array.isArray(rewind);
+    return clientSupportsCursors(capabilities) && capabilities?.session?.rewind != null;
 }
 
 /** `update` with the `rewind` capability added: the cursor is also a position that `session/rewind` and `_session/rewind` accept. */

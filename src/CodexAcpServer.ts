@@ -955,22 +955,6 @@ export class CodexAcpServer {
         }
     }
 
-    /**
-     * `session/rewind`: interrupts the turn of every child, also of one that runs in the background, and waits
-     * for the turns to end, so the client has each child's end before the cut. A child that has not ended after
-     * `SUBAGENT_STOP_TIMEOUT_MS` is left to the caller, which then does not cut.
-     */
-    private async stopStandardChildren(session: SessionState): Promise<void> {
-        const router = session.subagents;
-        if (!(router instanceof StandardSubagentEventRouter)) return;
-        await this.interruptStandardChildren(session, false, true);
-        // The router has no event for "no child turn runs": a turn ends on several paths, in notification order.
-        const deadline = Date.now() + SUBAGENT_STOP_TIMEOUT_MS;
-        while (router.hasOutstanding() && Date.now() < deadline) {
-            await new Promise(resolve => setTimeout(resolve, SUBAGENT_STOP_POLL_MS));
-        }
-    }
-
     private observeSubagentWorkEnd(sessionId: string, event: ServerNotification): void {
         const router = this.sessions.get(sessionId)?.subagents;
         if (router instanceof StandardSubagentEventRouter) router.observeWorkEnd(event);
@@ -2696,8 +2680,13 @@ export class CodexAcpServer {
             resolveCursorTurn: cursorId => this.resolveSessionCursorTurn(sessionId, cursorId),
             ...(standard && {
                 stopBackgroundWork: async () => {
-                    // First: a subagent's terminals are stopped with the session's.
-                    await this.stopStandardChildren(sessionState);
+                    // The children first, also the ones in the background: a subagent's terminals are stopped with the session's.
+                    await this.interruptStandardChildren(sessionState, false, true);
+                    // The router has no event for "no child turn runs". A child that still runs after the wait stops the rewind.
+                    const deadline = Date.now() + SUBAGENT_STOP_TIMEOUT_MS;
+                    while (sessionState.subagents.hasOutstanding() && Date.now() < deadline) {
+                        await new Promise(resolve => setTimeout(resolve, SUBAGENT_STOP_POLL_MS));
+                    }
                     await this.codexAcpClient.stopBackgroundTerminals(sessionId);
                     await sessionState.asyncTasks.finishAll("stopped");
                 },

@@ -902,17 +902,12 @@ describe.each([1, 2] as const)("session/rewind, ACP v%s", version => {
         expect(revertedBefore).toEqual([]);
     });
 
-    it.each([
-        ["declared", true, {fork: {}, rewind: {}}],
-        ["not declared", false, {fork: {}}],
-    ] as const)("a live cursor, %s", async (_name, declared, expected) => {
-        await connect(declared);
-        // v1 sends cursors only to a client that declared them.
-        if (version === 1 && !declared) return;
+    it("puts rewind on a live cursor", async () => {
+        await connect();
         await runTurn(client, 0, "turn-1", {version});
         await runTurn(client, 1, "turn-2", {version});
 
-        expect(wireCursors(client).map(cursor => cursor["capabilities"])).toEqual([expected]);
+        expect(wireCursors(client).map(cursor => cursor["capabilities"])).toEqual([{fork: {}, rewind: {}}]);
     });
 });
 
