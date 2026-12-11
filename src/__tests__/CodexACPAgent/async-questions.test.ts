@@ -103,6 +103,23 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         })).toMatchFileSnapshot(`data/async-questions-v${protocolVersion}-answered.json`);
     });
 
+    it('identifies the asking message for each of two open forms in the same turn', async () => {
+        const responses: Array<(response: acpV2.CreateElicitationResponse) => void> = [];
+        const {client} = await connect(() => new Promise(resolve => { responses.push(resolve); }));
+        await askDuringTurn(client);
+        const secondQuestion = {...questionItem, id: "call-question-2"};
+        client.emit(itemStarted(secondQuestion));
+        client.emit(itemCompleted(secondQuestion));
+
+        await vi.waitFor(() => expect(responses).toHaveLength(2));
+        expect(elicitationRequests(client)).toMatchObject([
+            {_meta: {codex: {delivery: "async", messageId: questionItem.id}}},
+            {_meta: {codex: {delivery: "async", messageId: secondQuestion.id}}},
+        ]);
+        for (const respond of responses) respond({action: "accept", content: {}});
+        await finishTurn(client);
+    });
+
     it.each([{action: "decline"}, {action: "cancel"}] as const)('sends the $action result to Codex before the turn completes', async response => {
         const {action} = response;
         const {client, steers} = await connect(async () => response);
