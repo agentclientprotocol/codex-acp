@@ -188,21 +188,27 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
                 const at = notification.method === "item/started" ? notification.params.startedAtMs : notification.params.completedAtMs;
                 await this.reportDeliveries(threadId, transcript.before(item.id, notification.params.turnId, at));
             }
-            if (this.session.protocolVersion === 2 && item.type === "collabAgentToolCall" && item.tool === "wait") {
-                await this.observeWait(item, notification.params.turnId, notification.method === "item/started");
-            }
-            if (item.type === "collabAgentToolCall" && item.tool === "spawnAgent") {
-                if (notification.method === "item/started") this.spawnsInFlight.add(item.id);
-                else this.spawnsInFlight.delete(item.id);
-                for (const id of item.receiverThreadIds) {
-                    if (!id.trim() || id === item.senderThreadId || id === this.rootSessionId || this.children.has(id)) continue;
-                    const pending = this.pendingFor(id);
-                    pending.parentThreadId = item.senderThreadId;
+            if (item.type === "collabAgentToolCall") {
+                const started = notification.method === "item/started";
+                if (this.session.protocolVersion === 2 && item.tool === "wait") {
+                    await this.observeWait(item, notification.params.turnId, started);
                 }
-                await this.materializePending();
+                if (item.tool === "spawnAgent") {
+                    if (started) this.spawnsInFlight.add(item.id);
+                    else this.spawnsInFlight.delete(item.id);
+                    for (const id of item.receiverThreadIds) {
+                        if (!id.trim() || id === item.senderThreadId || id === this.rootSessionId || this.children.has(id)) continue;
+                        this.pendingFor(id).parentThreadId = item.senderThreadId;
+                    }
+                    await this.materializePending();
+                }
                 await this.reportOutgoingMessages(item);
+                if (this.session.protocolVersion === 2 && !started && item.status === "completed"
+                    && (item.tool === "spawnAgent" || item.tool === "resumeAgent" || sendsMessage(item))) {
+                    for (const id of item.receiverThreadIds) await this.detachChild(threadId, id);
+                }
                 if (isHiddenSpawn(item)) return true;
-            } else if (item.type === "collabAgentToolCall") await this.reportOutgoingMessages(item);
+            }
             if (item.type === "subAgentActivity") {
                 if (isRootAgentPath(item.agentPath)) {
                     if (notification.method === "item/completed") await this.reportActivityMessage(threadId, item, transcript);
@@ -215,7 +221,12 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
                 } else this.pendingFor(item.agentThreadId).path = normalizeAgentPath(item.agentPath);
                 await this.observeConfiguration(item.agentThreadId, {model: item.model, effort: item.reasoningEffort}, "activity");
                 await this.materializePending();
-                if (notification.method === "item/completed") await this.reportActivityMessage(threadId, item, transcript);
+                if (notification.method === "item/completed") {
+                    await this.reportActivityMessage(threadId, item, transcript);
+                    if (this.session.protocolVersion === 2 && (item.kind === "started" || item.kind === "interacted")) {
+                        await this.detachChild(threadId, item.agentThreadId);
+                    }
+                }
                 return true;
             }
         }
@@ -653,10 +664,15 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
             if (waits.size === 0) this.waits.delete(parentThreadId);
         }
         for (const child of this.children.values()) {
-            if (this.parentThreadId(child.threadId) !== parentThreadId || !this.announced.has(child.threadId)) continue;
-            child.detached = true;
-            await this.updateParentBackground(child, child.foreground.current());
+            if (child.live || child.detached) await this.detachChild(parentThreadId, child.threadId);
         }
+    }
+
+    private async detachChild(parentThreadId: string, childThreadId: string): Promise<void> {
+        const child = this.children.get(childThreadId);
+        if (!child || !this.announced.has(childThreadId) || this.parentThreadId(childThreadId) !== parentThreadId) return;
+        child.detached = true;
+        await this.updateParentBackground(child, child.foreground.current());
     }
 
     private async updateParentBackground(child: Child, state: StateUpdate): Promise<void> {
@@ -667,16 +683,14 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         // Codex's wait-for-any operation has no explicit receivers.
         const waiting = waits !== undefined && [...waits.values()].some(wait =>
             wait.receivers.length === 0 || wait.receivers.includes(child.threadId));
-        const active = state.state === "running" || state.state === "requires_action"
-            || this.session.forSession(child.sessionId).hasBackgroundWork()
-            || state.state === "unknown" && parent.hasBackgroundItem(item);
-        if (!active) child.detached = false;
-        else if (parent.isForegroundIdle()) child.detached = true;
+        const active = state.state === "running" || state.state === "requires_action" || hasBackgroundWork(state)
+            || state.state === "unknown" && (child.detached || parent.hasBackgroundItem(item));
+        if (active && parent.isForegroundIdle()) child.detached = true;
         await parent.setBackgroundItem(item, child.detached && active && !waiting);
     }
 
     /** Reannounce live children deepest first so a parent's list only refers to current entities. */
-    async snapshotBackground(refreshTerminals: (threadId: string, sessionId: string, idle: boolean) => Promise<void>): Promise<void> {
+    async snapshotBackground(refreshTerminals: (threadId: string, sessionId: string) => Promise<void>): Promise<void> {
         if (this.session.protocolVersion !== 2) return;
         const children = [...this.children.values()].reverse();
         for (const child of children) this.session.forSession(child.sessionId).setBackgroundSync(true);
@@ -689,14 +703,14 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
                 continue;
             }
             await this.ensureAnnounced(child);
-            await refreshTerminals(child.threadId, child.sessionId, child.foreground.isIdle);
+            await refreshTerminals(child.threadId, child.sessionId);
             await child.foreground.serializePublication(async () => {
                 view.setBackgroundSync(false);
                 const state = child.foreground.current();
                 // Defer ordinary child snapshots to their existing delivery path unless needed
                 // to describe an entity in this resume's background list.
                 await this.updateParentBackground(child, state);
-                if (!parent.hasBackgroundItem(item) && !view.hasBackgroundWork()) return;
+                if (!parent.hasBackgroundItem(item) && !hasBackgroundWork(state)) return;
                 const cancel = this.currentTurn(child) !== null ? {} : null;
                 await this.session.updateSubagentState(child.sessionId, child.parentSessionId, state, {cancel});
                 child.cancelAdvertised = cancel !== null;
@@ -1025,6 +1039,11 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         });
         return content.length === 0 ? facts : {...facts, standard: {...facts.standard, content}};
     }
+}
+
+/** Only a reported empty list establishes that the child has no background work. */
+function hasBackgroundWork(state: StateUpdate): boolean {
+    return !Array.isArray(state.background) || state.background.length > 0;
 }
 
 function turnEndState(turn: Turn, terminalQuotaError: Turn["error"] = null): StateUpdate | undefined {

@@ -2521,9 +2521,9 @@ export class CodexAcpServer {
         await this.codexAcpClient.enqueueSessionTransition(sessionId, async () => {
             const state = this.getSessionState(sessionId);
             const v2 = AcpV2Connection.of(this.connection)!;
-            await state.asyncTasks.snapshot(sessionId, sessionId, v2.isForegroundIdle(sessionId));
+            await state.asyncTasks.snapshot(sessionId, sessionId);
             if (state.subagents instanceof StandardSubagentEventRouter) {
-                await state.subagents.snapshotBackground((threadId, childId, idle) => state.asyncTasks.snapshot(threadId, childId, idle));
+                await state.subagents.snapshotBackground((threadId, childId) => state.asyncTasks.snapshot(threadId, childId));
             }
             await v2.snapshotSessionInfo(sessionId, state.sessionTitle);
             v2.setBackgroundSync([sessionId], false);

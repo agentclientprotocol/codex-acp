@@ -1,5 +1,4 @@
 import type {ServerNotification} from "../app-server";
-import type {ThreadItem} from "../app-server/v2";
 import type {ACPSessionConnection} from "../ACPSessionConnection";
 import type {CodexAppServerClient} from "../CodexAppServerClient";
 import {stripShellPrefix} from "../CommandUtils";
@@ -13,14 +12,15 @@ import {
 import {logger} from "../Logger";
 import type {ThreadBackgroundTerminal} from "./BackgroundTerminalApi";
 
-type CommandExecutionItem = Extract<ThreadItem, {type: "commandExecution"}>;
+type ObservedTerminal = Omit<ThreadBackgroundTerminal, "processId"> & {processId: string | null};
 type TerminalState = "completed" | "failed" | "stopped";
 
 type Task = {
     threadId: string;
     sessionId: string;
     asyncTaskId: string;
-    processId: string;
+    processId: string | null;
+    launch: {turnId: string; returned: boolean} | null;
     itemId: string;
     name: string;
     publication: "unpublished" | "publishing" | "published";
@@ -41,12 +41,8 @@ type PendingSync = {
     promise: Promise<void>;
 };
 
-type TerminalSnapshot = {
-    generation: number;
-    terminals: ThreadBackgroundTerminal[];
-};
-
 const LIVE_POLL_MS = 1_000;
+const MAX_INVENTORY_RETRY_MS = 30_000;
 
 /** One runtime inventory for the AIR extension and the ACP v2 display terminals. */
 export class CodexBackgroundTasks {
@@ -58,6 +54,7 @@ export class CodexBackgroundTasks {
      */
     private readonly ended = new Map<string, string>();
     private readonly syncs = new Map<string, PendingSync>();
+    private readonly unverifiedInventories = new Map<string, string>();
     private appServerGeneration = 0;
     private appServerQueriesEnabled = true;
     private disposed = false;
@@ -78,53 +75,41 @@ export class CodexBackgroundTasks {
         commandTitle?: string,
     ): Promise<void> {
         if (!this.isActive()) return;
-        const threadId = notificationThreadId(notification);
-        if (threadId === null) return;
-
-        if (notification.method === "item/started" && notification.params.item.type === "commandExecution") {
-            this.observeCommandStarted(notification.params.item, threadId, sessionId, commandTitle);
-            return;
-        }
-        if (notification.method === "item/completed" && notification.params.item.type === "commandExecution") {
-            await this.observeCommandCompleted(notification.params.item, threadId);
-            return;
-        }
-        // The list includes processes still serving their initial tool call. At a turn boundary
-        // a surviving process is known to be detached. Publish its terminal before reporting idle.
-        if (this.reportsStandard(sessionId) && notification.method === "turn/completed"
-            && notification.params.turn.status !== "inProgress") {
-            await this.reconcile(threadId, sessionId);
-        } else if (this.enabled && (notification.method === "turn/completed"
-            || (notification.method === "item/started" && this.hasRunningTask(threadId)))) {
-            void this.reconcile(threadId, sessionId, false);
-        }
-    }
-
-    private observeCommandStarted(
-        item: CommandExecutionItem,
-        threadId: string,
-        sessionId: string,
-        commandTitle?: string,
-    ): void {
-        if (!this.isActive() || item.processId == null) return;
-        this.remember(threadId, sessionId, {
-            itemId: item.id,
-            processId: item.processId,
-            command: item.command,
-            cwd: item.cwd,
-        }, commandTitle);
-    }
-
-    private async observeCommandCompleted(
-        item: CommandExecutionItem,
-        threadId: string,
-    ): Promise<void> {
-        if (!this.isActive()) return;
-        const task = this.tasks.get(wireTaskId(this.rootSessionId, threadId, item.id));
-        if (task) {
-            // The v2 event handler publishes the regular exit (and any remaining output) first.
+        if (notification.method === "item/started") {
+            const {threadId, turnId, item} = notification.params;
+            if (item.type === "commandExecution") {
+                const modelCommand = this.reportsStandard(sessionId) && (item.source === "agent" || item.source === "unifiedExecStartup");
+                const processId = item.processId ?? null;
+                if (processId === null && !modelCommand) return;
+                const task = this.remember(threadId, sessionId, {
+                    itemId: item.id, processId, command: item.command, cwd: item.cwd,
+                }, commandTitle);
+                if (modelCommand) task.launch ??= {turnId, returned: false};
+            } else if (this.enabled && [...this.tasks.values()].some(task => task.threadId === threadId && task.state === "running")) {
+                this.refresh(threadId, sessionId);
+            }
+        } else if (notification.method === "item/completed" && notification.params.item.type === "commandExecution") {
+            const {threadId, item} = notification.params;
+            const task = this.tasks.get(wireTaskId(this.rootSessionId, threadId, item.id));
+            if (!task) return;
+            // The v2 event handler has already sent the exit and remaining output.
             task.reportedExit = this.standard;
             await this.finish(task, item.status === "completed" ? "completed" : "failed");
+        } else if (notification.method === "thread/tokenUsage/updated" && this.reportsStandard(sessionId)) {
+            const {threadId, turnId} = notification.params;
+            // Codex sends usage after the step's tools return. The list may already include the next step's tools.
+            let checkTerminals = false;
+            for (const task of this.tasks.values()) {
+                if (task.threadId === threadId && task.launch?.turnId === turnId && !task.standardPublished) {
+                    task.launch.returned = true;
+                    checkTerminals = true;
+                }
+            }
+            if (checkTerminals) await this.reconcile(threadId, sessionId, false);
+        } else if (notification.method === "turn/completed") {
+            const {threadId, turn} = notification.params;
+            if (this.reportsStandard(sessionId) && turn.status !== "inProgress") await this.reconcile(threadId, sessionId);
+            else if (this.enabled) this.refresh(threadId, sessionId);
         }
     }
 
@@ -147,10 +132,13 @@ export class CodexBackgroundTasks {
     }
 
     /** Reannounce current entities for a client that did not keep the previous transcript. */
-    async snapshot(threadId: string, sessionId: string, discover: boolean): Promise<void> {
+    async snapshot(threadId: string, sessionId: string): Promise<void> {
         if (!this.reportsStandard(sessionId)) return;
+        const idle = this.session.forSession(sessionId).isForegroundIdle();
         const seen = [...this.tasks.values()].filter(task => task.threadId === threadId && task.standardPublished);
-        await this.reconcile(threadId, sessionId, discover);
+        // On an active resume, a process whose launch we missed could still be a foreground call.
+        if (!idle) await this.setInventoryKnown(threadId, sessionId, false);
+        await this.reconcile(threadId, sessionId, idle);
         for (const task of seen) {
             await this.publishStandard(task, this.appServerGeneration, true);
         }
@@ -165,10 +153,10 @@ export class CodexBackgroundTasks {
 
     async recover(threadId: string, sessionId: string, itemIds: ReadonlySet<string>): Promise<void> {
         if (!this.enabled || !this.canQueryAppServer() || itemIds.size === 0) return;
-        const snapshot = await this.listAll(threadId);
-        if (snapshot === null) return;
-        for (const terminal of snapshot.terminals) {
-            if (!this.queryIsCurrent(snapshot.generation)) return;
+        const generation = this.appServerGeneration;
+        const terminals = await this.listAll(threadId, generation);
+        for (const terminal of terminals) {
+            if (!this.queryIsCurrent(generation)) return;
             if (!itemIds.has(terminal.itemId)) continue;
             if (this.ended.has(wireTaskId(this.rootSessionId, threadId, terminal.itemId))) continue;
             const task = this.remember(threadId, sessionId, terminal);
@@ -235,7 +223,7 @@ export class CodexBackgroundTasks {
     }
 
     private async stopTask(task: Task, verifyLive = false): Promise<boolean> {
-        if (!this.canQueryAppServer()) return false;
+        if (!this.canQueryAppServer() || task.processId === null) return false;
         if (!verifyLive && task.state === "stopped" && !task.terminalPublished) {
             await this.finish(task, "stopped");
             return true;
@@ -248,10 +236,10 @@ export class CodexBackgroundTasks {
             if (verifyLive) {
                 // Codex can accept termination for an exited process that still holds pipes.
                 // Check that this item still owns the live handle before asking Codex to stop it.
-                const snapshot = await this.listAll(task.threadId);
-                if (snapshot === null || task.state !== "stopping" || this.tasks.get(task.asyncTaskId) !== task) return false;
+                const terminals = await this.listAll(task.threadId, generation);
+                if (!this.queryIsCurrent(generation) || task.state !== "stopping") return false;
                 if (task.processId !== processId) return false;
-                if (!snapshot.terminals.some(entry => entry.itemId === task.itemId && entry.processId === processId)) {
+                if (!terminals.some(entry => entry.itemId === task.itemId && entry.processId === processId)) {
                     await this.finish(task, "stopped");
                     return false;
                 }
@@ -279,13 +267,7 @@ export class CodexBackgroundTasks {
         this.tasks.clear();
         this.ended.clear();
         this.syncs.clear();
-    }
-
-    private hasRunningTask(threadId: string): boolean {
-        for (const task of this.tasks.values()) {
-            if (task.threadId === threadId && task.state === "running") return true;
-        }
-        return false;
+        this.unverifiedInventories.clear();
     }
 
     /** Forgets a task that ended and whose end the client has, or never needs. */
@@ -296,53 +278,72 @@ export class CodexBackgroundTasks {
     }
 
     private async syncThread(threadId: string, sessionId: string, discover: boolean): Promise<void> {
-        const snapshot = await this.listAll(threadId);
-        if (snapshot === null || !this.queryIsCurrent(snapshot.generation)) return;
+        const generation = this.appServerGeneration;
+        // A list started before a tool returned cannot confirm that its process survived the return.
+        const returned = new Set([...this.tasks.values()].filter(task => task.threadId === threadId && task.launch?.returned));
+        let terminals: ThreadBackgroundTerminal[];
+        try {
+            terminals = await this.listAll(threadId, generation);
+        } catch (error) {
+            if (this.queryIsCurrent(generation)) await this.setInventoryKnown(threadId, sessionId, false);
+            throw error;
+        }
+        if (!this.queryIsCurrent(generation)) return;
 
         // A new foreground turn may start while the RPC is in flight. Its processes are
         // visible to the list before their start events are delivered on our notification lane.
-        const discoverDetached = discover && this.appServer.runningTurnId?.(threadId) === undefined;
-        const liveTaskIds = new Set<string>();
-        const listedTaskIds = new Set(snapshot.terminals.map(terminal => wireTaskId(this.rootSessionId, threadId, terminal.itemId)));
+        const verifying = this.unverifiedInventories.has(threadId);
+        const discoverDetached = (discover || verifying && this.session.forSession(sessionId).isForegroundIdle())
+            && this.appServer.runningTurnId?.(threadId) === undefined;
+        let inventoryKnown = true;
+        const listedTaskIds = new Set(terminals.map(terminal => wireTaskId(this.rootSessionId, threadId, terminal.itemId)));
         for (const [taskId, taskThreadId] of [...this.ended]) {
             if (taskThreadId === threadId && !listedTaskIds.has(taskId)) this.ended.delete(taskId);
         }
-        for (const terminal of snapshot.terminals) {
-            if (!this.queryIsCurrent(snapshot.generation)) return;
-            liveTaskIds.add(terminal.itemId);
+        for (const terminal of terminals) {
+            if (!this.queryIsCurrent(generation)) return;
             if (this.ended.has(wireTaskId(this.rootSessionId, threadId, terminal.itemId))) continue;
             const task = this.remember(threadId, sessionId, terminal);
             if (this.enabled && task.publication === "unpublished" && task.state === "running") await this.announce(task);
-            if (this.reportsStandard(sessionId) && discoverDetached && task.state === "running" && !task.standardPublished) {
-                await this.publishStandard(task, snapshot.generation);
+            if (this.reportsStandard(sessionId) && (discoverDetached || returned.has(task))
+                && task.state === "running" && !task.standardPublished) {
+                await this.publishStandard(task, generation);
             }
+            if (verifying && !task.standardPublished && task.launch === null) inventoryKnown = false;
         }
 
         for (const task of [...this.tasks.values()]) {
-            if (!this.queryIsCurrent(snapshot.generation)) return;
+            if (!this.queryIsCurrent(generation)) return;
             if (task.threadId === threadId
                 && (task.publication === "published" || task.standardPublished || this.standard && discoverDetached)
                 && (task.state === "running" || task.state === "stopping")
-                && !liveTaskIds.has(task.itemId)) {
+                && !listedTaskIds.has(task.asyncTaskId)) {
                 await this.finish(task, "stopped");
             }
         }
+        if (this.queryIsCurrent(generation)) await this.setInventoryKnown(threadId, sessionId, inventoryKnown);
+    }
+
+    private async setInventoryKnown(threadId: string, sessionId: string, known: boolean): Promise<void> {
+        const wasKnown = !this.unverifiedInventories.has(threadId);
+        if (known === wasKnown || !this.reportsStandard(sessionId)) return;
+        if (known) this.unverifiedInventories.delete(threadId);
+        else {
+            this.unverifiedInventories.set(threadId, sessionId);
+            this.schedulePoll();
+        }
+        await this.session.forSession(sessionId).setTerminalInventoryKnown(known);
     }
 
     private async syncUntilCurrent(threadId: string, pending: PendingSync): Promise<void> {
-        let hasFailure = false;
-        let failure: unknown;
         do {
             pending.requested = false;
             try {
                 await this.syncThread(threadId, pending.sessionId, pending.discover);
-                hasFailure = false;
             } catch (error) {
-                hasFailure = true;
-                failure = error;
+                if (!pending.requested || !this.canQueryAppServer()) throw error;
             }
         } while (pending.requested && this.canQueryAppServer());
-        if (hasFailure) throw failure;
     }
 
     private async announce(task: Task): Promise<void> {
@@ -424,29 +425,33 @@ export class CodexBackgroundTasks {
         return sent;
     }
 
-    private schedulePoll(): void {
+    private schedulePoll(delay = LIVE_POLL_MS): void {
         if (this.poll !== undefined || !this.canQueryAppServer()) return;
         this.poll = setTimeout(() => {
             this.poll = undefined;
-            const scopes = new Map([...this.tasks.values()].filter(task => task.standardPublished
-                && !isTerminalState(task.state)).map(task => [task.threadId, task.sessionId]));
+            const scopes = new Map(this.unverifiedInventories);
+            for (const task of this.tasks.values()) {
+                if (task.standardPublished && !isTerminalState(task.state)) scopes.set(task.threadId, task.sessionId);
+            }
             if (scopes.size === 0) return;
-            void Promise.all([...scopes].map(([threadId, sessionId]) => this.reconcile(threadId, sessionId, false)))
-                .then(() => { if ([...this.tasks.values()].some(task => task.standardPublished)) this.schedulePoll(); });
-        }, LIVE_POLL_MS);
+            void Promise.all([...scopes].map(([threadId, sessionId]) => this.reconcile(threadId, sessionId, false))).then(() => {
+                if ([...this.tasks.values()].some(task => task.standardPublished)) this.schedulePoll();
+                else if (this.unverifiedInventories.size > 0) this.schedulePoll(Math.min(delay * 2, MAX_INVENTORY_RETRY_MS));
+            });
+        }, delay);
         this.poll.unref();
     }
 
     private remember(
         threadId: string,
         sessionId: string,
-        terminal: ThreadBackgroundTerminal,
+        terminal: ObservedTerminal,
         commandTitle?: string,
     ): Task {
         const asyncTaskId = wireTaskId(this.rootSessionId, threadId, terminal.itemId);
         const existing = this.tasks.get(asyncTaskId);
         if (existing) {
-            existing.processId = terminal.processId;
+            if (terminal.processId !== null) existing.processId = terminal.processId;
             if (commandTitle !== undefined) existing.name = commandTitle;
             if (terminal.cwd !== undefined) existing.cwd = terminal.cwd;
             return existing;
@@ -456,6 +461,7 @@ export class CodexBackgroundTasks {
             sessionId,
             asyncTaskId,
             processId: terminal.processId,
+            launch: null,
             itemId: terminal.itemId,
             name: commandTitle ?? terminal.command,
             publication: "unpublished",
@@ -516,15 +522,13 @@ export class CodexBackgroundTasks {
         }
     }
 
-    private async listAll(threadId: string): Promise<TerminalSnapshot | null> {
-        const appServer = this.appServer;
-        const generation = this.appServerGeneration;
+    private async listAll(threadId: string, generation: number): Promise<ThreadBackgroundTerminal[]> {
         const terminals: ThreadBackgroundTerminal[] = [];
-        for await (const page of appServer.backgroundTerminalPages(threadId)) {
-            if (!this.queryIsCurrent(generation)) return null;
+        for await (const page of this.appServer.backgroundTerminalPages(threadId)) {
+            if (!this.queryIsCurrent(generation)) return [];
             terminals.push(...page);
         }
-        return {generation, terminals};
+        return terminals;
     }
 
     private isActive(): boolean {
@@ -550,9 +554,4 @@ function isTerminalState(state: Task["state"]): state is TerminalState {
 
 function wireTaskId(rootSessionId: string, threadId: string, itemId: string): string {
     return threadId === rootSessionId ? itemId : `${threadId}:${itemId}`;
-}
-
-function notificationThreadId(notification: ServerNotification): string | null {
-    const threadId = (notification.params as {threadId?: unknown}).threadId;
-    return typeof threadId === "string" ? threadId : null;
 }

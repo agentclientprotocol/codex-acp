@@ -1,9 +1,10 @@
 import * as acp from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {afterEach, describe, expect, it, vi} from "vitest";
 import type {ServerNotification} from "../../app-server";
+import type {ThreadItem} from "../../app-server/v2";
 import {
-    commandExecutionItem, connectSession, createThread, cwd, itemCompleted, itemStarted, sessionId, turnCompleted,
-    turnStarted, type PromptSession,
+    codexResponse, commandExecutionItem, connectSession, createThread, cwd, itemCompleted, itemStarted, sessionId,
+    tokenUsageUpdated, turnCompleted, turnStarted, type PromptSession,
 } from "./v2-prompt-harness";
 import {expectConformingV2SessionUpdates} from "./v2-session-update-guard";
 
@@ -14,10 +15,11 @@ const childId = `${sessionId}:subagent:${worker}`;
 const childItem = {type: "subagent", sessionId: childId} as const;
 const onWorker = (event: ServerNotification): ServerNotification =>
     ({...event, params: {...event.params, threadId: worker}} as ServerNotification);
-const spawn = itemStarted({
+const childLaunch = {
     type: "subAgentActivity", id: "spawn", agentThreadId: worker, agentPath: "/root/worker",
     kind: "started", model: null, reasoningEffort: null,
-});
+} as const;
+const spawn = itemStarted(childLaunch);
 const backgroundCount = (update: acp.SessionUpdate, size: number) =>
     acp.SessionUpdate.isStateUpdate(update) && Array.isArray(update.background) && update.background.length === size;
 
@@ -38,7 +40,7 @@ describe("ACP v2 background work", () => {
         emit(itemStarted({...commandExecutionItem(terminal.itemId), processId: terminal.processId}));
     }
 
-    it("announces a process after its turn yields, then stops exactly that terminal without cancelling a turn", async () => {
+    it("stops a yielded terminal during its turn and discovers an unobserved survivor at turn end", async () => {
         h = await connectSession();
         let live = [terminal, {...terminal, itemId: "other", processId: "43"}];
         const terminate = vi.fn(async ({processId}: {processId: string}) => {
@@ -47,38 +49,39 @@ describe("ACP v2 background work", () => {
         });
         h.setCodexResponse("thread/backgroundTerminals/list", async () => ({data: live, nextCursor: null}));
         h.setCodexResponse("thread/backgroundTerminals/terminate", params => terminate(params as {processId: string}));
-        startTerminal();
+        h.emit(turnStarted());
+        h.emit(itemStarted({...commandExecutionItem(terminal.itemId), source: "unifiedExecStartup"}));
+        h.emit(tokenUsageUpdated("previous-turn"));
         await flush();
         expect(list()).toEqual([]);
         await expect(stop()).rejects.toMatchObject({code: -32602});
         expect(terminate).not.toHaveBeenCalled();
 
-        h.emit(turnCompleted());
+        h.emit(tokenUsageUpdated());
         await flush();
-        expect(lastState()).toMatchObject({state: "idle", stopReason: "end_turn",
-            background: [terminalItem, {type: "terminal", terminalId: "other"}]});
+        expect(lastState()).toMatchObject({state: "running", background: [terminalItem]});
+        await expect(stop(sessionId, "other")).rejects.toMatchObject({code: -32602});
         const announcements = scoped().findIndex(update => acp.SessionUpdate.isTerminalUpdate(update) && update.capabilities?.cancel != null);
-        const listed = scoped().findIndex(update => backgroundCount(update, 2));
+        const listed = scoped().findIndex(update => backgroundCount(update, 1));
         expect(announcements).toBeGreaterThanOrEqual(0);
         expect(listed).toBeGreaterThan(announcements);
-        await h.cancel();
-        await flush();
-        expect(terminate).not.toHaveBeenCalled();
-        expect(h.turnInterruptCalls()).toEqual([]);
-
-        h.emit(turnStarted("unrelated-turn"));
-        await flush();
         const before = scoped().length;
         await expect(stop()).resolves.toEqual({});
         await flush();
         const later = scoped().slice(before);
         expect(later[0]).toMatchObject({sessionUpdate: "terminal_update", terminalId: terminal.itemId,
             exitStatus: {exitCode: null, signal: null}, capabilities: null});
-        expect(lastState()).toMatchObject({state: "running", background: [{type: "terminal", terminalId: "other"}]});
+        expect(lastState()).toMatchObject({state: "running", background: []});
         expect(later.some(update => update.sessionUpdate === "tool_call_update")).toBe(false);
+        await expect(stop()).rejects.toMatchObject({code: -32602});
+
+        h.emit(turnCompleted());
+        await flush();
+        expect(lastState()).toMatchObject({state: "idle", stopReason: "end_turn", background: [{type: "terminal", terminalId: "other"}]});
+        await h.cancel();
+        await flush();
         expect(terminate).toHaveBeenCalledExactlyOnceWith({threadId: sessionId, processId: terminal.processId});
         expect(h.turnInterruptCalls()).toEqual([]);
-        await expect(stop()).rejects.toMatchObject({code: -32602});
     });
 
     it("rejects a stale terminal ID without stopping a process that reused its handle", async () => {
@@ -116,6 +119,36 @@ describe("ACP v2 background work", () => {
         const marker = updates.findIndex(update => update.sessionUpdate === "replay_complete");
         if (replayFrom) expect(announcement).toBeGreaterThan(marker);
         else expect(marker).toBe(-1);
+    });
+
+    it.each([{entries: []}, {entries: [terminal]}])("reports an unavailable inventory as unknown until a retry returns $entries", async ({entries}) => {
+        h = await connectSession(2, {openSession: false});
+        const result = {data: entries, nextCursor: null};
+        const error = new Error("temporary list failure");
+        const inventory = vi.fn<() => Promise<typeof result>>().mockRejectedValue(error);
+        h.setCodexResponse("thread/backgroundTerminals/list", inventory);
+        await h.request("session/resume", {sessionId, cwd});
+        expect(lastState()).toMatchObject({state: "idle", background: null});
+
+        inventory.mockResolvedValue(result).mockRejectedValueOnce(error);
+        await vi.waitFor(() => expect(lastState()).toMatchObject({
+            state: "idle", background: entries.map(entry => ({type: "terminal", terminalId: entry.itemId})),
+        }), {timeout: 4_500});
+    });
+
+    it("keeps an active resume unknown until it can classify a process whose launch it missed", async () => {
+        h = await connectSession(2, {openSession: false});
+        h.setCodexResponse("thread/resume", async () => ({
+            ...(codexResponse("thread/resume") as object),
+            thread: {...createThread(), status: {type: "active", activeFlags: []}},
+        }));
+        h.setCodexResponse("thread/backgroundTerminals/list", async () => ({data: [terminal], nextCursor: null}));
+        await h.request("session/resume", {sessionId, cwd});
+        expect(lastState()).toMatchObject({state: "running", background: null});
+        await expect(stop()).rejects.toMatchObject({code: -32602});
+        h.emit(turnCompleted());
+        await flush();
+        expect(lastState()).toMatchObject({state: "idle", background: [terminalItem]});
     });
 
     it.each([
@@ -197,7 +230,9 @@ describe("ACP v2 background work", () => {
         let signal: AbortSignal | undefined;
         h = await connectSession(2, {onRequestPermission: (_request, current) => { signal = current; return waiting; }});
         h.emit(turnStarted());
-        h.emit(spawn);
+        h.emit(itemCompleted(childLaunch));
+        await flush();
+        expect(lastState()).toMatchObject({state: "running", background: [childItem]});
         h.emit(onWorker(turnStarted("child-turn")));
         h.emit(turnCompleted());
         await flush();
@@ -223,20 +258,27 @@ describe("ACP v2 background work", () => {
         } finally { resolve({outcome: {outcome: "cancelled"}}); }
     });
 
-    it("keeps a child foreground when the parent is explicitly waiting on it", async () => {
+    it("lists a spawned child when the launch completes and removes it while its parent waits", async () => {
         h = await connectSession();
+        const call = {type: "collabAgentToolCall", id: "spawn", tool: "spawnAgent", status: "inProgress", senderThreadId: sessionId,
+            receiverThreadIds: [worker], prompt: null, model: null, reasoningEffort: null, agentsStates: {}} satisfies ThreadItem;
         h.emit(turnStarted());
-        h.emit(spawn);
+        h.emit(itemStarted(call));
         h.emit(onWorker(turnStarted("child-turn")));
-        h.emit(turnCompleted());
         await flush();
-        expect(list()).toEqual([childItem]);
+        expect(list()).toEqual([]);
+        h.emit(itemCompleted({...call, status: "completed"}));
+        await flush();
+        expect(lastState()).toMatchObject({state: "running", background: [childItem]});
 
-        h.emit(turnStarted("wait-turn"));
-        h.emit(itemStarted({
-            type: "collabAgentToolCall", id: "join", tool: "wait", status: "inProgress", senderThreadId: sessionId,
-            receiverThreadIds: [worker], prompt: null, model: null, reasoningEffort: null, agentsStates: {},
-        }, "wait-turn"));
+        const wait = {...call, id: "join", tool: "wait"} satisfies ThreadItem;
+        h.emit(itemStarted(wait));
+        await flush();
+        expect(list()).toEqual([]);
+        h.emit(itemCompleted({...wait, status: "completed"}));
+        await flush();
+        expect(lastState()).toMatchObject({state: "running", background: [childItem]});
+        h.emit(itemStarted({...wait, id: "join-all", receiverThreadIds: []}));
         await flush();
         expect(list()).toEqual([]);
         await h.cancel();
