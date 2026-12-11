@@ -23,7 +23,7 @@ The response is `{}`. The cut is then live and persisted: a replay and a fork se
 The agent does these steps in order before it answers:
 
 1. It cancels the foreground work, as `session/cancel` does. A running prompt ends with the `cancelled` stop reason, and on v2 the prompts queued behind it fail with `-32800`. A turn that Codex started on its own, such as a goal continuation, ends too, also on v1.
-2. It stops the background terminals of the session and of its subagents and reports their end. Codex cannot keep them running across the cut.
+2. It stops the background work of the session, also work that the remaining history started. Codex cannot keep it running across the cut. It interrupts the turn of every [subagent session](subagent-sessions.md) that still runs and waits for those turns to end, so each child is `idle` with the `cancelled` stop reason. Then it stops the background terminals of the session and of its subagents and reports their end.
 3. It removes the cursor's turn and every later turn from the Codex thread.
 4. It sends `session_rewound` with the `cursorId`. The client removes every entity after the cursor's position. For a v1 cursor that is anchored `after` an entity, that includes the client's own copy of the prompt that followed and of every later one.
 
@@ -52,11 +52,11 @@ Also:
 | `-32603` | The cut did not happen, and a retry can succeed. See below.                                                                                                                                                                                                                       |
 
 The agent resolves the cursor after it cancelled the foreground work, because the cursor's turn can be the one that runs.
-So a request that fails with `-32602` for its cursor has cancelled the foreground work. It has stopped no background terminal.
+So a request that fails with `-32602` for its cursor has cancelled the foreground work, as a `session/cancel` would have. It has stopped no background terminal.
 
 `-32603` means one of:
 
-- A native subagent is still running. The rewind does not stop subagents yet. Cancel it, or try again when it ends.
+- A subagent's turn did not end within 10 seconds of its interrupt. Try again.
 - Codex started a turn on its own while the rewind was waiting. Try again when the turn ends.
 - `thread/revert` failed and the turn is still in the thread. A `thread/revert` that fails after the cut, which the thread shows by no longer listing the turn, counts as done.
 

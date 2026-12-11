@@ -5,7 +5,7 @@ import {OPENAI_PROVIDER_ID} from "../../CodexAcpClient";
 import {stubGatewayModelListing} from "../acp-test-utils";
 import {
     agentMessageDelta, connectSession, createReplacementCodexAcpClient, createThread, createTurn, dump, indexOf, itemCompleted,
-    sessionId, settle, turnFinished, turnStarted, userMessageItem, type PromptSession,
+    itemStarted, sessionId, settle, turnFinished, turnStarted, userMessageItem, type PromptSession,
 } from "./v2-prompt-harness";
 
 stubGatewayModelListing(["gpt-5"]);
@@ -737,13 +737,13 @@ describe.each([1, 2] as const)("session/rewind, ACP v%s", version => {
     let revert: () => Promise<void>;
     afterEach(() => client?.connection.close());
 
-    async function connect(declared = true) {
+    async function connect(declared = true, v1Capabilities: object = {}) {
         turns = initialTurns().slice(0, 4);
         revertedBefore = [];
         revert = async () => {};
         client = await connectSession(version, {
             ...(declared && (version === 1
-                ? {v1ClientCapabilities: {session: {cursors: {}, rewind: {}}}}
+                ? {v1ClientCapabilities: {session: {cursors: {}, rewind: {}}, ...v1Capabilities}}
                 : {clientCapabilities: {session: {rewind: {}}}})),
             codexResponses: {
                 "thread/start": paginatedThreadStart,
@@ -836,21 +836,61 @@ describe.each([1, 2] as const)("session/rewind, ACP v%s", version => {
         expect(terminated).toEqual([{threadId: sessionId, processId: "1"}]);
     });
 
-    it.each([
-        ["a subagent still runs", () => {
-            const {subagents} = (client.agent as unknown as {sessions: Map<string, {subagents: {hasOutstanding(): boolean}}>}).sessions.get(sessionId)!;
-            vi.spyOn(subagents, "hasOutstanding").mockReturnValue(true);
-        }, []],
-        ["Codex refuses thread/revert and the turn stays", () => {
-            revert = async () => { throw new Error("turn not found: turn-2"); };
-        }, ["turn-2"]],
-    ] as const)("fails with an internal error and sends no update when %s", async (_name, arrange, reverts) => {
+    describe("with a subagent that runs in the background", () => {
+        const workerTurn = {threadId: "worker", turnId: "worker-turn"};
+        const onWorker = (status: TurnStatus) => ({
+            method: status === "inProgress" ? "turn/started" : "turn/completed",
+            params: {threadId: "worker", turn: createTurn(status, "worker-turn")},
+        }) as ServerNotification;
+
+        /** The child sessions need the standard form, which a v1 client asks for with `subagents`. */
+        async function connectWithChild() {
+            await connect(true, {subagents: {}});
+            client.emit(itemStarted({type: "subAgentActivity", id: "spawn", kind: "started", agentThreadId: "worker",
+                agentPath: "/root/worker", model: null, reasoningEffort: null}));
+            client.emit(onWorker("inProgress"));
+            await settle();
+        }
+
+        it("interrupts its turn, and cuts when the turn has ended", async () => {
+            await connectWithChild();
+
+            const rewinding = rewind("before:turn-2");
+            // v1 interrupts it twice: its `session/cancel` also stops the background children.
+            await vi.waitFor(() => expect(client.turnInterruptCalls()).toContainEqual(workerTurn));
+            await settle();
+            expect(revertedBefore).toEqual([]);
+            client.emit(onWorker("interrupted"));
+
+            await expect(rewinding).resolves.toEqual({});
+            expect(revertedBefore).toEqual(["turn-2"]);
+        });
+
+        it("fails with an internal error and does not cut when the turn does not end", async () => {
+            await connectWithChild();
+            vi.useFakeTimers({toFake: ["setTimeout", "clearTimeout", "Date"]});
+            try {
+                const rewinding = rewind("before:turn-2");
+                const failed = expect(rewinding).rejects.toMatchObject({code: -32603});
+                await vi.advanceTimersByTimeAsync(11_000);
+                await failed;
+            } finally {
+                vi.useRealTimers();
+            }
+
+            expect(client.turnInterruptCalls()).toContainEqual(workerTurn);
+            expect(revertedBefore).toEqual([]);
+            expect(updates(client).map(update => update.sessionUpdate)).not.toContain("session_rewound");
+        });
+    });
+
+    it("fails with an internal error and sends no update when Codex refuses thread/revert and the turn stays", async () => {
         await connect();
-        arrange();
+        revert = async () => { throw new Error("turn not found: turn-2"); };
 
         await expect(rewind("before:turn-2")).rejects.toMatchObject({code: -32603});
 
-        expect(revertedBefore).toEqual(reverts);
+        expect(revertedBefore).toEqual(["turn-2"]);
         expect(updates(client)).toEqual([]);
     });
 

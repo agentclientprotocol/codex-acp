@@ -456,6 +456,9 @@ const PLAN_IMPLEMENTATION_MESSAGE_ID_PREFIX = "codex-acp:plan-implementation:";
  * place -- and Codex registering the turn as interruptible.
  */
 const NO_ACTIVE_TURN_RETRY_DELAYS_MS = [25, 50, 100, 200, 400];
+/** How long `session/rewind` waits for the interrupted turns of the session's subagents to end. */
+const SUBAGENT_STOP_TIMEOUT_MS = 10_000;
+const SUBAGENT_STOP_POLL_MS = 25;
 const AUTH_STATUS_QUERY_TIMEOUT_MS = 100;
 
 function foregroundFromThreadStatus(status?: Thread["status"]): boolean | "unknown" {
@@ -924,10 +927,13 @@ export class CodexAcpServer {
         };
     }
 
-    private async interruptStandardChildren(session: SessionState, requireStopped = false): Promise<void> {
+    private async interruptStandardChildren(
+        session: SessionState,
+        requireStopped = false,
+        includeBackground = this.protocolVersion === 1 || this.sessionIsClosing(session.sessionId),
+    ): Promise<void> {
         if (!(session.subagents instanceof StandardSubagentEventRouter)) return;
         const router = session.subagents;
-        const includeBackground = this.protocolVersion === 1 || this.sessionIsClosing(session.sessionId);
         const turns = router.activeTurns(includeBackground);
         router.cancelInteractions(includeBackground ? undefined : new Set(turns.map(turn => turn.threadId)));
         let failed = false;
@@ -946,6 +952,22 @@ export class CodexAcpServer {
         }));
         if (requireStopped && failed) {
             throw RequestError.internalError(undefined, "Codex could not stop child work; retry closing the session");
+        }
+    }
+
+    /**
+     * `session/rewind`: interrupts the turn of every child, also of one that runs in the background, and waits
+     * for the turns to end, so the client has each child's end before the cut. A child that has not ended after
+     * `SUBAGENT_STOP_TIMEOUT_MS` is left to the caller, which then does not cut.
+     */
+    private async stopStandardChildren(session: SessionState): Promise<void> {
+        const router = session.subagents;
+        if (!(router instanceof StandardSubagentEventRouter)) return;
+        await this.interruptStandardChildren(session, false, true);
+        // The router has no event for "no child turn runs": a turn ends on several paths, in notification order.
+        const deadline = Date.now() + SUBAGENT_STOP_TIMEOUT_MS;
+        while (router.hasOutstanding() && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, SUBAGENT_STOP_POLL_MS));
         }
     }
 
@@ -2673,7 +2695,9 @@ export class CodexAcpServer {
             hasRunningSubagents: () => sessionState.subagents.hasOutstanding(),
             resolveCursorTurn: cursorId => this.resolveSessionCursorTurn(sessionId, cursorId),
             ...(standard && {
-                stopBackgroundTerminals: async () => {
+                stopBackgroundWork: async () => {
+                    // First: a subagent's terminals are stopped with the session's.
+                    await this.stopStandardChildren(sessionState);
                     await this.codexAcpClient.stopBackgroundTerminals(sessionId);
                     await sessionState.asyncTasks.finishAll("stopped");
                 },
