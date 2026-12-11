@@ -101,19 +101,29 @@ describeIntegration("integration: session close background cleanup", () => {
             const {sessionId} = await agent.request(methods.session.new, {cwd});
             // Keep automatic title generation out of the scripted model requests.
             await agent.request(methods.session.setTitle, {sessionId, title: "Background fixture"});
+            const latestState = () => updates.filter(entry => entry.sessionId === sessionId).map(entry => entry.update)
+                .filter(v2.SessionUpdate.isStateUpdate).at(-1);
             const background = () => {
-                const state = updates.filter(entry => entry.sessionId === sessionId).map(entry => entry.update)
-                    .filter(v2.SessionUpdate.isStateUpdate).at(-1);
+                const state = latestState();
                 return Array.isArray(state?.background) ? state.background.filter(v2.BackgroundWork.isTerminal) : [];
             };
             for (const name of ["first", "second"]) {
+                const start = updates.length;
                 const script = `require('node:fs').writeFileSync('${name}.pid', String(process.pid)); console.log('${name}'); setTimeout(() => {}, 60000);`;
                 mock.enqueue(execCommandResponse(`command-${name}`, {
                     cmd: `exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`,
                     workdir: cwd, yield_time_ms: 1_000,
                 }), textResponse(`Started ${name}`));
                 await agent.request(methods.session.prompt, {sessionId, prompt: [{type: "text", text: `Start the ${name} test process`}]});
-                await vi.waitFor(() => expect(background(), stderr).toHaveLength(pids.length + 1), {timeout: 10_000});
+                await vi.waitFor(() => {
+                    expect(latestState()?.state, stderr).toBe("idle");
+                    expect(background()).toHaveLength(pids.length + 1);
+                }, {timeout: 10_000});
+                const turn = updates.slice(start).filter(entry => entry.sessionId === sessionId).map(entry => entry.update);
+                const reply = turn.findIndex(update => update.sessionUpdate === "agent_message_chunk");
+                expect(reply).toBeGreaterThanOrEqual(0);
+                expect(turn.slice(0, reply)).toContainEqual({sessionUpdate: "state_update", state: "running",
+                    background: expect.arrayContaining(background())});
                 const pid = Number(fs.readFileSync(path.join(cwd, `${name}.pid`), "utf8").trim());
                 expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
                 expect(processStatus(pid).running).toBe(true);

@@ -5,6 +5,7 @@ import {createAcpAgentRouter} from '../../AcpAgentRouter';
 import {CodexAcpServer} from '../../CodexAcpServer';
 import {CodexAcpClient, type JsonObject} from '../../CodexAcpClient';
 import {CodexAppServerClient} from '../../CodexAppServerClient';
+import {ZERO_TOKEN_COUNT} from '../../TokenCount';
 import type {ServerNotification} from '../../app-server';
 import type {Thread, ThreadItem, Turn, TurnStatus} from '../../app-server/v2';
 import type {McpStartupResult} from '../../mcp/McpStartupTracker';
@@ -509,6 +510,11 @@ export function agentMessageDelta(delta: string, id = turnId, itemId = "item-1")
 
 export function turnStarted(id = turnId): ServerNotification {
     return {method: "turn/started", params: {threadId: sessionId, turn: createTurn("inProgress", id)}};
+}
+
+export function tokenUsageUpdated(id = turnId): ServerNotification {
+    return {method: "thread/tokenUsage/updated", params: {threadId: sessionId, turnId: id,
+        tokenUsage: {last: ZERO_TOKEN_COUNT, total: ZERO_TOKEN_COUNT, modelContextWindow: null}}};
 }
 
 export function turnCompleted(id = turnId): ServerNotification {
