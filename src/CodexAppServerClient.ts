@@ -1633,7 +1633,14 @@ async function* historyPages<T>(
 }
 
 /** The page, or an error when Codex does not answer within {@link HISTORY_PAGE_TIMEOUT_MS}. */
-async function withHistoryTimeout<T>(read: () => Promise<T>, method: string, threadId: string, options: HistoryReadOptions = {}): Promise<T> {
+export function withHistoryTimeout<T>(page: Promise<T>, method: string, threadId: string): Promise<T>;
+export function withHistoryTimeout<T>(read: () => Promise<T>, method: string, threadId: string, options?: HistoryReadOptions): Promise<T>;
+export async function withHistoryTimeout<T>(
+    readOrPage: (() => Promise<T>) | Promise<T>,
+    method: string,
+    threadId: string,
+    options: HistoryReadOptions = {},
+): Promise<T> {
     throwIfRequestCancelled(options.signal);
     const remaining = options.deadline === undefined ? Infinity : options.deadline - Date.now();
     if (remaining <= 0) throw new HistoryReadTimeoutError();
@@ -1645,7 +1652,8 @@ async function withHistoryTimeout<T>(read: () => Promise<T>, method: string, thr
     });
     try {
         // App-server history reads have no cancel RPC. Stop waiting and handle their eventual response.
-        return await withRequestCancellation(Promise.race([read(), timeout]), options.signal);
+        const read = typeof readOrPage === "function" ? readOrPage() : readOrPage;
+        return await withRequestCancellation(Promise.race([read, timeout]), options.signal);
     } finally {
         clearTimeout(timer);
     }

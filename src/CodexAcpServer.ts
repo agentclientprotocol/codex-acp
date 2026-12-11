@@ -31,6 +31,7 @@ import {
     type ApprovalHandler,
     CodexAppServerClient,
     type ElicitationHandler,
+    withHistoryTimeout,
 } from "./CodexAppServerClient";
 import {
     isAccountReadAccountChangedError,
@@ -192,12 +193,24 @@ import {
     resolveForkTurn,
     clientSupportsCursors,
     forkCursorUpdate,
+    type LastReportedEntity,
     ReplayCursors,
     withRewindCapability,
     type CursorEntity,
     type CursorUpdate,
 } from "./SessionCursors";
 import {
+    HISTORY_TAIL_METHOD,
+    HistoryRecorder,
+    HistoryTails,
+    historyReadFailedError,
+    parseHistoryTailParams,
+    type HistoryTailRequest,
+    type HistoryTailResponse,
+    type ReplaySink,
+} from "./HistoryTail";
+import {
+    isRewindableThread,
     rewindSession,
     SESSION_REWIND_METHOD,
     type SessionRewindRequest,
@@ -282,10 +295,14 @@ import {
     AIR_KNOWN_MODELS_KEY,
     AIR_SESSION_FAILURE_KEY,
     AIR_SESSION_REWIND_KEY,
+    AIR_HISTORY_CURSOR_KEY,
+    AIR_HISTORY_TAIL_KEY,
+    AIR_LOAD_REPLAY_END_KEY,
     clientSupportsAirCapability,
     isAirClient,
     JETBRAINS_META_KEY,
     publishAirSessionMetadata,
+    withAirMeta,
 } from "./AirExtension";
 import type {SessionOptionMetadata} from "./SessionMetadata";
 import {SessionIndexService} from "./SessionIndexService";
@@ -322,6 +339,11 @@ interface SessionOptionState {
     clientCapabilities: ClientCapabilities;
 }
 
+/**
+ * The part of a session state that a history replay reads and writes. A load replays into the
+ * state of the open session. A `_session/history_tail` replays into a detached state: it has no
+ * background tasks and no title generator, and it is dropped after the replay.
+ */
 /** The count of children that a quiet `_session/read` poll probes at once. */
 const SESSION_READ_PROBE_CONCURRENCY = 8;
 
@@ -337,6 +359,7 @@ type HistoryReplayState = {
     sessionTitleSource: SessionState["sessionTitleSource"];
     titleGen?: TitleGenerator;
     subagents: SubagentEventRouter;
+    /** Absent in a detached state: the replay then restores no background terminal. */
     delivery?: AcpClientDelivery;
     strictChildHistory?: boolean;
     /** A read collects the `disconnected` states of native children here and sends them after the history. */
@@ -346,6 +369,16 @@ type HistoryReplayState = {
     currentModelId?: string;
     /** A read probes each child before it reads the child, so that a quiet poll can check the child. */
     storage?: SessionReadStorageObservation;
+};
+
+/** Where a history replay goes: the state, the connection of its updates, and the sink that counts them. */
+type HistoryReplayTarget = {
+    state: HistoryReplayState;
+    connection: AcpClientConnection;
+    /** What a v1 live cursor anchors to, see `AcpClientDelivery.entities`. */
+    entities: LastReportedEntity;
+    isOpen: () => boolean;
+    sink?: ReplaySink;
 };
 
 export interface SessionState extends SessionIndexTitleState, SessionOptionState {
@@ -623,6 +656,7 @@ export class CodexAcpServer {
     private replaceClientLogin: AbortController | null = null;
 
     private readonly sessions: Map<string, SessionState>;
+    private readonly historyTails = new HistoryTails();
     private readonly subagentAssociations = new SubagentAssociations();
     private readonly subagentInteractionHandlers = new WeakMap<StandardSubagentEventRouter, SubagentInteractionHandlers>();
     private readonly pendingTurnStarts: Map<string, PendingTurnStart>;
@@ -1092,6 +1126,7 @@ export class CodexAcpServer {
                 AIR_RAW_INPUT_RENDERING_KEY,
                 AIR_PLAN_CONTENT_DELTA_KEY,
                 AIR_CODEX_HOOKS_KEY,
+                AIR_HISTORY_TAIL_KEY,
                 ...(this.supportsSessionRewind() ? [AIR_SESSION_REWIND_KEY] : []),
                 AIR_MODEL_LIST_KEY,
                 AIR_KNOWN_MODELS_KEY,
@@ -2369,7 +2404,13 @@ export class CodexAcpServer {
         // The confirmation replay gives no checkpoint, so it does not probe the children.
         if (snapshot?.collects) replayState.storage = snapshot.storage;
         const history = snapshot && read.thread.historyMode === "paginated" ? snapshot.storage.observe(read.history) : read.history;
-        const readHistory = () => this.streamThreadHistory(sessionId, read.thread, history, replayState, isOpen);
+        const target: HistoryReplayTarget = {
+            state: replayState,
+            connection,
+            entities: delivery.entities,
+            isOpen,
+        };
+        const readHistory = () => this.streamThreadHistory(sessionId, read.thread, history, target);
         const v2 = AcpV2Connection.of(connection);
         if (v2) {
             await v2.replay.run(sessionId, () => v2.replay.withHistory(sessionId, readHistory), signal);
@@ -2419,15 +2460,22 @@ export class CodexAcpServer {
 
         try {
             try {
+                const recorder = this.loadReplayRecorder(sessionId);
                 const readHistory = async () => {
-                    await this.streamThreadHistory(sessionId, thread, history);
+                    const target = this.loadReplayTarget(sessionId);
+                    await this.streamThreadHistory(sessionId, thread, history, recorder
+                        ? {...target, connection: recorder.connection(target.connection), sink: recorder}
+                        : target);
                     if (sessionState.subagents instanceof StandardSubagentEventRouter) {
                         await sessionState.subagents.announceLiveChildrenForReplay();
                     }
                 };
                 const v2 = AcpV2Connection.of(this.connection);
                 if (v2) await v2.replay.withHistory(sessionId, readHistory);
-                else await readHistory();
+                else {
+                    await readHistory();
+                    await this.sendLoadReplayEnd(sessionId, recorder);
+                }
             } finally {
                 // Only after replay is fully streamed does the baseline tracker start dispatching
                 // live events, so a live goal-turn frame can never race ahead of history.
@@ -2451,6 +2499,144 @@ export class CodexAcpServer {
         await previousTitleGen?.waitForIdle(TITLE_GENERATION_SETTLE_TIMEOUT_MS);
 
         return {sessionId, modelState, modeState};
+    }
+
+    /**
+     * For a v1 client that declared both `loadReplayEnd` and `historyTail`, the recorder that
+     * counts the updates of a load replay for the cursor of its load replay end.
+     */
+    private loadReplayRecorder(sessionId: string): HistoryRecorder | undefined {
+        if (this.protocolVersion !== 1
+            || !clientSupportsAirCapability(this.clientCapabilities, AIR_LOAD_REPLAY_END_KEY)
+            || !clientSupportsAirCapability(this.clientCapabilities, AIR_HISTORY_TAIL_KEY)) {
+            return undefined;
+        }
+        return new HistoryRecorder(sessionId);
+    }
+
+    /**
+     * For a v1 client that declared `loadReplayEnd`, the update after the whole history replay
+     * of a load. It carries the cursor of the replayed history when `recorder` counted it. A
+     * replay that failed to read a subagent lacks its history, so it gives no cursor: the next
+     * tail reads the whole history. It has no `title`: a `null` there would clear the title.
+     */
+    private async sendLoadReplayEnd(sessionId: string, recorder: HistoryRecorder | undefined): Promise<void> {
+        if (!clientSupportsAirCapability(this.clientCapabilities, AIR_LOAD_REPLAY_END_KEY)) return;
+        const cursor = recorder && recorder.failedChildren.size === 0 ? recorder.cursor() : undefined;
+        await new ACPSessionConnection(this.connection, sessionId).update({
+            sessionUpdate: "session_info_update",
+            _meta: withAirMeta(
+                cursor ? withAirMeta(undefined, AIR_HISTORY_CURSOR_KEY, cursor) : undefined,
+                AIR_LOAD_REPLAY_END_KEY,
+                true,
+            ),
+        });
+    }
+
+    /**
+     * `_session/history_tail`: the updates that the replay of a `session/load` gives after the
+     * cursor of the request, see `HistoryTails`. It reads the thread with the read-only Codex
+     * API, sends no `session/update`, and opens no session. A thread that another Codex process
+     * holds reads the same way.
+     *
+     * Codex tells no holder of the writer lock without a `thread/resume`, so the answer has no
+     * `held`. The refusal of a `session/load` of such a thread carries `data.held`.
+     */
+    async historyTail(request: HistoryTailRequest, signal?: AbortSignal): Promise<HistoryTailResponse> {
+        const params = parseHistoryTailParams(request);
+        const {sessionId, cwd} = params;
+        if (this.protocolVersion !== 1) throw RequestError.methodNotFound(HISTORY_TAIL_METHOD);
+        if (this.usesStandardSubagents()) {
+            throw RequestError.invalidRequest(undefined, "The history tail does not support standard subagent sessions");
+        }
+        if (this.providerUpdate !== null) await this.waitForProviderUpdate();
+        const appServer = this.ensureAppServer();
+        if (appServer) await appServer;
+        const startedAt = performance.now();
+        const client = this.codexAcpClient;
+        try {
+            const answer = await this.runWithProcessCheck(() => this.historyTails.read(params, {
+                legacy: async () => {
+                    const {thread} = await withHistoryTimeout(client.appServerClient.threadRead({threadId: sessionId}), "thread/read", sessionId);
+                    if (thread.id !== sessionId) throw sessionNotFoundRequestError(sessionId);
+                    return thread.historyMode === "legacy";
+                },
+                head: (threadId, legacy, child) => client.readSessionHead(threadId, legacy, child),
+                replay: recorder => this.replayDetachedHistory(sessionId, cwd, recorder),
+            }, signal));
+            logger.log("History tail read", {
+                sessionId,
+                status: answer.status,
+                updates: answer.updates.length,
+                more: answer.status === "ok" && answer.more === true,
+                durationMs: Math.round(performance.now() - startedAt),
+            });
+            return answer;
+        } catch (error) {
+            const refused = storedSessionError(sessionId, error, this.sessionIndex.enabled);
+            // A thread that Codex does not have is -32002. Each other failed read can pass on a later try, also one
+            // that the exit of the Codex process failed.
+            if (refused instanceof RequestError && refused.code !== CODEX_PROCESS_EXITED_ERROR_CODE) throw refused;
+            logger.error(`Failed to read the history tail of ${sessionId}`, error);
+            // The cause of an exit of the Codex process tells whether a restart can help.
+            const cause = refused instanceof RequestError
+                ? {code: refused.code, message: refused.message, ...(refused.data !== undefined ? {data: refused.data} : {})}
+                : undefined;
+            throw historyReadFailedError(sessionId, cause ? {cause} : {});
+        }
+    }
+
+    /** Drops the kept replays of `_session/history_tail` when the connection closes. */
+    disposeHistoryTails(): void {
+        this.historyTails.dispose();
+    }
+
+    /**
+     * Replays the stored history of `sessionId` as a `session/load` does, into `recorder`. The
+     * replay uses a detached state and its own delivery, so it changes no open session and
+     * sends nothing to the client.
+     */
+    private async replayDetachedHistory(sessionId: string, cwd: string, recorder: HistoryRecorder): Promise<void> {
+        const {thread, history} = await this.codexAcpClient.readSessionHistory(sessionId);
+        let models: {models: Model[]; currentModelId: string} | null = null;
+        if (this.supportsNativeSubagents() && this.isSessionConfigEnabled()) {
+            try {
+                models = await withHistoryTimeout(this.codexAcpClient.readSessionModels(thread), "model/list", sessionId);
+            } catch (error) {
+                // The model reports of the subagents need the models, so the tail fails as for a failed read of a subagent.
+                logger.error(`Failed to read the models for the history tail of ${sessionId}`, error);
+                throw historyReadFailedError(sessionId, {models: true});
+            }
+        }
+        const delivery = new AcpClientDelivery(recorder.captureClient());
+        delivery.reports.compareMeta = this.clientDelivery.reports.compareMeta;
+        const connection = recorder.connection(delivery.asClientConnection());
+        const state: HistoryReplayState = {
+            sessionId,
+            cwd,
+            clientCapabilities: this.capabilities,
+            rewindable: isRewindableThread(thread),
+            hasTurn: false,
+            lastEndedTurnId: null,
+            endCursorEntity: null,
+            sessionTitle: null,
+            sessionTitleSource: "unset",
+            subagents: new CodexSubagentEventRouter(
+                sessionId,
+                this.supportsNativeSubagents(),
+                new ACPSessionConnection(connection, sessionId),
+                id => delivery.reports.releaseOpen(id),
+                () => this.replaySubagentModels(state),
+            ),
+            ...(models ? {availableModels: models.models, currentModelId: models.currentModelId} : {}),
+        };
+        await this.streamThreadHistory(sessionId, thread, history, {
+            state,
+            connection,
+            entities: delivery.entities,
+            isOpen: () => true,
+            sink: recorder,
+        });
     }
 
     async resumeSession(params: WithAcpMcpServers<acp.ResumeSessionRequest>): Promise<LegacyResumeSessionResponse> {
@@ -4425,7 +4611,7 @@ export class CodexAcpServer {
     }
 
     /** The models of a root session, for the configuration of its native subagent sessions. */
-    private subagentModels(sessionState: SessionState): SubagentModels | null {
+    private subagentModels(sessionState: Pick<SessionState, "availableModels" | "currentModelId">): SubagentModels | null {
         if (!this.isSessionConfigEnabled()) return null;
         let currentModel: string | null = null;
         try {
@@ -4636,31 +4822,44 @@ export class CodexAcpServer {
         };
     }
 
+    /** The target of the replay of a loaded session: its state, the client connection, and its generation. */
+    private loadReplayTarget(sessionId: string): HistoryReplayTarget {
+        const generation = this.getSessionGeneration(sessionId);
+        return {
+            state: this.getSessionState(sessionId),
+            connection: this.connection,
+            entities: this.clientDelivery.entities,
+            isOpen: () => this.getSessionGeneration(sessionId) === generation,
+        };
+    }
+
     /**
-     * Sends the history of a loaded session one page of items at a time. The
+     * Sends the history of a session one page of items at a time. The
      * adapter keeps only the current page, not the whole history.
+     *
+     * A load replays into the state of the loaded session. `_session/history_tail` replays
+     * into a detached `target`, which the standard subagent form does not support.
      */
     private replaySubagentModels(state: HistoryReplayState): SubagentModels | null {
         if (!state.availableModels || state.currentModelId === undefined) return null;
-        return this.subagentModels(state as SessionState);
+        return this.subagentModels({availableModels: state.availableModels, currentModelId: state.currentModelId});
     }
 
     private async streamThreadHistory(
         sessionId: string,
         thread: Thread,
         history: AsyncIterable<ThreadItemEntry[]>,
-        sessionState: HistoryReplayState = this.getSessionState(sessionId),
-        isOpen?: () => boolean,
+        target: HistoryReplayTarget = this.loadReplayTarget(sessionId),
     ): Promise<void> {
-        const delivery = sessionState.delivery ?? this.clientDelivery;
-        const session = new ACPSessionConnection(delivery.asClientConnection(), sessionId);
-        const generation = this.getSessionGeneration(sessionId);
-        const checkOpen = isOpen ?? (() => this.getSessionGeneration(sessionId) === generation);
+        const session = new ACPSessionConnection(target.connection, sessionId);
+        const sessionState = target.state;
+        const {isOpen, sink} = target;
+        sink?.beginThread(thread.historyMode === "legacy");
         const pages = history[Symbol.asyncIterator]();
         const first = await pages.next();
         const firstPage = first.done ? [] : first.value;
         // A replay rebuilds the entities that the client holds, so a live cursor anchors to those of this replay.
-        delivery.entities.forget(sessionId);
+        target.entities.forget(sessionId);
         if (firstPage.length > 0) sessionState.hasTurn = true;
         const cursors = new ReplayCursors();
         // The first user message of the first page names the session.
@@ -4668,25 +4867,26 @@ export class CodexAcpServer {
         const entryPages = withoutDuplicateReviewText(pagesStartingWith(firstPage, pages));
         // Hiding the `/review` reviewer prompt is a v2-only change (user decision): v1 keeps
         // showing it, as it always has.
-        const entries = untilSessionClose(historyEntries(entryPages, cursors, this.protocolVersion === 2), checkOpen);
+        const entries = untilSessionClose(historyEntries(entryPages, cursors, this.protocolVersion === 2), isOpen);
         if (this.usesStandardSubagents()) {
-            await this.streamStandardHistory(session, standardHistoryItems(entries), sessionState, checkOpen, cursors, thread);
+            await this.streamStandardHistory(session, standardHistoryItems(entries), sessionState, isOpen, cursors, thread);
         } else if (this.supportsNativeSubagents()) {
             await this.streamNativeThreadHistory(
                 session,
                 itemsOfEntries(entries),
-                sessionState,
+                target,
                 new Set([sessionId]),
                 new Set(),
-                checkOpen,
                 cursors,
             );
+            if (sink) return;
         } else {
             const replayedEntities: ReplayedEntities = new Map();
             for await (const items of itemsOfEntries(entries)) {
                 for (const item of items) {
-                    if (!checkOpen()) throw new SessionClosedDuringLoadError();
-                    await this.replayHistoryItem(item, sessionState, session, replayedEntities, cursors);
+                    if (!isOpen()) throw new SessionClosedDuringLoadError();
+                    sink?.beginItem(sessionId, item);
+                    await this.replayHistoryItem(item, sessionState, session, replayedEntities, cursors, target.entities);
                 }
             }
         }
@@ -4695,30 +4895,32 @@ export class CodexAcpServer {
         if (sessionState.delivery === undefined && !this.isCodexTurnRunning(sessionId)) {
             sessionState.lastEndedTurnId = cursors.lastTurnId;
             sessionState.endCursorEntity = null;
-            await this.publishEndCursor(sessionState, cursor => session.replayUpdate(cursor, new Map()));
+            await this.publishEndCursor(sessionState, cursor => session.replayUpdate(cursor, new Map()), target.entities);
         }
     }
 
     private async streamNativeThreadHistory(
         session: ACPSessionConnection,
         itemPages: AsyncIterable<ThreadItem[]>,
-        sessionState: HistoryReplayState,
+        target: HistoryReplayTarget,
         ancestry: Set<string>,
         unreadableChildren: Set<string>,
-        isOpen: () => boolean,
         cursors: ReplayCursors,
     ): Promise<void> {
+        const {state: sessionState, isOpen, sink} = target;
+        const {sessionId} = session;
         const announced = new Map<string, {generation: number; sessionId: string; terminal: boolean; model?: string}>();
+        // The ended children with an interaction that started no child turn yet.
+        const queuedInteractions = new Set<string>();
         // v1 load includes recorded model changes. v2 replay contains conversation history, not past settings.
         const reportModel = async (childSessionId: string, model: string | undefined) => {
-            if (session.protocolVersion === 1) {
-                await reportSubagentModel(session, childSessionId, this.replaySubagentModels(sessionState), model);
-            }
+            if (session.protocolVersion === 1) await reportSubagentModel(session, childSessionId, this.replaySubagentModels(sessionState), model);
         };
         const replayedEntities: ReplayedEntities = new Map();
         for await (const items of itemPages) {
             for (const item of items) {
                 if (!isOpen()) throw new SessionClosedDuringLoadError();
+                sink?.beginItem(sessionId, item);
                 if (item.type === "subAgentActivity") {
                     const activityKind = item.kind as string;
                     if (activityKind === "started" || activityKind === "interacted") {
@@ -4743,11 +4945,18 @@ export class CodexAcpServer {
                             catch (error) {
                                 if (sessionState.strictChildHistory) throw error;
                                 unreadableChildren.add(item.agentThreadId);
+                                sink?.childFailed(item.agentThreadId);
                                 logger.error(`Failed to read subagent history ${item.agentThreadId}`, error);
                             }
                         }
                         // An interaction that started no child turn is not a new generation.
-                        if (activityKind === "interacted" && !childItems) continue;
+                        if (activityKind === "interacted" && !childItems) {
+                            if (!ancestry.has(item.agentThreadId) && !unreadableChildren.has(item.agentThreadId)) {
+                                queuedInteractions.add(item.agentThreadId);
+                            }
+                            continue;
+                        }
+                        queuedInteractions.delete(item.agentThreadId);
                         const name = nameFromAgentPath(item.agentPath, `Agent ${item.agentThreadId.slice(-8)}`);
                         const model = item.model || previous?.model;
                         await session.update({
@@ -4770,10 +4979,9 @@ export class CodexAcpServer {
                                 await this.streamNativeThreadHistory(
                                     session.forSession(childSessionId),
                                     withCommandIds(untilSessionClose(childItems, isOpen), commandIds),
-                                    sessionState,
+                                    target,
                                     new Set([...ancestry, item.agentThreadId]),
                                     unreadableChildren,
-                                    isOpen,
                                     cursors,
                                 );
                             }
@@ -4781,8 +4989,10 @@ export class CodexAcpServer {
                                 if (sessionState.strictChildHistory || error instanceof SessionClosedDuringLoadError) throw error;
                                 // The child pages are read lazily. A child that fails midway keeps what it sent.
                                 unreadableChildren.add(item.agentThreadId);
+                                sink?.childFailed(item.agentThreadId);
                                 logger.error(`Failed to read subagent history ${item.agentThreadId}`, error);
                             }
+                            // A detached replay has no background terminals to restore.
                             if (sessionState.asyncTasks) {
                                 try {
                                     await sessionState.asyncTasks.recover(
@@ -4829,11 +5039,24 @@ export class CodexAcpServer {
                 }
                 // The activity items above replay the lifecycle of a spawn. A control call is a tool call, as in the live session.
                 if (item.type === "collabAgentToolCall" && item.tool === "spawnAgent") continue;
-                await this.replayHistoryItem(item, sessionState, session, replayedEntities, cursors);
+                await this.replayHistoryItem(item, sessionState, session, replayedEntities, cursors, target.entities);
             }
         }
-        for (const child of announced.values()) {
-            if (child.terminal) continue;
+        if (sink && sessionId === sessionState.sessionId
+            && sessionState.delivery === undefined && !this.isCodexTurnRunning(sessionId)) {
+            sessionState.lastEndedTurnId = cursors.lastTurnId;
+            sessionState.endCursorEntity = null;
+            await this.publishEndCursor(sessionState, cursor => session.replayUpdate(cursor, new Map()), target.entities);
+        }
+        // The states of the children that have not ended close the history of the root: the trailer of the replay.
+        if (sessionId === sessionState.sessionId) sink?.bodyEnded();
+        for (const [threadId, child] of announced) {
+            if (child.terminal) {
+                // The turn of a queued interaction starts the next session of the child later, with no new item of the root.
+                if (sessionId === sessionState.sessionId && queuedInteractions.has(threadId)) sink?.watchChild(threadId, child.sessionId);
+                continue;
+            }
+            if (sessionId === sessionState.sessionId) sink?.watchChild(threadId, child.sessionId);
             const report = () => session.update({
                 sessionUpdate: "subagent_state_update",
                 subagentSessionId: child.sessionId,
@@ -4971,7 +5194,7 @@ export class CodexAcpServer {
                     // Agent-owned input is a message between sessions, not an ordinary human message.
                     if (item.type === "userMessage") { await router.reportIncomingMessage(threadId, item); continue; }
                 }
-                await this.replayHistoryItem(item, state, session, replayedEntities, cursors);
+                await this.replayHistoryItem(item, state, session, replayedEntities, cursors, this.clientDelivery.entities);
             }
         }
         await finishTurn(currentTurn);
@@ -5159,8 +5382,9 @@ export class CodexAcpServer {
         sessionState: HistoryReplayState,
         send: (cursor: CursorUpdate) => Promise<void> =
             cursor => this.publishCursor(new ACPSessionConnection(this.connection, sessionState.sessionId), cursor),
+        replayEntities?: LastReportedEntity,
     ): Promise<void> {
-        const entities = (sessionState.delivery ?? this.clientDelivery).entities;
+        const entities = replayEntities ?? (sessionState.delivery ?? this.clientDelivery).entities;
         // `sending` stores a new object for each entity update, so the same object means no entity since.
         const last = entities.last(sessionState.sessionId);
         const anchor = entities.after(sessionState.sessionId);
@@ -5179,8 +5403,8 @@ export class CodexAcpServer {
         session: ACPSessionConnection,
         replayedEntities: ReplayedEntities,
         cursors: ReplayCursors,
+        entities: LastReportedEntity,
     ): Promise<void> {
-        const entities = (sessionState.delivery ?? this.clientDelivery).entities;
         const before = entities.last(session.sessionId);
         const updates = await this.createHistoryUpdates(item, sessionState);
         for (const update of updates) {

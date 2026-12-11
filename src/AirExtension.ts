@@ -36,6 +36,20 @@ export const AIR_CODEX_HOOKS_KEY = "codexHooks";
 export const AIR_CONTENT_DELTA_KEY = "contentDelta";
 export const AIR_SUBAGENT_KEY = "subagent";
 export const AIR_SESSION_REWIND_KEY = "sessionRewind";
+/**
+ * The client wants to know when the history replay of a loaded session is whole. After the
+ * last replayed update, the agent sends one `session_info_update` with
+ * `_meta.jetbrains.air.loadReplayEnd: true`. The client declares it; the agent does not
+ * advertise it.
+ */
+export const AIR_LOAD_REPLAY_END_KEY = "loadReplayEnd";
+/**
+ * The agent answers `_session/history_tail` and advertises it. A client that declares it gets
+ * the cursor of a load in the load replay end, under {@link AIR_HISTORY_CURSOR_KEY}.
+ */
+export const AIR_HISTORY_TAIL_KEY = "historyTail";
+/** The `_meta.jetbrains.air` key of the load replay end that holds the cursor of the replayed history. */
+export const AIR_HISTORY_CURSOR_KEY = "historyCursor";
 export const AIR_CUSTOM_ANSWER_KEY = "customAnswer";
 export const AIR_CUSTOM_ANSWER_FIELDS_KEY = "customAnswerFields";
 export const AIR_MODEL_LIST_KEY = "modelList";

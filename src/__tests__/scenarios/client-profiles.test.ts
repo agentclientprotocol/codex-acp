@@ -709,7 +709,7 @@ describe("Zed", () => {
 });
 
 describe("AIR", () => {
-    it("declares the AIR extension with every capability that the adapter knows and terminal_output_delta", () => {
+    it("declares client AIR capabilities and the agent's knownModels capability", () => {
         expect(PROFILES.air._meta).toMatchObject({
             terminal_output_delta: true,
             jetbrains: {air: {version: 1, capabilities: AIR_CAPABILITY_NAMES}},
@@ -720,7 +720,8 @@ describe("AIR", () => {
             goal: {version: 1, controlMethod: "_session/goal", actions: ["set", "pause", "resume", "clear"]},
             capabilities: expect.any(Array),
         });
-        expect([...air["capabilities"]].sort()).toEqual([...AIR_CAPABILITY_NAMES].sort());
+        expect(AIR_CAPABILITY_NAMES).not.toContain("knownModels");
+        expect([...air["capabilities"]].sort()).toEqual([...AIR_CAPABILITY_NAMES, "knownModels"].sort());
     });
 
     it("gets terminal_output_delta chunks, the raw stdin in terminal_input, and terminal_exit without rawOutput", () => {

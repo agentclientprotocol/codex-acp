@@ -16,6 +16,8 @@ import type {
     ElicitationHandler,
     ExperimentalTurnStartParams,
 } from "./CodexAppServerClient";
+import {withHistoryTimeout} from "./CodexAppServerClient";
+import {itemIdentity, turnItemsIdentity} from "./HistoryTail";
 import type {McpServerStartupWaitOptions, McpStartupResult} from "./mcp/McpStartupTracker";
 import open from "open";
 import type {Disposable} from "vscode-jsonrpc";
@@ -85,6 +87,7 @@ import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancell
 import {isKeyedPromptId} from "./AcpV2Prompt";
 import {
     isMissingRolloutError,
+    isNoRolloutOfThreadError,
     isNonSteerableTurnError,
     isThreadNotMaterializedError,
     isThreadActiveWriterError,
@@ -899,14 +902,18 @@ export class CodexAcpClient {
     }
 
     async readSessionHistoryMetadata(sessionId: string): Promise<Thread> {
-        const {thread} = await this.codexClient.threadRead({threadId: sessionId});
+        const {thread} = await withHistoryTimeout(this.codexClient.threadRead({threadId: sessionId}), "thread/read", sessionId);
         if (thread.id !== sessionId) throw sessionNotFoundRequestError(sessionId);
         return {...thread, turns: []};
     }
 
     /**
-     * Reads durable session history through the read-only Codex app-server API without
-     * resuming the thread or acquiring its active-writer lock.
+     * Reads the stored history of a session through the read-only Codex app-server API:
+     * `thread/read` and `thread/items/list`, never `thread/resume`. It takes no writer lock,
+     * so it also reads a thread that another Codex process holds.
+     *
+     * A paginated thread gives its items in pages up to the newest item at the start of the read.
+     * A legacy thread gives all its items in one `thread/read`.
      */
     async readSessionHistory(
         sessionId: string,
@@ -922,24 +929,116 @@ export class CodexAcpClient {
             return {thread: metadata, history};
         }
         try {
-            const legacy = (await this.codexClient.threadReadWithHistory(metadata.id)).thread;
+            const legacy = (await withHistoryTimeout(this.codexClient.threadReadWithHistory(metadata.id), "thread/read", metadata.id)).thread;
             const thread: Thread = {...legacy, turns: []};
             const history = legacyHistoryEntries(legacy.turns);
             return {thread, history};
         } catch (error) {
-            if (!isThreadNotMaterializedError(error)) throw error;
+            if (!isNoRolloutOfThreadError(error, metadata.id)) throw error;
             return {thread: {...metadata, turns: []}, history: noItems()};
         }
     }
 
     /**
+     * The models and the current model id of a stored thread, as a load of the thread gives
+     * them, for the subagent model reports of a read-only replay.
+     */
+    async readSessionModels(thread: Pick<Thread, "model" | "reasoningEffort">): Promise<{models: Model[]; currentModelId: string}> {
+        const models = await this.fetchAvailableModels();
+        return {models, currentModelId: this.createModelId(models, thread.model, thread.reasoningEffort).toString()};
+    }
+
+    /**
+     * The newest item and the newest turn of a thread, read with one small request each.
+     * `item` is the `itemIdentity` of the newest item, or "" for a thread with no item. `turn` is the
+     * id of the newest turn and its end time, or "" for a thread with no turn. `turnOpen`
+     * tells that the newest turn can still run, see {@link isTurnOpen}.
+     *
+     * A legacy thread has no `thread/items/list`, so its newest item comes from the newest
+     * turn with its items, or from an earlier turn when the newest turn has none. With `child`,
+     * the item of a legacy subagent is the `turnItemsIdentity` of its newest turn. Each request
+     * fails when Codex does not answer in time.
+     *
+     * A thread that Codex cannot read, such as a subagent thread with no rollout yet, has no
+     * item and no turn, as {@link readSessionHistory} and the replay of a subagent give none.
+     */
+    async readSessionHead(threadId: string, legacy: boolean, child = false): Promise<{item: string; turn: string; turnOpen: boolean}> {
+        try {
+            return await this.readSessionHeadOnce(threadId, legacy, child);
+        } catch (error) {
+            if (!isNoRolloutOfThreadError(error, threadId)) throw error;
+            return {item: "", turn: "", turnOpen: false};
+        }
+    }
+
+    private async readSessionHeadOnce(threadId: string, legacy: boolean, child: boolean): Promise<{item: string; turn: string; turnOpen: boolean}> {
+        const turns = await withHistoryTimeout(this.codexClient.threadTurnsList({
+            threadId,
+            cursor: null,
+            limit: 1,
+            sortDirection: "desc",
+            itemsView: legacy ? "full" : "notLoaded",
+        }), "thread/turns/list", threadId);
+        const turn = turns.data[0];
+        let item = "";
+        if (legacy && child) {
+            // The session of a subagent is one turn, so its signature names all the items of the newest turn.
+            item = turnItemsIdentity(turn?.items ?? [], true);
+        } else if (legacy) {
+            item = await this.newestLegacyItem(threadId, turn?.items.at(-1), turns.nextCursor);
+        } else {
+            const items = await withHistoryTimeout(
+                this.codexClient.threadItemsList({threadId, cursor: null, limit: 1, sortDirection: "desc"}),
+                "thread/items/list",
+                threadId,
+            );
+            item = items.data[0]?.item.id ?? "";
+        }
+        return {
+            item,
+            turn: turn ? `${turn.id}@${turn.completedAt ?? ""}` : "",
+            turnOpen: turn !== undefined && isTurnOpen(turn),
+        };
+    }
+
+    /**
+     * The {@link itemIdentity} of the newest item of a legacy thread: `last`, the newest item of the newest turn, or else
+     * the newest item of an earlier turn. A turn that just started has no item yet. The read fails when Codex returns a
+     * cursor a second time.
+     */
+    private async newestLegacyItem(threadId: string, last: ThreadItem | undefined, cursor: string | null): Promise<string> {
+        const seenCursors = new Set<string>();
+        while (!last && cursor !== null) {
+            if (seenCursors.has(cursor)) throw new Error("Codex returned a repeated thread history cursor");
+            seenCursors.add(cursor);
+            const page: {data: Turn[]; nextCursor: string | null} = await withHistoryTimeout(this.codexClient.threadTurnsList({
+                threadId, cursor, limit: 10, sortDirection: "desc", itemsView: "full",
+            }), "thread/turns/list", threadId);
+            last = page.data.find(turn => turn.items.length > 0)?.items.at(-1);
+            cursor = page.nextCursor;
+        }
+        return last ? itemIdentity(last, true) : "";
+    }
+
+    /**
      * The items of the turn at `index` of a session, oldest first, in pages.
-     * Returns null when the session has fewer turns.
+     * Returns null when the session has fewer turns, or when Codex has no rollout of it for the first turn.
      */
     async readSessionTurnItems(sessionId: string, index: number): Promise<AsyncIterable<ThreadItem[]> | null> {
-        const metadata = await this.codexClient.threadRead({threadId: sessionId});
+        try {
+            return await this.readSessionTurnItemsOnce(sessionId, index);
+        } catch (error) {
+            // A subagent thread with no rollout yet has no turn, as {@link readSessionHead} gives none. Only its first
+            // turn can tell it: a thread with a turn has a rollout. The pages of the items fail as they come.
+            if (index !== 0 || !isNoRolloutOfThreadError(error, sessionId)) throw error;
+            return null;
+        }
+    }
+
+    private async readSessionTurnItemsOnce(sessionId: string, index: number): Promise<AsyncIterable<ThreadItem[]> | null> {
+        const metadata = await withHistoryTimeout(this.codexClient.threadRead({threadId: sessionId}), "thread/read", sessionId);
         if (metadata.thread.historyMode === "legacy") {
-            const legacy = await this.codexClient.threadRead({threadId: sessionId, includeTurns: true});
+            const legacy = await withHistoryTimeout(this.codexClient.threadRead({threadId: sessionId, includeTurns: true}), "thread/read", sessionId);
             const turn = legacy.thread.turns[index];
             return turn ? turnItemsForReplay(legacyHistoryEntries([turn])) : null;
         }
@@ -2391,4 +2490,14 @@ function recordedItemCompleted(item: ThreadItem, completed: boolean): boolean {
             // Open-ended provider strings (for example image generation status) are not completion flags.
             return completed;
     }
+}
+
+/**
+ * Whether a turn can still run: it has no end time, and its status is not `completed` or
+ * `failed`. A Codex process that has not loaded the thread shows a running turn of another
+ * process as `interrupted` with no end time. A turn that a crash ended looks the same, so an
+ * `interrupted` turn with no end time counts as open.
+ */
+function isTurnOpen(turn: Pick<Turn, "status" | "completedAt">): boolean {
+    return turn.completedAt === null && turn.status !== "completed" && turn.status !== "failed";
 }

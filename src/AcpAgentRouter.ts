@@ -16,6 +16,7 @@ import {
 } from "./AcpExtensions";
 import {ASYNC_TASK_STOP_METHOD} from "./async-tasks/AsyncTaskExtension";
 import {SESSION_REWIND_METHOD} from "./SessionRewind";
+import {HISTORY_TAIL_METHOD, historyTailParamsParser} from "./HistoryTail";
 import {SESSION_READ_METHOD, sessionReadParamsParser} from "./SessionRead";
 import {CODEX_HOOKS_LIST_METHOD, CODEX_HOOKS_TRUST_METHOD} from "./CodexHookTrust";
 import {
@@ -237,6 +238,7 @@ function connectAgent(
         .onRequest(SESSION_READ_METHOD, sessionReadParamsParser, (ctx) => getAgentForPaths({sessionId: ctx.params.sessionId, cwd: ctx.params.cwd ?? null}).readSession(ctx.params, ctx.signal))
         .onRequest(ASYNC_TASK_STOP_METHOD, asyncTaskStopParamsParser, (ctx) => getAgent(ctx.params).extMethod(ASYNC_TASK_STOP_METHOD, ctx.params))
         .onRequest(SESSION_REWIND_METHOD, sessionRewindParamsParser, (ctx) => getAgent(ctx.params).extMethod(SESSION_REWIND_METHOD, ctx.params))
+        .onRequest(HISTORY_TAIL_METHOD, historyTailParamsParser, (ctx) => getAgentForPaths(ctx.params).historyTail(ctx.params, ctx.signal))
         .onRequest(CODEX_HOOKS_LIST_METHOD, hooksListParamsParser, (ctx) => getAgent().listHooks(ctx.params.cwd))
         .onRequest(CODEX_HOOKS_TRUST_METHOD, hooksTrustParamsParser, (ctx) => getAgent().trustHooks(ctx.params.cwd, ctx.params.hooks))
         .onRequest(GOAL_CONTROL_METHOD, goalControlParamsParser, (ctx) => getAgent(ctx.params).extMethod(GOAL_CONTROL_METHOD, ctx.params))
@@ -309,6 +311,7 @@ function connectAgent(
         responses.dispose();
         setups.clear();
         active?.agent.dispose();
+        active?.agent.disposeHistoryTails();
     });
     return connection;
 }
