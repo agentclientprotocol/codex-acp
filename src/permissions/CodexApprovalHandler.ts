@@ -11,7 +11,7 @@ import type {
     RequestPermissionProfile,
 } from "../app-server/v2";
 import {logger} from "../Logger";
-import type {AcpClientConnection} from "../ACPSessionConnection";
+import type {AcpClientConnection, PermissionRequestOptions} from "../ACPSessionConnection";
 import {
     commandDecisionOptions,
     fileChangeDecisionOptions,
@@ -52,13 +52,15 @@ export class CodexApprovalHandler implements ApprovalHandler {
             return {decision: "cancel"};
         }
 
+        // Codex uses the parent command's itemId and a distinct approvalId for a stdin write.
+        const itemId = params.kind === "writeStdin" ? params.approvalId ?? params.itemId : params.itemId;
         try {
             const response = await this.requestPermission({
                 sessionId: params.threadId,
                 toolCall: this.renderer.renderPermissionToolCall(CommandReporter.permission(
-                    authoritativeParams,
-                    this.permissionContext.commandStarted(params.threadId, params.itemId),
-                    this.permissionContext.commandName(params.threadId, params.itemId),
+                    {...authoritativeParams, itemId},
+                    this.permissionContext.commandStarted(params.threadId, itemId),
+                    this.permissionContext.commandName(params.threadId, itemId),
                 )),
                 options: decisions.map(({option}) => option),
                 ...requestPermissionMeta(
@@ -66,7 +68,7 @@ export class CodexApprovalHandler implements ApprovalHandler {
                     params.networkApprovalContext ? CODEX_NETWORK_PERMISSION_TITLE : CODEX_COMMAND_PERMISSION_TITLE,
                     params.reason,
                 ),
-            });
+            }, itemId !== params.itemId ? params.itemId : undefined);
             return {decision: this.selectedDecision(response, decisions) ?? "cancel"};
         } catch (error) {
             logger.error("Error requesting command execution permission", error);
@@ -123,13 +125,22 @@ export class CodexApprovalHandler implements ApprovalHandler {
         }
     }
 
-    private requestPermission(request: acp.RequestPermissionRequest): Promise<acp.RequestPermissionResponse> {
+    private requestPermission(
+        request: acp.RequestPermissionRequest,
+        blockedItemId?: string,
+    ): Promise<acp.RequestPermissionResponse> {
         const signal = subagentInteractionSignal(request.sessionId, this.cancellationSignal);
+        const options: PermissionRequestOptions | undefined = signal || blockedItemId !== undefined
+            ? {
+                ...(signal !== undefined ? {cancellationSignal: signal} : {}),
+                ...(blockedItemId !== undefined ? {blockedItemId} : {}),
+            }
+            : undefined;
         return withSubagentUserAction(request.sessionId, () => this.connection.request(
             acp.methods.client.session.requestPermission,
             request,
-            signal ? {cancellationSignal: signal} : undefined,
-        ), request.toolCall.toolCallId);
+            options,
+        ), blockedItemId ?? request.toolCall.toolCallId);
     }
 
     private selectedDecision<T>(response: acp.RequestPermissionResponse, decisions: DecisionOption<T>[]): T | undefined {

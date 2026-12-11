@@ -38,6 +38,7 @@ export class FileChangeReporter {
         return {
             toolCallId: item.id,
             report: "start",
+            name: "apply_patch",
             title: FILE_CHANGE_TITLE,
             kind: "edit",
             status: toToolStatus(item.status),
@@ -55,11 +56,12 @@ export class FileChangeReporter {
 
     /**
      * The tool call of an approval request. A started file change already shows its diff,
-     * so the request adds only the paths.
+     * so the request repeats its identity and paths, not the diff.
      */
     static permission(params: FileChangeRequestApprovalParams, item: FileChangeItem | undefined): PermissionToolFacts {
         return {
             toolCallId: params.itemId,
+            name: "apply_patch",
             title: FILE_CHANGE_TITLE,
             ...(item === undefined ? {kind: "edit", status: "pending"} : {}),
             locations: [...new Set(item?.changes.map(change => change.path) ?? [])],

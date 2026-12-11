@@ -101,6 +101,33 @@ const DYNAMIC_TOOL_RESULTS: Record<string, Record<string, string>> = {
     "history-replay": {"h-dyn": "No apps"},
 };
 
+/** Tool identity in reports and approvals, as listed in the compatibility rule in docs/air-extensions.md. */
+const TOOL_IDENTITIES: Record<string, Json> = {
+    ...Object.fromEntries([
+        "bg-1", "cmd-a", "cmd-1", "cmd-2", "cmd-3", "cmd-net", "h-cmd", "h-read", "read-1", "search-1", "list-1",
+    ].map(id => [id, {name: "exec_command"}])),
+    ...Object.fromEntries([
+        "fc-a", "fc-update", "h-fc", "fc-add", "fc-delete", "fc-rename",
+    ].map(id => [id, {name: "apply_patch"}])),
+};
+
+function withToolIdentities(messages: RecordedMessage[]): RecordedMessage[] {
+    return messages.map(message => {
+        const params = message.params as Json;
+        const permission = message.method === "session/request_permission";
+        const call = permission ? params["toolCall"] as Json : sessionUpdate(message);
+        if (call === undefined || (!permission && call["sessionUpdate"] !== "tool_call")) return message;
+        const identity = TOOL_IDENTITIES[String(call["toolCallId"])];
+        const isMcpApproval = permission && call["toolCallId"] === "mcp-3";
+        if (identity === undefined && !isMcpApproval) return message;
+        const mcpApproval = isMcpApproval ? {
+            rawInput: {server: "docs", tool: "write", arguments: {query: "acp"}},
+            _meta: {is_mcp_tool_call: true},
+        } : {};
+        return {...message, params: {...params, [permission ? "toolCall" : "update"]: {...call, ...identity, ...mcpApproval}}};
+    });
+}
+
 /**
  * The bug fixes of the compatibility rule that change the messages of the scenarios:
  * - the MCP startup tool call id is unique, so it ends with a random id;
@@ -261,7 +288,7 @@ export function expectedFromBaseline(scenario: string, baseline: RecordedMessage
         ordered.splice(commands + 1, 0, ...title);
     }
     // The scenario's account/read reports no account and requiresOpenaiAuth: false.
-    return withFeatureChanges(withBugFixes(scenario, withoutAirOnlyMessages(ordered))).flatMap(message =>
+    return withFeatureChanges(withBugFixes(scenario, withToolIdentities(withoutAirOnlyMessages(ordered)))).flatMap(message =>
         message.method === "_auth/status_update"
             ? [message, {direction: "notify", method: "auth/status_update", params: {state: "not_required"}}]
             : [message]);

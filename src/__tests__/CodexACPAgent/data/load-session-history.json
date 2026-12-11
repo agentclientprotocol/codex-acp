@@ -199,6 +199,7 @@
       "update": {
         "sessionUpdate": "tool_call",
         "toolCallId": "item-cmd-1",
+        "name": "exec_command",
         "kind": "execute",
         "title": "ls",
         "status": "completed",
@@ -253,6 +254,7 @@
       "update": {
         "sessionUpdate": "tool_call",
         "toolCallId": "item-file-1",
+        "name": "apply_patch",
         "kind": "edit",
         "title": "Editing files",
         "status": "completed",
