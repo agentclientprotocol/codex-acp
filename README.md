@@ -70,7 +70,7 @@ The adapter advertises ACP auth methods during initialization. Clients can authe
 - API key via `CODEX_API_KEY` or `OPENAI_API_KEY`.
 - A custom OpenAI-compatible gateway, when the client opts in to the gateway auth capability.
 
-A login stays pending until the user finishes it. A new login replaces a pending one: the adapter cancels the earlier login and its sign-in dialog, and that request fails with `-32000`.
+See [authentication](docs/authentication.md) for each method's flow and outcomes.
 
 Clients can [query authentication status](docs/auth-status.md) before starting a session.
 
