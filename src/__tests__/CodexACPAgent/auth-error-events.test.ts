@@ -11,6 +11,7 @@ import {
 import {logger} from "../../Logger";
 import type {AcpClientConnection} from "../../ACPSessionConnection";
 import {CodexCommands, type CommandHandleResult} from "../../CodexCommands";
+import {ClientCapabilities} from "../../tool-calls/ClientCapabilities";
 
 const configuredAuthFailureCases: Array<{
     name: string;
@@ -123,6 +124,156 @@ describe("CodexEventHandler - auth error events", () => {
         })]);
         expect(notification.params.error.message).toBe(modelRefusalEnvelope);
         expect(notification.params.error.additionalDetails).toBe("raw provider diagnostics");
+    });
+
+    it.each([
+        {info: "serverOverloaded", early: false},
+        {info: "serverOverloaded", early: true},
+        {info: "badRequest", early: false},
+        {info: {responseTooManyFailedAttempts: {httpStatusCode: 429}}, early: false},
+    ] satisfies Array<{info: ErrorNotification["error"]["codexErrorInfo"]; early: boolean}>)(
+        "rejects a terminal untyped v1 provider error ($info, early=$early)",
+        async ({info, early}) => {
+            const {result, updates} = await runPromptWithError(createTestSessionState({
+                sessionId: "legacy-terminal-failure", account: {type: "apiKey"},
+            }), {
+                message: "Synthetic provider rejection", codexErrorInfo: info,
+                additionalDetails: "Synthetic opaque details", misalignment: null,
+            }, false, undefined, "turn-id", early);
+            expect(result).toMatchObject({
+                code: -32603, message: "Internal error",
+                data: {message: "Codex turn failed.", codexErrorInfo: info},
+            });
+            expect(updates).toEqual([expect.objectContaining({
+                sessionUpdate: "agent_message_chunk",
+                content: {type: "text", text: "Synthetic provider rejection\n\n"},
+            })]);
+            expect(JSON.stringify(result)).not.toContain("Synthetic opaque details");
+        },
+    );
+
+    it.each([
+        {name: "retry", retry: true, turnId: "turn-id"},
+        {name: "foreign turn", retry: false, turnId: "previous-turn"},
+    ])("does not fail the active untyped v1 prompt for a $name error", async ({retry, turnId}) => {
+        const {result} = await runPromptWithError(createTestSessionState({
+            sessionId: "legacy-nonterminal", account: {type: "apiKey"},
+        }), {
+            message: "Synthetic transient or unrelated error", codexErrorInfo: "serverOverloaded",
+            additionalDetails: null, misalignment: null,
+        }, retry, undefined, turnId);
+        expect(result).toMatchObject({stopReason: "end_turn"});
+    });
+
+    it.each([
+        {message: "Synthetic failed completion", codexErrorInfo: "serverOverloaded" as const,
+            additionalDetails: "Synthetic opaque details", misalignment: null},
+        null,
+    ])("rejects an untyped v1 failed completion without a separate notification (%s)", async error => {
+        const {result, updates} = await runPromptWithCompletedTurn(createTestSessionState({
+            sessionId: "legacy-completion-failure", account: {type: "apiKey"},
+        }), {}, createTurn("failed", "turn-id", error));
+        expect(result).toMatchObject({code: -32603, message: "Internal error",
+            data: error ? {message: "Codex turn failed.", codexErrorInfo: error.codexErrorInfo}
+                : {message: "Codex turn failed."}});
+        expect(JSON.stringify(result)).not.toContain("Synthetic opaque details");
+        expect(updates).toEqual([]);
+    });
+
+    it.each(["usageLimitExceeded", "apiKeySpendLimitExceeded", "projectSpendLimitExceeded",
+        "organizationSpendLimitExceeded"] as const)(
+        "preserves the new quota completion error after a generic terminal notification (%s)",
+        async info => {
+            const quotaError = {message: "Synthetic quota completion", codexErrorInfo: info,
+                additionalDetails: "Synthetic opaque quota details", misalignment: null};
+            const {result} = await runPromptWithError(createTestSessionState({
+                sessionId: "legacy-quota-completion", account: {type: "apiKey"},
+            }), {
+                message: "Synthetic preceding overload", codexErrorInfo: "serverOverloaded",
+                additionalDetails: null, misalignment: null,
+            }, false, undefined, "turn-id", false, "turn-id", quotaError);
+            expect(result).toMatchObject({code: -32003, message: quotaError.message});
+            expect(JSON.stringify(result)).not.toContain("Synthetic opaque quota details");
+        },
+    );
+
+    it.each([
+        {info: {unknownProviderData: {opaque: "synthetic-opaque"}}, expected: {}},
+        {info: {responseTooManyFailedAttempts: {httpStatusCode: 429, opaque: "synthetic-opaque"}},
+            expected: {codexErrorInfo: {responseTooManyFailedAttempts: {httpStatusCode: 429}}}},
+    ])("sanitizes opaque metadata in the untyped v1 rejection", async ({info, expected}) => {
+        const {result} = await runPromptWithError(createTestSessionState({
+            sessionId: "legacy-opaque-metadata", account: {type: "apiKey"},
+        }), {
+            message: "synthetic-opaque", codexErrorInfo: info as ErrorNotification["error"]["codexErrorInfo"],
+            additionalDetails: "synthetic-opaque", misalignment: null,
+        });
+        expect(result).toMatchObject({code: -32603, data: {message: "Codex turn failed.", ...expected}});
+        expect(JSON.stringify(result)).not.toContain("synthetic-opaque");
+    });
+
+    it.each([
+        {special: "unauthorized", genericLast: true},
+        {special: "unauthorized", genericLast: false},
+        {special: "usageLimitExceeded", genericLast: true},
+        {special: "usageLimitExceeded", genericLast: false},
+    ] as const)("preserves specialized untyped v1 errors ($special, generic last=$genericLast)", async ({special, genericLast}) => {
+        const generic: ErrorNotification["error"] = {message: "Synthetic overload", codexErrorInfo: "serverOverloaded",
+            additionalDetails: null, misalignment: null};
+        const specialized: ErrorNotification["error"] = {message: "Synthetic specialized rejection", codexErrorInfo: special,
+            additionalDetails: null, misalignment: null};
+        const primary = genericLast ? generic : specialized;
+        const {result} = await runPromptWithError(createTestSessionState({
+            sessionId: "legacy-error-precedence", account: {type: "apiKey"},
+        }), primary, false, undefined, "turn-id", false, "turn-id", primary,
+            {before: genericLast ? specialized : generic});
+        expect(result).toMatchObject(special === "unauthorized"
+            ? {code: -32000, message: "Authentication required"}
+            : {code: -32003, message: specialized.message});
+    });
+
+    it("preserves cancellation after a terminal untyped v1 notification", async () => {
+        const error: ErrorNotification["error"] = {message: "Synthetic interruption race", codexErrorInfo: "serverOverloaded",
+            additionalDetails: null, misalignment: null};
+        const {result, updates} = await runPromptWithError(createTestSessionState({
+            sessionId: "legacy-interruption", account: {type: "apiKey"},
+        }), error, false, undefined, "turn-id", false, "turn-id", error, {interrupted: true});
+        expect(result).toMatchObject({stopReason: "cancelled"});
+        expect(updates).toEqual([expect.objectContaining({sessionUpdate: "agent_message_chunk",
+            content: {type: "text", text: "Synthetic interruption race\n\n"}})]);
+    });
+
+    it.each(["auth completion", "null completion"] as const)(
+        "preserves the correct rejection after a generic terminal notification (%s)",
+        async scenario => {
+            const error: ErrorNotification["error"] = {message: "Synthetic overload", codexErrorInfo: "serverOverloaded",
+                additionalDetails: null, misalignment: null};
+            const completion = scenario === "auth completion"
+                ? {message: "Synthetic auth completion", codexErrorInfo: "unauthorized" as const,
+                    additionalDetails: null, misalignment: null}
+                : null;
+            const {result} = await runPromptWithError(createTestSessionState({
+                sessionId: "legacy-completion-precedence", account: {type: "apiKey"},
+            }), error, false, undefined, "turn-id", false, "turn-id", completion);
+            expect(result).toMatchObject(scenario === "auth completion"
+                ? {code: -32000, message: "Authentication required"}
+                : {code: -32603, data: {message: "Codex turn failed.", codexErrorInfo: "serverOverloaded"}});
+        },
+    );
+
+    it("publishes the queued markdown plan before rejecting an untyped v1 prompt", async () => {
+        const capabilities = {plan: {}};
+        const error: ErrorNotification["error"] = {message: "Synthetic overload", codexErrorInfo: "serverOverloaded",
+            additionalDetails: null, misalignment: null};
+        const {result, updates} = await runPromptWithError(createTestSessionState({
+            sessionId: "legacy-failed-plan", account: {type: "apiKey"},
+            clientCapabilities: ClientCapabilities.from(capabilities),
+        }), error, false, capabilities, "turn-id", false, "turn-id", error,
+            {planDelta: "Synthetic queued plan"});
+        expect(result).toMatchObject({code: -32603});
+        const plans = updates.filter(update => (update as {sessionUpdate?: string}).sessionUpdate === "plan_update");
+        expect(plans).toEqual([expect.objectContaining({plan: {type: "markdown", planId: "review-plan",
+            content: "Synthetic queued plan"}})]);
     });
 
     it("returns the readable quota error and sends it as agent text", async () => {
@@ -441,7 +592,8 @@ describe("CodexEventHandler - auth error events", () => {
             misalignment: null,
         }, false, {_meta: {jetbrains: {air: {version, capabilities: ["sessionFailure"]}}}} as acp.ClientCapabilities);
 
-        expect(result).toMatchObject({stopReason: "end_turn"});
+        expect(result).toMatchObject({code: -32603, message: "Internal error",
+            data: {message: "Codex turn failed.", codexErrorInfo: "serverOverloaded"}});
         expect(JSON.stringify(result)).not.toContain("sessionFailure");
         expect(updates).toEqual([expect.objectContaining({sessionUpdate: "agent_message_chunk"})]);
     });
@@ -966,6 +1118,8 @@ async function runPromptWithError(
     errorTurnId = "turn-id",
     errorBeforeTurnStarts = false,
     activeTurnId = "turn-id",
+    completionError: ErrorNotification["error"] | null = turnError,
+    scenario?: {before?: ErrorNotification["error"]; interrupted?: boolean; planDelta?: string},
 ): Promise<{result: unknown; updates: unknown[]}> {
     const mockFixture = createCodexMockTestFixture();
     const codexAcpAgent = mockFixture.getCodexAcpAgent();
@@ -1003,6 +1157,15 @@ async function runPromptWithError(
             error: turnError,
         },
     } as const;
+    if (scenario?.planDelta !== undefined) {
+        await vi.waitFor(() => expect(sessionState.currentTurnId).toBe(activeTurnId));
+        mockFixture.sendServerNotification({method: "item/plan/delta", params: {
+            threadId: sessionState.sessionId, turnId: activeTurnId, itemId: "review-plan", delta: scenario.planDelta,
+        }});
+    }
+    if (scenario?.before) {
+        mockFixture.sendServerNotification({...errorNotification, params: {...errorNotification.params, error: scenario.before}});
+    }
     if (errorBeforeTurnStarts) {
         mockFixture.sendServerNotification(errorNotification);
         await new Promise(resolve => setImmediate(resolve));
@@ -1016,9 +1179,10 @@ async function runPromptWithError(
 
     const completedNotification: TurnCompletedNotification = {
         threadId: sessionState.sessionId,
-        turn: !willRetry && errorTurnId === activeTurnId
-            ? createTurn("failed", activeTurnId, turnError)
-            : createTurn("completed", activeTurnId),
+        turn: scenario?.interrupted ? createTurn("interrupted", activeTurnId)
+            : !willRetry && errorTurnId === activeTurnId
+                ? createTurn("failed", activeTurnId, completionError)
+                : createTurn("completed", activeTurnId),
     };
     mockFixture.sendServerNotification({method: "turn/completed", params: completedNotification});
     turnCompleted.resolve(completedNotification);
@@ -1080,7 +1244,7 @@ async function runPromptWithCompletedTurn(
 }
 
 function createTurn(
-    status: "inProgress" | "completed" | "failed",
+    status: "inProgress" | "completed" | "failed" | "interrupted",
     id = "turn-id",
     error: ErrorNotification["error"] | null = null,
 ) {

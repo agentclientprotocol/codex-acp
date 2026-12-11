@@ -439,12 +439,21 @@ export class CodexEventHandler {
             this.failure = RequestError.authRequired();
             return;
         }
+        const legacyGenericFailure = this.session.protocolVersion === 1
+            && !this.supportsTypedSessionFailures && this.failure?.code === -32603;
         if (turn.status === "failed" && turn.error && isQuotaExceeded(turn.error.codexErrorInfo)
-            && this.failure === null && (!this.supportsTypedSessionFailures || this.session.protocolVersion === 1)) {
+            && (this.failure === null || legacyGenericFailure)
+            && (!this.supportsTypedSessionFailures || this.session.protocolVersion === 1)) {
             if (this.supportsTypedSessionFailures) {
                 this.recordTypedSessionFailure({threadId: this.sessionState.sessionId, turnId: turn.id, error: turn.error, willRetry: false});
             }
             this.failure = this.quotaError(turn.error, this.getTerminalSessionFailureMeta(turn.id));
+            return;
+        }
+        if (turn.status === "failed" && this.session.protocolVersion === 1
+            && !this.supportsTypedSessionFailures) {
+            const error = turn.error ?? (this.terminalTurnError?.turnId === turn.id ? this.terminalTurnError.error : null);
+            if (this.failure === null) this.failure = this.createLegacyTurnFailure(error);
             return;
         }
         const activeFailure = this.sessionState.sessionFailure;
@@ -1260,6 +1269,9 @@ export class CodexEventHandler {
             return null;
         }
         if (isQuotaExceeded(error)) this.failure = this.quotaError(params.error);
+        else if (this.session.protocolVersion === 1 && this.failure === null) {
+            this.failure = this.createLegacyTurnFailure(params.error);
+        }
         if (this.failure !== null) {
             failuresShownAsMessages.add(this.failure);
         }
@@ -1422,6 +1434,26 @@ export class CodexEventHandler {
         const details: unknown = Object.values(error)[0];
         if (details === null || typeof details !== "object" || !("httpStatusCode" in details)) return null;
         return typeof details.httpStatusCode === "number" ? details.httpStatusCode : null;
+    }
+
+    private createLegacyTurnFailure(error: ErrorNotification["error"] | null): RequestError {
+        const data: {message: string; codexErrorInfo?: CodexErrorInfo} = {message: "Codex turn failed."};
+        // Keep opaque provider diagnostics out of the protocol rejection.
+        const info = error?.codexErrorInfo;
+        if (typeof info === "string" && (Object.hasOwn(STRING_CODEX_ERROR_CATEGORIES, info) || info === "modelNotFound")) {
+            data.codexErrorInfo = info;
+        } else if (info && typeof info === "object") {
+            for (const kind of Object.keys(STRUCTURED_CODEX_ERROR_CATEGORIES)) {
+                if (kind === "activeTurnNotSteerable" || !Object.hasOwn(info, kind)) continue;
+                const details = recordOrNull((info as Record<string, unknown>)[kind]);
+                const status = details?.["httpStatusCode"];
+                if (status === null || (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599)) {
+                    data.codexErrorInfo = {[kind]: {httpStatusCode: status}};
+                }
+                break;
+            }
+        }
+        return RequestError.internalError(data);
     }
 
     private handleTokenUsageUpdated(params: ThreadTokenUsageUpdatedNotification): void {

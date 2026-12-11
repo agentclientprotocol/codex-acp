@@ -6592,7 +6592,11 @@ export class CodexAcpServer {
             const lostAppServer = this.recovery !== null
                 && err instanceof RequestError
                 && err.code === CODEX_PROCESS_EXITED_ERROR_CODE;
-            if (activePrompt.signal.aborted || this.sessionIsClosing(params.sessionId) || insertion && activePrompt.cancelRequested) {
+            // Do not surface the new legacy terminal failure after the client cancelled the prompt.
+            const legacyTerminalFailure = caught instanceof RequestError && caught.code === -32603
+                && eventHandler?.getFailure() === caught;
+            if (activePrompt.signal.aborted || this.sessionIsClosing(params.sessionId)
+                || activePrompt.cancelRequested && (insertion || legacyTerminalFailure)) {
                 if (lostAppServer) await this.finishPromptAfterAppServerLoss(sessionState, eventHandler, promptClient, "cancelled");
                 return cancelledPromptResponse();
             }
