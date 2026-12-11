@@ -73,7 +73,7 @@ class ThreadStore {
 
     private turn(turn: StoredTurn, full: boolean): Turn {
         return {
-            id: turn.id, rootTurnId: null, items: full ? turn.items : [], itemsView: full ? "full" : "notLoaded",
+            id: turn.id, clientTurnId: null, rootTurnId: null, items: full ? turn.items : [], itemsView: full ? "full" : "notLoaded",
             status: turn.status ?? (turn.completedAt === null ? "interrupted" : "completed"), error: null,
             startedAt: 1, completedAt: turn.completedAt, durationMs: null,
         };

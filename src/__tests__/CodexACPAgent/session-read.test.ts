@@ -124,7 +124,7 @@ function agentMessage(id: string, text: string): ThreadItemEntry {
 }
 
 const latestTurn: Turn = {
-    id: sampleEntries[4]!.turnId, rootTurnId: null, items: [], itemsView: "notLoaded", status: "completed", error: null,
+    id: sampleEntries[4]!.turnId, clientTurnId: null, rootTurnId: null, items: [], itemsView: "notLoaded", status: "completed", error: null,
     startedAt: null, completedAt: null, durationMs: null,
 };
 
@@ -398,6 +398,7 @@ describe("_session/read", () => {
             historyMode: "legacy",
             turns: [{
                 id: "turn-legacy-1",
+                clientTurnId: null,
                 rootTurnId: null,
                 itemsView: "full",
                 status: "completed",
@@ -993,7 +994,7 @@ describe("_session/read", () => {
         let command = commandExecutionItem("cmd-2");
         appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread({historyMode: "legacy"})});
         appServer.threadReadWithHistory = vi.fn(async () => ({thread: createThread({historyMode: "legacy", turns: [{
-            id: appendedCommand.turnId, rootTurnId: null, itemsView: "full", status: "completed", error: null,
+            id: appendedCommand.turnId, clientTurnId: null, rootTurnId: null, itemsView: "full", status: "completed", error: null,
             startedAt: null, completedAt: null, durationMs: null, items: [command, agentMessage("a-2", "ROOT ANCHOR").item],
         }]})}));
 

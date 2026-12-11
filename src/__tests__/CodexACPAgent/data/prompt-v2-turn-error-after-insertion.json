@@ -79,7 +79,7 @@
       {
         "sessionUpdate": {
           "error": {
-            "code": -32603,
+            "code": -32003,
             "message": "You've hit your usage limit."
           },
           "stopReason": "error",

@@ -56,6 +56,7 @@ describe('CodexACPAgent - initialize', () => {
                     status: {},
                 },
                 providers: {},
+                quota: {},
                 loadSession: true,
                 promptCapabilities: {
                     embeddedContext: true,

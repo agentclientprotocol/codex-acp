@@ -4,7 +4,7 @@ import type {ServerNotification} from "../../app-server";
 import type {ThreadItem} from "../../app-server/v2";
 import {
     agentMessageDelta, commandExecutionItem, connectSession, codexResponse, createThread, createTurn, cwd,
-    itemCompleted, itemStarted, sessionId, turnStarted, turnCompleted, userMessageItem, type PromptSession,
+    itemCompleted, itemStarted, sessionId, turnStarted, turnCompleted, turnFinished, userMessageItem, type PromptSession,
 } from "./v2-prompt-harness";
 import {expectConformingV2SessionUpdates} from "./v2-session-update-guard";
 import {subagentProtocol} from "../../subagents/AcpSubagents";
@@ -83,6 +83,20 @@ describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
     const approval = (itemId: string, turnId = "child-turn") => h.triggerApproval("item/commandExecution/requestApproval", {
         threadId: worker, turnId, itemId, command: "echo hello", cwd, commandActions: [],
         reason: null, availableDecisions: ["accept", "decline"],
+    });
+
+    it("reports the child's terminal quota error when completion carries no error details", async () => {
+        await connect();
+        h.emit(itemStarted(activityItem()));
+        h.emit(onWorker(turnStarted("child-turn")));
+        h.emit({method: "error", params: {threadId: worker, turnId: "child-turn", willRetry: false,
+            error: {codexErrorInfo: "usageLimitExceeded", message: "Child allowance exhausted", additionalDetails: null, misalignment: null}}});
+        h.emit(onWorker(turnFinished("failed", "child-turn")));
+        await flush(h);
+        const idle = {state: "idle", stopReason: "error", error: {code: -32003, message: "Child allowance exhausted"}};
+        expect(childUpdates()).toContainEqual(version === 1
+            ? {sessionId, update: {sessionUpdate: "subagent_update", sessionId: childId, state: expect.objectContaining(idle)}}
+            : {sessionId: childId, update: expect.objectContaining({sessionUpdate: "state_update", ...idle})});
     });
 
     it("preserves a child identity across idle and later work without publishing agent input as human input", async () => {

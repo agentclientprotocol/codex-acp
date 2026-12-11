@@ -9,6 +9,7 @@ import type {
 } from "./CodexAcpServer";
 import {type Error as AcpError, type PlanEntry, RequestError} from "@agentclientprotocol/sdk/unstable";
 import {ACPSessionConnection, type AcpClientConnection, type UpdateSessionEvent} from "./ACPSessionConnection";
+import {type AccountQuota, isQuotaExceeded, QuotaExceededError} from "./AccountQuota";
 import {normalizeSessionTitle} from "./SessionTitle";
 import type {
     AccountRateLimitsUpdatedNotification,
@@ -69,7 +70,7 @@ import {
 import type {SubagentEventRouter} from "./subagents/SubagentEventRouter";
 import {StandardSubagentEventRouter} from "./subagents/StandardSubagentEventRouter";
 import type {SubagentState} from "./subagents/AcpSubagents";
-import {mergeRateLimitSnapshot} from "./RateLimitsMap";
+import {updateRateLimits} from "./RateLimitsMap";
 import {AGENT_FILE_CHANGE_REPORT_MAX_DIFF_BYTES} from "./AgentFileChangeReport";
 import {createSessionNotice} from "./SessionNotice";
 import {isStaleAutomaticTitleEcho} from "./SessionIndexTitles";
@@ -159,6 +160,9 @@ const STRING_CODEX_ERROR_CATEGORIES: Partial<Record<StringCodexErrorInfo, CodexF
     contextWindowExceeded: "context_exhausted",
     sessionBudgetExceeded: "budget_exhausted",
     usageLimitExceeded: "quota_exhausted",
+    apiKeySpendLimitExceeded: "quota_exhausted",
+    projectSpendLimitExceeded: "quota_exhausted",
+    organizationSpendLimitExceeded: "quota_exhausted",
     rateLimitExceeded: "rate_limited",
     flexUnavailable: "provider_error",
     serverOverloaded: "overloaded",
@@ -267,6 +271,7 @@ export class CodexEventHandler {
         collectTurnDiffs: boolean,
         private readonly supportsCompaction: boolean,
         private readonly supportsNotices: boolean,
+        private readonly accountQuota?: AccountQuota,
     ) {
         this.sessionState = sessionState;
         this.supportsTypedSessionFailures = supportsTypedSessionFailures;
@@ -292,7 +297,13 @@ export class CodexEventHandler {
         if (this.isAuthenticationRequiredError(error?.codexErrorInfo ?? null)) {
             return {code: -32000, message: "Authentication required"};
         }
+        if (error && isQuotaExceeded(error.codexErrorInfo)) return this.quotaError(error).toAcpError();
         return {code: -32603, message: readableServiceErrorMessage(error?.message ?? "Codex turn failed.")};
+    }
+
+    private quotaError(error: ErrorNotification["error"], meta?: Record<string, unknown> | null): QuotaExceededError {
+        const data = this.accountQuota?.exceededData(error.codexErrorInfo, this.sessionState.currentModelId);
+        return new QuotaExceededError(error.message, data, meta);
     }
 
     private recordTerminalTurnError(notification: ServerNotification): void {
@@ -426,6 +437,14 @@ export class CodexEventHandler {
     async handleFailedTurn(turn: Turn): Promise<void> {
         if (turn.status === "failed" && this.isAuthenticationRequiredError(turn.error?.codexErrorInfo ?? null)) {
             this.failure = RequestError.authRequired();
+            return;
+        }
+        if (turn.status === "failed" && turn.error && isQuotaExceeded(turn.error.codexErrorInfo)
+            && this.failure === null && (!this.supportsTypedSessionFailures || this.session.protocolVersion === 1)) {
+            if (this.supportsTypedSessionFailures) {
+                this.recordTypedSessionFailure({threadId: this.sessionState.sessionId, turnId: turn.id, error: turn.error, willRetry: false});
+            }
+            this.failure = this.quotaError(turn.error, this.getTerminalSessionFailureMeta(turn.id));
             return;
         }
         const activeFailure = this.sessionState.sessionFailure;
@@ -688,20 +707,21 @@ export class CodexEventHandler {
                 return null;
             case "thread/tokenUsage/updated":
                 return this.createUsageUpdate(notification.params);
-            case "thread/name/updated":
-                if (isStaleAutomaticTitleEcho(this.sessionState, normalizeSessionTitle(notification.params.threadName))) {
-                    this.sessionState.titleGen?.observeRename();
+            case "thread/name/updated": {
+                const title = normalizeSessionTitle(notification.params.threadName);
+                this.sessionState.titleGen?.observeRename();
+                const explicitEcho = this.sessionState.sessionIndexExplicitTitle === title;
+                if (isStaleAutomaticTitleEcho(this.sessionState, title)) return null;
+                // session/set_title already sent this title before its response.
+                if (this.session.protocolVersion === 2 && explicitEcho && this.sessionState.sessionTitle === title) {
                     return null;
                 }
-                this.sessionState.sessionTitle = normalizeSessionTitle(notification.params.threadName);
+                this.sessionState.sessionTitle = title;
                 this.sessionState.sessionTitleSource = notification.params.threadName == null
                     ? "unset"
                     : "explicit";
-                this.sessionState.titleGen?.observeRename();
-                return {
-                    sessionUpdate: "session_info_update",
-                    title: this.sessionState.sessionTitle,
-                };
+                return {sessionUpdate: "session_info_update", title};
+            }
             case "thread/status/changed":
                 // `thread/revert` reloads the thread: it reports `notLoaded`, then `idle`, as before the rewind.
                 if (this.sessionState.rewinding && notification.params.threadId === this.sessionState.sessionId) return null;
@@ -1234,13 +1254,12 @@ export class CodexEventHandler {
             // app-server guarantees willRetry=false interrupts this turn; the terminal failure is
             // returned once on PromptResponse._meta rather than duplicated as a session update.
             this.recordTypedSessionFailure(params);
+            if (isQuotaExceeded(error) && this.session.protocolVersion === 1) {
+                this.failure = this.quotaError(params.error, this.getTerminalSessionFailureMeta(params.turnId));
+            }
             return null;
         }
-        if (error === "usageLimitExceeded") {
-            this.failure = RequestError.internalError(
-                this.createTurnErrorData(params.error),
-            );
-        }
+        if (isQuotaExceeded(error)) this.failure = this.quotaError(params.error);
         if (this.failure !== null) {
             failuresShownAsMessages.add(this.failure);
         }
@@ -1405,27 +1424,6 @@ export class CodexEventHandler {
         return typeof details.httpStatusCode === "number" ? details.httpStatusCode : null;
     }
 
-    private createTurnErrorData(error: ErrorNotification["error"]): {
-        message: string;
-        codexErrorInfo?: CodexErrorInfo;
-        additionalDetails?: string;
-    } {
-        const data: {
-            message: string;
-            codexErrorInfo?: CodexErrorInfo;
-            additionalDetails?: string;
-        } = {
-            message: error.additionalDetails ?? error.message,
-        };
-        if (error.codexErrorInfo !== null) {
-            data.codexErrorInfo = error.codexErrorInfo;
-        }
-        if (error.additionalDetails !== null) {
-            data.additionalDetails = error.additionalDetails;
-        }
-        return data;
-    }
-
     private handleTokenUsageUpdated(params: ThreadTokenUsageUpdatedNotification): void {
         this.sessionState.lastTokenUsage = toTokenCount(params.tokenUsage.last);
         this.sessionState.totalTokenUsage = toTokenCount(params.tokenUsage.total);
@@ -1434,45 +1432,24 @@ export class CodexEventHandler {
     }
 
     private createUsageUpdate(params: ThreadTokenUsageUpdatedNotification): UpdateSessionEvent | null {
-        let used: number | undefined;
-        let size: number | null;
         if (params.threadId === this.sessionState.sessionId) {
             this.handleTokenUsageUpdated(params);
-            used = this.sessionState.lastTokenUsage?.totalTokens;
-            size = this.sessionState.modelContextWindow;
-        } else if (this.subagents.isNativeSubagentThread(params.threadId)) {
-            // The usage of a native subagent belongs to its own session, where handleNotification routes the
-            // update. It must not change the usage of this session or its turn.
-            used = params.tokenUsage.last.totalTokens;
-            size = params.tokenUsage.modelContextWindow;
-        } else {
+        } else if (!this.subagents.isNativeSubagentThread(params.threadId)) {
             return null;
         }
-        if (used == null || size == null || size <= 0) {
-            return null;
-        }
-
+        // A child's update is routed to its own session and leaves the parent's counts alone.
+        const {last, modelContextWindow} = params.tokenUsage;
+        // TODO: Once ACP v2 is stable, send its usage fields independently. Current clients expect both counts.
+        if (last.totalTokens == null || modelContextWindow == null || modelContextWindow <= 0) return null;
         return {
             sessionUpdate: "usage_update",
-            used,
-            size,
+            used: last.totalTokens,
+            size: modelContextWindow,
         };
     }
 
     private handleRateLimitsUpdated(params: AccountRateLimitsUpdatedNotification): void {
-        if (!this.sessionState.rateLimits) {
-            this.sessionState.rateLimits = new Map();
-        }
-        const limitId = params.rateLimits.limitId ?? "codex";
-        const existingEntry = this.sessionState.rateLimits.get(limitId);
-        const snapshot = existingEntry
-            ? mergeRateLimitSnapshot(existingEntry.snapshot, params.rateLimits)
-            : {...params.rateLimits, limitId};
-        this.sessionState.rateLimits.set(limitId, {
-            limitId: limitId,
-            limitName: snapshot.limitName ?? existingEntry?.limitName ?? limitId,
-            snapshot,
-        });
+        updateRateLimits(this.sessionState.rateLimits ??= new Map(), params.rateLimits);
     }
 
 }

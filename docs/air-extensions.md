@@ -1024,11 +1024,12 @@ A prompt fails when its turn fails, or when an app-server request of the prompt 
 
 | Protocol | Failure | The client gets |
 | --- | --- | --- |
-| v1 | any | A `PromptResponse` with `stopReason: end_turn` and the record in `_meta.jetbrains.air`, next to `_meta.quota`. The request does not fail. |
-| v2 | before the user message is inserted | The `session/prompt` request fails. The error message is the record's title. The code is the code of the app-server error, `1001` for an app-server exit, and `-32603` for an unexpected adapter error. The record is not sent. |
+| v1 | Account quota exhausted | A `-32003` request error. A failed Codex turn carries its negotiated terminal record in `error.data._meta.jetbrains.air.sessionFailure`. |
+| v1 | Other runtime failures | A `PromptResponse` with `stopReason: end_turn` and the record in `_meta.jetbrains.air`, next to `_meta.quota`. The request does not fail. |
+| v2 | before the user message is inserted | The `session/prompt` request fails. The error message is the record's title. A quota refusal uses `-32003`, an app-server exit uses `1001`, and an unexpected adapter error uses `-32603`. Other app-server errors keep their respective codes. The record is not sent. |
 | v2 | after the user message is inserted | A `state_update` with `state: idle` and `stopReason: error`. Its `error.message` is the record's title, and its `_meta.jetbrains.air` holds the record. |
 
-An ACP request error, such as `authRequired` or invalid params, ends the prompt with that error on both versions and sends no record.
+Authentication and invalid-parameter errors end the request on both versions. See [account quota](account-quota.md) for the placement of quota failures before and after insertion.
 
 ### Categories and actions
 
@@ -1036,7 +1037,7 @@ An ACP request error, such as `authRequired` or invalid params, ends the prompt 
 | --- | --- | --- |
 | `httpConnectionFailed`, `responseStreamConnectionFailed`, `responseStreamDisconnected`, `responseTooManyFailedAttempts`, app-server exit | `connection` | `retry`, `new_session` |
 | `rateLimitExceeded`, HTTP 429 | `limit` | `retry` |
-| `usageLimitExceeded` | `limit` | none |
+| `usageLimitExceeded`, `apiKeySpendLimitExceeded`, `projectSpendLimitExceeded`, `organizationSpendLimitExceeded` | `limit` | none |
 | `contextWindowExceeded`, `sessionBudgetExceeded` | `limit` | `new_session` |
 | `cyberPolicy`, `misalignmentPolicyViolation`, `badRequest` | `request` | none |
 | `serverOverloaded` | `service` | `retry` |

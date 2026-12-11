@@ -55,6 +55,7 @@ export function createTurn(status: TurnStatus, id = turnId): Turn {
     return {
         id,
         items: [],
+        clientTurnId: null,
         rootTurnId: null,
         itemsView: "notLoaded",
         status,
@@ -212,7 +213,9 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     if (options.mcpBridge) vi.spyOn(appServer, "hasExperimentalFeature").mockResolvedValue(true);
     vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
     vi.spyOn(codexAcpClient, "getAgentConfiguredModelProvider").mockResolvedValue("openai");
-    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
+    if (!codexResponseOverrides.has("account/read")) {
+        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
+    }
     vi.spyOn(codexAcpClient, "awaitMcpServerStartup").mockResolvedValue(options.mcpStartup ?? {ready: [], failed: [], cancelled: []});
     let agent: CodexAcpServer | null = null;
     const router = createAcpAgentRouter((connection) => {
