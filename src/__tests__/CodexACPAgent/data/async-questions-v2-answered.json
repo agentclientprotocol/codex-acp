@@ -51,10 +51,11 @@
             },
             "type": "string"
           }
-        }
+        },
+        "description": "Codex keeps working while you answer. Your answer continues the conversation."
       },
       "mode": "form",
-      "message": "Codex keeps working while you answer. Your answer continues the conversation.",
+      "message": "Which environment? (+1 more)",
       "_meta": {
         "codex": {
           "delivery": "async"

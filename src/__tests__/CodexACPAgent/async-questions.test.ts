@@ -103,6 +103,24 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         })).toMatchFileSnapshot(`data/async-questions-v${protocolVersion}-answered.json`);
     });
 
+    it('identifies separate forms in the same turn by their questions', async () => {
+        const {client} = await connect(async () => ({action: "accept", content: {}}));
+        await askDuringTurn(client);
+        const title = "Which branch should I use?";
+        client.emit(itemCompleted({
+            ...questionItem,
+            id: "call-branch",
+            text: title,
+            questions: [{title, options: null}],
+        }));
+
+        await vi.waitFor(() => expect(elicitationRequests(client).map(request => request.message)).toEqual([
+            "Which environment? (+1 more)",
+            title,
+        ]));
+        await finishTurn(client);
+    });
+
     it.each([{action: "decline"}, {action: "cancel"}] as const)('sends the $action result to Codex before the turn completes', async response => {
         const {action} = response;
         const {client, steers} = await connect(async () => response);

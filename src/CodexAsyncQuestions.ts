@@ -95,12 +95,17 @@ export function asyncQuestionReplyHistory(item: ThreadItem & {type: "userMessage
         report: "start",
         name: TOOL_NAME,
         kind: "other",
-        title: "Answered questions",
+        title: questionTitle(replies),
         status: "completed",
         input: {questions: replies.map(({questionItemId, question}) => ({questionItemId, question}))},
         opaqueResult: replies,
         result: [{type: "content", content: {type: "text", text: displayReplies(replies)}}],
     };
+}
+
+function questionTitle(questions: readonly {question: string}[]): string {
+    const first = questions[0]?.question.trim() || "Codex question";
+    return questions.length > 1 ? `${first} (+${questions.length - 1} more)` : first;
 }
 
 function displayReplies(replies: readonly AsyncQuestionReply[]): string {
@@ -207,9 +212,11 @@ export class AsyncQuestionElicitations {
         const request: acp.CreateElicitationRequest = {
             sessionId: this.sessionId,
             mode: "form",
-            message: "Codex keeps working while you answer. Your answer continues the conversation.",
-            // Questions are answered independently, as in Codex.
-            requestedSchema: buildUserInputSchema(questions, this.clientCapabilities, false),
+            message: questionTitle(questions),
+            requestedSchema: {
+                ...buildUserInputSchema(questions, this.clientCapabilities, false),
+                description: "Codex keeps working while you answer. Your answer continues the conversation.",
+            },
             _meta: {codex: {delivery: "async"}},
         };
         void this.client.createElicitation(request, pending.signal).then(
