@@ -1,5 +1,47 @@
 # Changelog
 
+## [2.14.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.13.0...v2.14.0) (2026-12-11)
+
+
+### Features
+
+* announce a session cursor for the end of the session ([#856](https://github.com/agentclientprotocol/codex-acp/issues/856)) ([f2d3d65](https://github.com/agentclientprotocol/codex-acp/commit/f2d3d6578833c1aa00d3166e21a6e734e5602b74))
+* answer _providers/models with the known Codex models (IJAI-7608) ([#828](https://github.com/agentclientprotocol/codex-acp/issues/828)) ([dc65c0e](https://github.com/agentclientprotocol/codex-acp/commit/dc65c0e2fb02d43ab98cb34dbb15c6cbff255c56))
+* expose stored transcript text for Air session search ([ba97b77](https://github.com/agentclientprotocol/codex-acp/commit/ba97b77bba24061d8e20bb48da4f7a64bfd33e46))
+* offer every model of a gateway listing with x_air (IJAI-7609) ([#829](https://github.com/agentclientprotocol/codex-acp/issues/829)) ([da127ef](https://github.com/agentclientprotocol/codex-acp/commit/da127ef1c7dcf1e3532b1ec68b4176e6dc6fdc7d))
+* report connection-wide ACP account quota ([#865](https://github.com/agentclientprotocol/codex-acp/issues/865)) ([38834ce](https://github.com/agentclientprotocol/codex-acp/commit/38834ce01f1582341ccc1fdf5071559d6670aac5))
+* support Codex Ultrafast mode (IJAI-8151) ([#861](https://github.com/agentclientprotocol/codex-acp/issues/861)) ([74e6069](https://github.com/agentclientprotocol/codex-acp/commit/74e60696858645bdd47e16b929087ba80f540ecb))
+
+
+### Bug Fixes
+
+* align the adapter with ACP SDK 2.14 ([#864](https://github.com/agentclientprotocol/codex-acp/issues/864)) ([38a82ce](https://github.com/agentclientprotocol/codex-acp/commit/38a82ceedd351841cf26b6a9d86f808a2fdcf051))
+* bound transcript scans and recheck selected rollouts ([d3f0ea2](https://github.com/agentclientprotocol/codex-acp/commit/d3f0ea25aad0eec653caaf7170e47ac9f07f6778))
+* delete stored ACP v2 sessions and report edited paths ([#868](https://github.com/agentclientprotocol/codex-acp/issues/868)) ([20adc91](https://github.com/agentclientprotocol/codex-acp/commit/20adc91cb1421107a3eba61dfae9b00ece0b8538))
+* end gateway turns when the gateway refuses connections (IJAI-6685) ([#846](https://github.com/agentclientprotocol/codex-acp/issues/846)) ([0810647](https://github.com/agentclientprotocol/codex-acp/commit/081064778e57de696765fdc2260abb8aa2d3bd0a))
+* hide the Codex App heartbeat block at the end of agent messages (IJAI-7720) ([#858](https://github.com/agentclientprotocol/codex-acp/issues/858)) ([6cf2a26](https://github.com/agentclientprotocol/codex-acp/commit/6cf2a263be98f76e9e4074985f4ff9e82e96d47e))
+* keep a `_session/read` cursor valid when a native subagent state follows the history ([#833](https://github.com/agentclientprotocol/codex-acp/issues/833)) ([de6c621](https://github.com/agentclientprotocol/codex-acp/commit/de6c62145721fa00fc5cdcdd360057da81c9bcd6))
+* keep transcript snapshots stable across slow reads ([444e6a6](https://github.com/agentclientprotocol/codex-acp/commit/444e6a63a9b18ea578b356307fd3abc69c874867))
+* let a new login replace a pending one ([#869](https://github.com/agentclientprotocol/codex-acp/issues/869)) ([97418c6](https://github.com/agentclientprotocol/codex-acp/commit/97418c6942cbeef1ec28a23bb6e658067c35606f))
+* report ACP v2 background work during active turns ([#872](https://github.com/agentclientprotocol/codex-acp/issues/872)) ([d8ca7eb](https://github.com/agentclientprotocol/codex-acp/commit/d8ca7eb5b5213937725e2fb95ca52c8abad99a65))
+* respect managed approval requirements in modes and AIR failure titles (IJAI-7269) ([#848](https://github.com/agentclientprotocol/codex-acp/issues/848)) ([c2fa0a4](https://github.com/agentclientprotocol/codex-acp/commit/c2fa0a4225df83c690daeff03b7834e93af54914))
+* respect saved project trust decisions ([#870](https://github.com/agentclientprotocol/codex-acp/issues/870)) ([2591719](https://github.com/agentclientprotocol/codex-acp/commit/2591719aae76154fcdb46c313c7948aa8ae36e7e))
+* respond with AuthRequired if the auth account read fails ([#753](https://github.com/agentclientprotocol/codex-acp/issues/753)) ([ba54ac4](https://github.com/agentclientprotocol/codex-acp/commit/ba54ac4efd9a75617cbe63c6300f1b8d02d7df70))
+* restore foreground state on resume and identify fork deletion errors ([#871](https://github.com/agentclientprotocol/codex-acp/issues/871)) ([96ebc70](https://github.com/agentclientprotocol/codex-acp/commit/96ebc70a607611a3980fe68b18b1b9aa73f63dd6))
+* return a typed error when a chat cannot resume on its model provider (IJAI-7982) ([#859](https://github.com/agentclientprotocol/codex-acp/issues/859)) ([0c4a588](https://github.com/agentclientprotocol/codex-acp/commit/0c4a5880b400d73396b1b821625418537940350a))
+* update codex to 0.173.0 ([#837](https://github.com/agentclientprotocol/codex-acp/issues/837)) ([02280f2](https://github.com/agentclientprotocol/codex-acp/commit/02280f2189f37d647b4e7785a109d30a511698b6))
+* update codex to 0.174.0 ([#844](https://github.com/agentclientprotocol/codex-acp/issues/844)) ([15bfd62](https://github.com/agentclientprotocol/codex-acp/commit/15bfd62234d005aa6f381fa70255b07852b3db81))
+* update codex to 0.175.0 ([#860](https://github.com/agentclientprotocol/codex-acp/issues/860)) ([c3d7d7c](https://github.com/agentclientprotocol/codex-acp/commit/c3d7d7c40eeae74d94f41688c415f2ac1cd3818c))
+* update codex to 0.176.0 ([#867](https://github.com/agentclientprotocol/codex-acp/issues/867)) ([fa5b489](https://github.com/agentclientprotocol/codex-acp/commit/fa5b489801ff41d992e582de08da9069cabdc100))
+* update to ACP SDK 2.13.2 and handle protocol renegotiation ([#855](https://github.com/agentclientprotocol/codex-acp/issues/855)) ([c288ba5](https://github.com/agentclientprotocol/codex-acp/commit/c288ba5a2d3c8eb3ac2367706ebbbb93ea766ff6))
+* use question text for async elicitation titles ([#873](https://github.com/agentclientprotocol/codex-acp/issues/873)) ([cff01f1](https://github.com/agentclientprotocol/codex-acp/commit/cff01f16e05419e5266bb807096d7c23a958765c))
+
+
+### Performance Improvements
+
+* keep a quiet `_session/read` poll cheap for a session with subagents ([#834](https://github.com/agentclientprotocol/codex-acp/issues/834)) ([9bcc3ee](https://github.com/agentclientprotocol/codex-acp/commit/9bcc3eee4905a696037dad57063d4df9b5e5732f))
+* skip the second `_session/read` replay when storage did not change ([#835](https://github.com/agentclientprotocol/codex-acp/issues/835)) ([40ce9e5](https://github.com/agentclientprotocol/codex-acp/commit/40ce9e5dd42a8f32e976809fc70e45042b2c08b9))
+
 ## [2.13.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.12.1...v2.13.0) (2026-12-02)
 
 
