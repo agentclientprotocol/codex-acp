@@ -652,6 +652,8 @@ export class CodexAcpServer {
      * even if the displayed fields don't change. Asking for status does not.
      */
     private authStatusVersion = 0;
+    /** Ends the latest client login when the client starts another one, see {@link authenticate}. */
+    private replaceClientLogin: AbortController | null = null;
 
     private readonly sessions: Map<string, SessionState>;
     private readonly historyTails = new HistoryTails();
@@ -1311,7 +1313,7 @@ export class CodexAcpServer {
                 logger.log("Authenticating with default auth request...", {
                     authRequest: this.defaultAuthRequest
                 });
-                await this.authenticate(this.defaultAuthRequest)
+                await this.runLogin(this.defaultAuthRequest)
                 logger.log("Authentication completed");
             } else {
                 logger.log("Authentication required but no default auth request provided, return to IDE");
@@ -2979,7 +2981,8 @@ export class CodexAcpServer {
                 this.bumpSessionGeneration(sessionId);
             }
 
-            if (this.sessionIndex.enabled) {
+            // Older AIR clients use delete for their recoverable "Done" action.
+            if (this.sessionIndex.enabled || (this.protocolVersion === 2 && !this.capabilities.airClient)) {
                 await this.sessionIndex.deleteThread(sessionId, this.protocolVersion === 2 || shouldCloseLocalSession);
             } else {
                 await this.runWithProcessCheck(() => this.codexAcpClient.deleteSession(sessionId));
@@ -3082,6 +3085,29 @@ export class CodexAcpServer {
         signal?: AbortSignal,
     ): Promise<acp.AuthenticateResponse> {
         logger.log("Authenticate request received");
+        // A client login replaces a pending one: the user may have left the earlier flow without finishing it.
+        // Logins the agent starts itself, such as the default auth request, call `runLogin` directly and are never replaced.
+        this.replaceClientLogin?.abort();
+        const replaced = new AbortController();
+        this.replaceClientLogin = replaced;
+        try {
+            return await this.runLogin(_params, requestId, signal ? AbortSignal.any([signal, replaced.signal]) : replaced.signal);
+        } catch (error) {
+            if (replaced.signal.aborted && !signal?.aborted) {
+                logger.log("Authenticate request replaced by a newer one");
+                throw RequestError.authRequired({methodId: _params.methodId}, "Another sign-in replaced this one");
+            }
+            throw error;
+        } finally {
+            if (this.replaceClientLogin === replaced) this.replaceClientLogin = null;
+        }
+    }
+
+    private async runLogin(
+        _params: acp.AuthenticateRequest,
+        requestId?: acp.JsonRpcId,
+        signal?: AbortSignal,
+    ): Promise<acp.AuthenticateResponse> {
         throwIfRequestCancelled(signal);
         const appServer = this.ensureAppServer();
         if (appServer) await withRequestCancellation(appServer, signal);

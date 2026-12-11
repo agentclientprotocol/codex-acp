@@ -1,7 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
-import {mkdirSync, mkdtempSync} from "node:fs";
+import {globSync, mkdirSync, mkdtempSync} from "node:fs";
 import {join} from "node:path";
 import {Readable, Writable} from "node:stream";
 import {expect, it, vi} from "vitest";
@@ -95,7 +95,15 @@ describeIntegration("integration: ACP v2 prompt retries", () => {
                 await waitForIdle(updates, fork.sessionId);
                 await agent.request(methods.session.close, {sessionId: fork.sessionId});
                 await agent.request(methods.session.close, {sessionId});
+                await expect(agent.request(methods.session.delete, {sessionId})).rejects.toMatchObject({
+                    data: {details: expect.stringContaining("forked history still references it")},
+                });
+                await agent.request(methods.session.delete, {sessionId: fork.sessionId});
                 // Deleting the inactive session must also make its retained receipt unreachable.
+                const rollouts = () => globSync(`{sessions,archived_sessions}/**/*-${sessionId}.jsonl{,.zst}`, {cwd: codexHome});
+                expect(rollouts()).toHaveLength(1);
+                await agent.request(methods.session.delete, {sessionId});
+                expect(rollouts()).toEqual([]);
                 await agent.request(methods.session.delete, {sessionId});
                 const missing = {code: -32002, data: {sessionId}};
                 await expect(agent.request(methods.session.options, {cwd, sessionId})).rejects.toMatchObject(missing);

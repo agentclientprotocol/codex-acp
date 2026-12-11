@@ -71,6 +71,8 @@ The adapter advertises ACP auth methods during initialization. Clients can authe
 - API key via `CODEX_API_KEY` or `OPENAI_API_KEY`.
 - A custom OpenAI-compatible gateway, when the client opts in to the gateway auth capability.
 
+See [authentication](docs/authentication.md) for each method's flow and outcomes.
+
 Clients can [query authentication status](docs/auth-status.md) before starting a session.
 
 A chat stays on the model provider it was created with. Resuming it on another provider fails with a [typed error](docs/session-model-provider.md).

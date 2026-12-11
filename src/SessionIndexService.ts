@@ -304,8 +304,7 @@ export class SessionIndexService {
     }
 
     /**
-     * Deletes the thread for `session/delete`: AIR then means "delete", not "done", because it has
-     * `_session/archive` for that. V2 delete is idempotent. V1 also succeeds if closing an
+     * Permanently deletes the stored thread. V2 delete is idempotent. V1 also succeeds if closing an
      * unpersisted thread already removed it.
      */
     async deleteThread(sessionId: string, missingIsSuccess: boolean): Promise<void> {
