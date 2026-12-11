@@ -9,9 +9,10 @@ the questions were accepted, and the turn goes on.
 
 - The message text (the questions and their options) is sent as an ordinary agent message.
 - If the client supports form elicitation, the adapter also sends a session-scoped
-  `elicitation/create` with one field per question. A question with options offers them, plus an
-  own answer the way Plan mode questions do. Fields are optional, since each question can be
-  answered on its own. The request carries `_meta.codex.delivery: "async"`.
+  `elicitation/create` with one field per question. Its `message` is the first question. A batch
+  includes a count, as in “Which environment? (+1 more)”. The form description explains that Codex
+  keeps working while the user answers. Questions with suggested choices also accept free text.
+  Each field is optional. The request carries `_meta.codex.delivery: "async"`.
 - The adapter does not wait for the elicitation. On ACP v2 it does not count as a user action, so
   the session state stays `running` while the form is open.
 
@@ -44,9 +45,9 @@ Answers use the envelope that the Codex TUI and desktop app send, so Codex reads
 </send_user_message_question_reply>
 ```
 
-Codex stores this text as an ordinary user message. On `session/load` and `session/resume`, a user
-message that is exactly one such envelope is replayed as each question in a quote followed by its
-answer:
+Codex stores this text as an ordinary user message. When the whole message is a reply envelope,
+ACP v2 replays it as a completed tool call titled with the first answered question and a count of
+any others. ACP v1 replays it as text. Both show each question in a quote followed by its answer.
 
 ```
 > Which environment?
