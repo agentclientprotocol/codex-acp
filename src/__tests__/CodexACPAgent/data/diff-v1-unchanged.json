@@ -24,6 +24,17 @@
         "type": "diff"
       }
     ],
+    "locations": [
+      {
+        "path": "/workspace/v1-old-name.ts"
+      },
+      {
+        "path": "/workspace/v1-new-name.ts"
+      },
+      {
+        "path": "/workspace/v1-added.ts"
+      }
+    ],
     "sessionUpdate": "tool_call"
   },
   {

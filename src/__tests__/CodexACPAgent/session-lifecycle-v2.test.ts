@@ -102,7 +102,7 @@ const recordedCodexMethods = new Set([
     "thread/fork",
     "thread/list",
     "thread/unsubscribe",
-    "thread/archive",
+    "thread/delete",
 ]);
 
 /** Connects a v2 client to the agent through the router, over a mocked Codex app-server. */
