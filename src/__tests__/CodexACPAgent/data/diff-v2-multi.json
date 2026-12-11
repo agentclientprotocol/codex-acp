@@ -54,6 +54,17 @@
         "type": "diff"
       }
     ],
+    "locations": [
+      {
+        "path": "/workspace/multi-edit.ts"
+      },
+      {
+        "path": "/workspace/multi-add.ts"
+      },
+      {
+        "path": "/workspace/multi-delete.ts"
+      }
+    ],
     "sessionUpdate": "tool_call_update"
   },
   {

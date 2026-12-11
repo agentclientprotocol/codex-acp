@@ -21,7 +21,7 @@ type FileChangeItem = ThreadItem & {type: "fileChange"};
 const FILE_CHANGE_TITLE = "Editing files";
 
 /**
- * Reports a Codex file change from the Codex diff alone. The reporter never reads the file.
+ * Reports edited paths even when their Codex diffs cannot be sent.
  *
  * An update gets one ACP diff per Codex hunk: `oldText` and `newText` hold the changed lines and the context lines
  * of the hunk, not the whole file. An added or a deleted file gets its whole text. A diff whose text is larger than
@@ -41,6 +41,7 @@ export class FileChangeReporter {
             title: FILE_CHANGE_TITLE,
             kind: "edit",
             status: toToolStatus(item.status),
+            ...fileChangeLocations(item.changes),
             result: diffs,
         };
     }
@@ -49,7 +50,9 @@ export class FileChangeReporter {
         return {
             toolCallId: item.id,
             report: "update",
+            kind: "edit",
             status: toTerminalToolStatus(item.status),
+            ...fileChangeLocations(item.changes),
         };
     }
 
@@ -62,10 +65,20 @@ export class FileChangeReporter {
             toolCallId: params.itemId,
             title: FILE_CHANGE_TITLE,
             ...(item === undefined ? {kind: "edit", status: "pending"} : {}),
-            locations: [...new Set(item?.changes.map(change => change.path) ?? [])],
+            ...fileChangeLocations(item?.changes ?? []),
             standard: {kind: "edit", status: "pending", title: "Edit files"},
         };
     }
+}
+
+function fileChangeLocations(changes: FileUpdateChange[]): Pick<ToolFacts, "locations"> {
+    const paths = new Set<string>();
+    for (const {path, kind} of changes) {
+        paths.add(path);
+        if (kind.type === "update" && kind.move_path !== null) paths.add(kind.move_path);
+    }
+    // An empty completion carries no new paths and must not clear those reported at start.
+    return paths.size === 0 ? {} : {locations: [...paths]};
 }
 
 function createPatchContent(change: FileUpdateChange, diffPatch: DiffPatchFormat): ToolCallContent[] {
