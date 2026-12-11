@@ -191,6 +191,7 @@ import {
     resolveCursorTurn,
     resolveForkTurn,
     clientSupportsCursors,
+    clientSupportsRewind,
     forkCursorUpdate,
     ReplayCursors,
     withRewindCapability,
@@ -198,6 +199,7 @@ import {
     type CursorUpdate,
 } from "./SessionCursors";
 import {
+    rewindRefusedError,
     rewindSession,
     SESSION_REWIND_METHOD,
     type SessionRewindRequest,
@@ -384,7 +386,7 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
     /** Whether `thread/revert` takes the thread: not ephemeral, with paginated history. */
     rewindable: boolean;
     rolloutPath: string | null;
-    /** A `_session/rewind` runs. The reload that `thread/revert` makes reports its thread status, which the client need not see. */
+    /** A rewind runs. The reload that `thread/revert` makes reports its thread status, which the client need not see. */
     rewinding: boolean;
     modelContextWindow: number | null;
     rateLimits: RateLimitsMap | null;
@@ -635,7 +637,7 @@ export class CodexAcpServer {
     private readonly activePrompts: Map<string, ActivePrompt>;
     /** Tail of the per-session turn-start FIFO; see `acquireTurnStartReservation`. */
     private readonly turnStartQueueTail: Map<string, {promise: Promise<void>; settled: boolean}>;
-    /** The `_session/rewind` requests that run, so that a provider restart waits for them. */
+    /** The `session/rewind` and `_session/rewind` requests that run, so that a provider restart waits for them. */
     private readonly sessionRewinds = new Set<Promise<void>>();
     /** Sessions with a rewind in flight, from the turn-start reservation to the end. */
     private readonly rewindingSessions = new Set<string>();
@@ -1098,7 +1100,7 @@ export class CodexAcpServer {
                 AIR_RAW_INPUT_RENDERING_KEY,
                 AIR_PLAN_CONTENT_DELTA_KEY,
                 AIR_CODEX_HOOKS_KEY,
-                ...(this.supportsSessionRewind() ? [AIR_SESSION_REWIND_KEY] : []),
+                ...(this.supportsAirSessionRewind() ? [AIR_SESSION_REWIND_KEY] : []),
                 AIR_MODEL_LIST_KEY,
                 AIR_KNOWN_MODELS_KEY,
                 ...this.sessionIndex.agentCapabilities(),
@@ -1178,7 +1180,7 @@ export class CodexAcpServer {
             case SESSION_READ_METHOD:
                 return await this.readSession(parseSessionReadParams(methodRequest.params));
             case SESSION_REWIND_METHOD:
-                return await this.rewindSession(methodRequest.params);
+                return await this.airRewindSession(methodRequest.params);
             case ASYNC_TASK_STOP_METHOD: {
                 if (this.providerUpdate !== null) {
                     await this.waitForProviderUpdate();
@@ -1943,6 +1945,8 @@ export class CodexAcpServer {
      * Tracks runtime work before prompt insertion, including parallel items that can still progress.
      */
     private async trackCodexForegroundWork(sessionState: SessionState, event: ServerNotification): Promise<void> {
+        // `thread/revert` reloads the thread: it reports `notLoaded`, then `idle`, as before the rewind.
+        if (sessionState.rewinding && event.method === "thread/status/changed" && event.params.threadId === sessionState.sessionId) return;
         const v2 = AcpV2Connection.of(this.connection);
         if (v2 && (event.method === "thread/closed" || event.method === "thread/archived"
             || event.method === "thread/status/changed" && event.params.status.type === "notLoaded")
@@ -2581,30 +2585,58 @@ export class CodexAcpServer {
     }
 
     /**
-     * `_session/rewind` (see `SessionRewind.ts`). The sync part decides the refusals before anything awaits,
-     * then takes the turn-start slot: a prompt sent meanwhile waits for the rewind and runs on the cut history.
+     * `session/rewind` (see `SessionRewind.ts`): cancels the foreground work as `session/cancel` does and stops
+     * the background terminals, then cuts. The client gets `session_rewound` before the response.
      */
-    async rewindSession(params: SessionRewindRequest): Promise<SessionRewindResponse> {
-        if (!this.supportsSessionRewind()) throw RequestError.methodNotFound(SESSION_REWIND_METHOD);
+    async rewindSession(params: acp.RewindSessionRequest): Promise<acp.RewindSessionResponse> {
+        if (!clientSupportsRewind(this.clientCapabilities)) throw RequestError.methodNotFound(acp.methods.agent.session.rewind);
+        const response = await this.startSessionRewind(params, true);
+        if (!response.rewound) throw rewindRefusedError(params.sessionId, response.reason);
+        return {};
+    }
+
+    /** `_session/rewind` (see `SessionRewind.ts`): refuses while the session has work, and sends no update. */
+    async airRewindSession(params: SessionRewindRequest): Promise<SessionRewindResponse> {
+        if (!this.supportsAirSessionRewind()) throw RequestError.methodNotFound(SESSION_REWIND_METHOD);
+        return this.startSessionRewind(params, false);
+    }
+
+    /**
+     * The sync part decides what stops the rewind before anything awaits, then takes the turn-start slot: a
+     * prompt sent meanwhile waits for the rewind and runs on the cut history. `standard` is `session/rewind`.
+     */
+    private async startSessionRewind(params: SessionRewindRequest, standard: boolean): Promise<SessionRewindResponse> {
         const {sessionId} = params;
         if (this.isRestrictedChild(sessionId)) {
             throw RequestError.invalidParams(undefined, "Subagent sessions have no cursors to rewind to");
         }
         if (!this.sessions.has(sessionId)) throw sessionNotFoundRequestError(sessionId);
-        const steering = this.steeringQueues.get(sessionId);
-        if (this.hasTurnWork(sessionId) || this.instructionUpdates.has(sessionId) || (steering !== undefined && !steering.isIdle)) {
-            return {rewound: false, reason: "busy"};
+        let cancelling: Promise<void> | null = null;
+        if (standard) {
+            this.assertInstructionsReady(sessionId);
+            // Its sync part queues the end of a turn that Codex started on its own ahead of the slot below.
+            cancelling = this.cancel({sessionId}, true);
+        } else {
+            const steering = this.steeringQueues.get(sessionId);
+            if (this.hasTurnWork(sessionId) || this.instructionUpdates.has(sessionId) || (steering !== undefined && !steering.isIdle)) {
+                return {rewound: false, reason: "busy"};
+            }
         }
         const reservation = this.acquireTurnStartReservation(sessionId);
         // Before any await, so an open that begins while the rewind waits for the app-server is seen too.
         const openCount = this.sessionOpenCounts.get(sessionId);
         this.rewindingSessions.add(sessionId);
         try {
+            if (cancelling !== null) {
+                await cancelling;
+                // A cancelled prompt holds the slot until the client has its `cancelled` stop reason.
+                await reservation.wait;
+            }
             if (this.providerUpdate !== null) await this.waitForProviderUpdate();
             const sessionState = this.sessions.get(sessionId);
             if (!sessionState) throw sessionNotFoundRequestError(sessionId);
             // Registered with no await since the provider update ended, so a later restart waits for it.
-            const rewind = this.runSessionRewind(params, sessionState, openCount);
+            const rewind = this.runSessionRewind(params, sessionState, openCount, standard);
             const settled = rewind.then(() => undefined, () => undefined);
             this.sessionRewinds.add(settled);
             void settled.then(() => this.sessionRewinds.delete(settled));
@@ -2615,7 +2647,7 @@ export class CodexAcpServer {
         }
     }
 
-    private async runSessionRewind(params: SessionRewindRequest, sessionState: SessionState, openCount: number | undefined): Promise<SessionRewindResponse> {
+    private async runSessionRewind(params: SessionRewindRequest, sessionState: SessionState, openCount: number | undefined, standard: boolean): Promise<SessionRewindResponse> {
         const {sessionId} = params;
         const appServer = this.ensureAppServer();
         if (appServer) await appServer;
@@ -2623,7 +2655,7 @@ export class CodexAcpServer {
         if (sessionReady) await sessionReady;
         sessionState.rewinding = true;
         try {
-            return await this.rewindThread(params, sessionState, openCount);
+            return await this.rewindThread(params, sessionState, openCount, standard);
         } finally {
             // Also a refused or failed `thread/revert` reloads the thread: its notifications end before the flag does.
             await this.codexAcpClient.waitForSessionNotifications(sessionId).catch(() => {});
@@ -2631,7 +2663,7 @@ export class CodexAcpServer {
         }
     }
 
-    private async rewindThread(params: SessionRewindRequest, sessionState: SessionState, openCount: number | undefined): Promise<SessionRewindResponse> {
+    private async rewindThread(params: SessionRewindRequest, sessionState: SessionState, openCount: number | undefined, standard: boolean): Promise<SessionRewindResponse> {
         const {sessionId} = params;
         return await this.runWithProcessCheck(() => rewindSession(params, {
             codexClient: this.codexAcpClient.appServerClient,
@@ -2640,6 +2672,12 @@ export class CodexAcpServer {
             isCodexTurnRunning: () => this.isCodexTurnRunning(sessionId),
             hasRunningSubagents: () => sessionState.subagents.hasOutstanding(),
             resolveCursorTurn: cursorId => this.resolveSessionCursorTurn(sessionId, cursorId),
+            ...(standard && {
+                stopBackgroundTerminals: async () => {
+                    await this.codexAcpClient.stopBackgroundTerminals(sessionId);
+                    await sessionState.asyncTasks.finishAll("stopped");
+                },
+            }),
             assertSessionHeld: () => {
                 // A same-id open that began since keeps its `thread/resume` in flight before it installs its state.
                 if (this.sessions.get(sessionId) !== sessionState || this.sessionIsClosing(sessionId)
@@ -2651,10 +2689,18 @@ export class CodexAcpServer {
                 // A same-id `session/load` during the revert replaced the session: its records are not ours to rewrite.
                 if (this.sessions.get(sessionId) !== sessionState) return;
                 // The client drops the entities after the cut, and the prediction was for the dropped turns.
-                this.clientDelivery.entities.rewind(sessionId, cursorId);
+                const keptCursors = this.clientDelivery.entities.rewind(sessionId, cursorId);
                 // The turn that ended last is cut. The end cursor that the client keeps lies at the cut.
                 sessionState.lastEndedTurnId = null;
                 await sessionState.promptSuggestions?.clear();
+                // `_session/rewind` sends neither: its client may not know a `cursor_update` without capabilities.
+                if (!standard) return;
+                const session = new ACPSessionConnection(this.connection, sessionId);
+                await session.update({sessionUpdate: "session_rewound", cursorId});
+                // The client does not drop these with the cut, and Codex no longer has their turns.
+                for (const kept of keptCursors) {
+                    await this.publishCursor(session, {sessionUpdate: "cursor_update", cursorId: kept, capabilities: null});
+                }
             },
         }));
     }
@@ -5162,13 +5208,14 @@ export class CodexAcpServer {
     }
 
     /** Whether the client is AIR on v1 and declared `sessionRewind`: only it knows `_session/rewind`. */
-    private supportsSessionRewind(): boolean {
+    private supportsAirSessionRewind(): boolean {
         return this.protocolVersion === 1 && clientSupportsAirCapability(this.clientCapabilities, AIR_SESSION_REWIND_KEY);
     }
 
-    /** The cursor as the client gets it: with `rewind` where `_session/rewind` can act. */
+    /** The cursor as the client gets it: with `rewind` where `session/rewind` or `_session/rewind` can act. */
     private cursorForClient(cursor: CursorUpdate, sessionState: Pick<HistoryReplayState, "rewindable">): CursorUpdate {
-        return sessionState.rewindable && this.supportsSessionRewind() ? withRewindCapability(cursor) : cursor;
+        return sessionState.rewindable && (clientSupportsRewind(this.clientCapabilities) || this.supportsAirSessionRewind())
+            ? withRewindCapability(cursor) : cursor;
     }
 
     /** A cursor is only for a client that can take it. A failure to send it must not fail the prompt. */
@@ -5690,11 +5737,12 @@ export class CodexAcpServer {
         sessionState: SessionState,
         requestName: "Cancel" | "Close",
         resolveInterruptedTurn: boolean,
+        stopCodexTurn = this.protocolVersion === 2,
     ): Promise<void> {
         const activePrompt = this.activePrompts.get(sessionState.sessionId);
         // Capture the target before waiting for descendants. A later turn must not inherit this cancel.
         const {sessionId} = sessionState;
-        const runtimeTurn = this.protocolVersion === 2 && !activePrompt ? sessionState.codexReportedRunningTurnId : null;
+        const runtimeTurn = stopCodexTurn && !activePrompt ? sessionState.codexReportedRunningTurnId : null;
         if (runtimeTurn != null && requestName === "Cancel") {
             if (this.stoppingRuntimeTurns.get(sessionId)?.turnId === runtimeTurn) return;
             const slot = this.acquireTurnStartReservation(sessionId);
@@ -5921,7 +5969,7 @@ export class CodexAcpServer {
                 }
                 // The cursor anchors before a message that the client does not hold.
                 if (messageSent && startedTurn?.cursor) {
-                    await this.publishCursor(session, beforeUserMessageCursorUpdate(startedTurn.turnId, messageId));
+                    await this.publishCursor(session, this.cursorForClient(beforeUserMessageCursorUpdate(startedTurn.turnId, messageId), sessionState));
                 }
                 resolve({messageId});
                 if (startedTurn?.adopted) {
@@ -6822,7 +6870,8 @@ export class CodexAcpServer {
         }
     }
 
-    async cancel(params: acp.CancelNotification): Promise<void> {
+    /** `stopCodexTurn` also ends a turn that Codex started on its own. v1 `session/cancel` only ends a prompt. */
+    async cancel(params: acp.CancelNotification, stopCodexTurn = this.protocolVersion === 2): Promise<void> {
         const child = this.subagentAssociations.get(params.sessionId);
         if (child && this.usesStandardSubagents()) {
             const router = this.sessions.get(child.rootSessionId)?.subagents;
@@ -6845,7 +6894,7 @@ export class CodexAcpServer {
         this.cancelQueuedV2Prompts(params.sessionId);
         AcpV2Connection.of(this.connection)?.cancelForegroundActions(params.sessionId);
         // After turnInterrupt(), Codex will send turn/completed, which naturally completes awaitTurnCompleted().
-        await this.interruptSessionTurn(sessionState, "Cancel", false);
+        await this.interruptSessionTurn(sessionState, "Cancel", false, stopCodexTurn);
     }
 }
 

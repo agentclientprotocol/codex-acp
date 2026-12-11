@@ -1186,17 +1186,21 @@ export class CodexAcpClient {
     }
 
     async closeSession(sessionId: string): Promise<void> {
-        const children = this.subagents.verifiedChildThreadIds(sessionId);
         // Unsubscribe only detaches. Codex can keep the runtime and its processes alive until a later unload.
-        for (const threadId of [...children, sessionId]) {
-            await this.stopBackgroundTerminals(threadId);
-        }
+        await this.stopBackgroundTerminals(sessionId);
         await this.codexClient.threadUnsubscribe({threadId: sessionId});
         this.codexClient.clearThreadHandlers(sessionId);
         this.subagents.clear(sessionId);
     }
 
-    private async stopBackgroundTerminals(threadId: string): Promise<void> {
+    /** Stops the background terminals of the session and of its subagents. */
+    async stopBackgroundTerminals(sessionId: string): Promise<void> {
+        for (const threadId of [...this.subagents.verifiedChildThreadIds(sessionId), sessionId]) {
+            await this.stopThreadBackgroundTerminals(threadId);
+        }
+    }
+
+    private async stopThreadBackgroundTerminals(threadId: string): Promise<void> {
         try {
             // Read all pages before removing processes so cleanup cannot disturb pagination.
             const terminals = [];
