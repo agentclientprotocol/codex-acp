@@ -4,8 +4,11 @@ import type * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type {ThreadItem} from '../../app-server/v2';
 import {
     agentMessageDelta,
+    codexResponse,
     connectSession,
+    createThread,
     createTurn,
+    cwd,
     dump,
     itemCompleted,
     itemStarted,
@@ -101,6 +104,25 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
             steers,
             notices: notices(client),
         })).toMatchFileSnapshot(`data/async-questions-v${protocolVersion}-answered.json`);
+    });
+
+    it('sends a form for a new async question after resuming a running turn', async () => {
+        const {client} = await connect(async () => ({action: "decline"}));
+        await askDuringTurn(client);
+        await vi.waitFor(() => expect(elicitationRequests(client)).toHaveLength(1));
+
+        client.setCodexResponse("thread/resume", async () => ({
+            ...(codexResponse("thread/resume") as Record<string, unknown>),
+            thread: {...createThread(), status: {type: "active", activeFlags: []}},
+        }));
+        await client.request("session/resume", {sessionId, cwd});
+        client.emit(itemCompleted({...questionItem, id: "question-after-resume"}));
+        await client.waitForNotifications();
+
+        await vi.waitFor(() => expect(elicitationRequests(client)).toHaveLength(2));
+        expect(elicitationRequests(client)[1]).toEqual(elicitationRequests(client)[0]);
+        client.emit(turnCompleted());
+        await client.waitForNotifications();
     });
 
     it.each([{action: "decline"}, {action: "cancel"}] as const)('sends the $action result to Codex before the turn completes', async response => {
