@@ -112,6 +112,22 @@ describe.each([1, 2] as const)("ACP v%s recorded child replay", version => {
         await expect(JSON.stringify(childUpdates(), null, 2)).toMatchFileSnapshot(`data/subagent-replay-v${version}-transcript.json`);
     });
 
+    it.each([undefined, "child-model"])("replays activity without reasoningEffort (model: %s)", async model => {
+        await connect();
+        const recorded = JSON.parse(JSON.stringify({...activity(), model, reasoningEffort: undefined}));
+        history(h, {
+            [sessionId]: {items: [recorded, message("parent", "Parent history")]},
+            [worker]: {items: [message("saved", "Saved child answer")]},
+        });
+        await load();
+        expect(text("Parent history")).toBe(true);
+        expect(text("Saved child answer")).toBe(true);
+        const configs = childUpdates().filter(entry => entry.update.sessionUpdate === "config_option_update");
+        expect(configs).toMatchObject(version === 1 && model
+            ? [{update: {configOptions: [{id: "model", currentValue: model}]}}]
+            : []);
+    });
+
     it("visits a conversation once even when both spawn formats and repeated assignments name it", async () => {
         await connect();
         const {reads} = history(h, {
