@@ -1707,7 +1707,7 @@ export class CodexAcpClient {
             summary: disableSummary ? "none" : "auto",
             effort: effort,
             model: modelId.model,
-            serviceTier: serviceTier,
+            ...(serviceTier !== null || this.codexClient.hasSentServiceTier(request.sessionId) ? {serviceTier} : {}),
             ...(clientUserMessageId !== undefined ? {clientUserMessageId} : {}),
         }, onTurnStarted, shouldCancel, stopSignal);
     }

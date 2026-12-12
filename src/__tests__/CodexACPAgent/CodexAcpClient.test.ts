@@ -1556,6 +1556,124 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             .toBe(true);
     });
 
+    it.each([
+        {fastModeEnabled: false, expectedServiceTier: undefined},
+        {fastModeEnabled: true, expectedServiceTier: "fast"},
+    ])('only includes serviceTier on the first turn when Fast mode is enabled ($fastModeEnabled)', async ({fastModeEnabled, expectedServiceTier}) => {
+        const mockFixture = createCodexMockTestFixture();
+        const codexAcpAgent = mockFixture.getCodexAcpAgent();
+        const codexAppServerClient = mockFixture.getCodexAppServerClient();
+
+        vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
+        const turnStartSpy = vi.spyOn(codexAppServerClient, "turnStart").mockResolvedValue({
+            turn: createTurn("turn-id", "inProgress"),
+        });
+        vi.spyOn(codexAppServerClient, "awaitTurnCompleted").mockResolvedValue({
+            threadId: "session-id",
+            turn: createTurn("turn-id", "completed"),
+        });
+        vi.spyOn(codexAcpAgent, "getSessionState").mockReturnValue(createTestSessionState({
+            sessionId: "session-id",
+            cwd: "/workspace",
+            speedTier: fastModeEnabled ? "fast" : null,
+            currentModelSpeedTiers: {fast: true, ultrafast: null},
+        }));
+
+        await codexAcpAgent.prompt({
+            sessionId: "session-id",
+            prompt: [{type: "text", text: "Hello"}],
+        });
+
+        expect(turnStartSpy).toHaveBeenCalledTimes(1);
+        const params = turnStartSpy.mock.calls[0]![0];
+        expect(Object.hasOwn(params, "serviceTier")).toBe(fastModeEnabled);
+        expect(params.serviceTier).toBe(expectedServiceTier);
+    });
+
+    describe('service tier history', () => {
+        function setupServiceTierFixture(fastModeEnabled: boolean) {
+            const {mockFixture, sessionState, turnStartSpy} = setupPromptFixture({
+                sessionId: "session-id",
+                currentModelId: "fast-model[medium]",
+                speedTier: fastModeEnabled ? "fast" : null,
+                currentModelSpeedTiers: {fast: true, ultrafast: null},
+            });
+            const appServer = mockFixture.getCodexAppServerClient();
+            turnStartSpy.mockRestore();
+            vi.spyOn(appServer, "listSkills").mockResolvedValue({data: []});
+            const sendRequest = appServer.connection.sendRequest.bind(appServer.connection);
+            vi.spyOn(appServer.connection, "sendRequest").mockImplementation((method, ...args) => method === "turn/start"
+                ? Promise.resolve({turn: createTurn("turn-id", "inProgress")})
+                : sendRequest(method, ...args));
+            return {mockFixture, sessionState, turnStartSpy: vi.spyOn(appServer, "turnStart")};
+        }
+
+        it.each([
+            {change: "Fast is turned off", fastModeEnabled: false, currentModelSupportsFast: true, model: "fast-model[medium]"},
+            {change: "the model loses Fast support", fastModeEnabled: true, currentModelSupportsFast: false, model: "slow-model[medium]"},
+        ])('clears serviceTier after $change', async ({fastModeEnabled, currentModelSupportsFast, model}) => {
+            const {mockFixture, sessionState, turnStartSpy} = setupServiceTierFixture(true);
+            const agent = mockFixture.getCodexAcpAgent();
+            const request: acp.PromptRequest = {
+                sessionId: "session-id",
+                prompt: [{type: "text", text: "Hello"}],
+            };
+
+            expect(await agent.prompt(request)).toMatchObject({stopReason: "end_turn"});
+            sessionState.speedTier = fastModeEnabled ? "fast" : null;
+            sessionState.currentModelSpeedTiers = {fast: currentModelSupportsFast, ultrafast: null};
+            sessionState.currentModelId = model;
+            expect(await agent.prompt(request)).toMatchObject({stopReason: "end_turn"});
+
+            expect(turnStartSpy).toHaveBeenCalledTimes(2);
+            expect(turnStartSpy.mock.calls[0]![0]).toHaveProperty("serviceTier", "fast");
+            expect(turnStartSpy.mock.calls[1]![0]).toHaveProperty("serviceTier", null);
+            expect(Object.hasOwn(turnStartSpy.mock.calls[1]![0], "serviceTier")).toBe(true);
+        });
+
+        it('omits serviceTier across turns when Fast was never on', async () => {
+            const {mockFixture, turnStartSpy} = setupServiceTierFixture(false);
+            const agent = mockFixture.getCodexAcpAgent();
+            const request: acp.PromptRequest = {
+                sessionId: "session-id",
+                prompt: [{type: "text", text: "Hello"}],
+            };
+
+            expect(await agent.prompt(request)).toMatchObject({stopReason: "end_turn"});
+            expect(await agent.prompt(request)).toMatchObject({stopReason: "end_turn"});
+
+            expect(turnStartSpy).toHaveBeenCalledTimes(2);
+            expect(Object.hasOwn(turnStartSpy.mock.calls[0]![0], "serviceTier")).toBe(false);
+            expect(Object.hasOwn(turnStartSpy.mock.calls[1]![0], "serviceTier")).toBe(false);
+        });
+
+        it.each(["another thread", "session close", "thread closed notification"])(
+            'does not carry serviceTier history over to %s', async (lifecycle) => {
+                const {mockFixture, sessionState, turnStartSpy} = setupServiceTierFixture(true);
+                const agent = mockFixture.getCodexAcpAgent();
+                const request: acp.PromptRequest = {
+                    sessionId: "session-id",
+                    prompt: [{type: "text", text: "Hello"}],
+                };
+                expect(await agent.prompt(request)).toMatchObject({stopReason: "end_turn"});
+                expect(turnStartSpy.mock.calls[0]![0]).toHaveProperty("serviceTier", "fast");
+
+                if (lifecycle === "session close") {
+                    await mockFixture.getCodexAcpClient().closeSession(request.sessionId);
+                } else if (lifecycle === "thread closed notification") {
+                    mockFixture.sendServerNotification({method: "thread/closed", params: {threadId: request.sessionId}});
+                } else {
+                    request.sessionId = sessionState.sessionId = "other-session-id";
+                }
+                sessionState.speedTier = null;
+                expect(await agent.prompt(request)).toMatchObject({stopReason: "end_turn"});
+
+                expect(turnStartSpy).toHaveBeenCalledTimes(2);
+                expect(Object.hasOwn(turnStartSpy.mock.calls[1]![0], "serviceTier")).toBe(false);
+            },
+        );
+    });
+
     it('applies ACP additional directories to turn skill discovery and sandbox policy', async () => {
         const mockFixture = createCodexMockTestFixture();
         const codexAcpAgent = mockFixture.getCodexAcpAgent();
