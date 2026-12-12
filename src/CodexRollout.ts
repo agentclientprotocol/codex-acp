@@ -4,6 +4,17 @@ import * as zlib from "node:zlib";
 
 export type CodexRollout = {file: FileHandle; compressed: boolean};
 
+/**
+ * zstd streams are only exposed by Node 22.15+/23.8+. Resolve the factory at call time so the adapter can start on
+ * older Node for uncompressed rollouts, and fail with an actionable message only when a compressed one is read.
+ */
+export function createZstdDecompress(): zlib.ZstdDecompress {
+    if (typeof zlib.createZstdDecompress !== "function") {
+        throw new Error("This rollout is zstd-compressed; reading it requires Node.js 22.15.0+ (or 23.8.0+)");
+    }
+    return zlib.createZstdDecompress();
+}
+
 export async function openRollout(path: string): Promise<CodexRollout> {
     const plain = path.replace(/\.zst$/, "");
     try {
@@ -19,6 +30,6 @@ export async function readRollout(
     range?: {start: number; end: number},
 ): Promise<void> {
     const input = file.createReadStream(range);
-    if (compressed) await pipeline(input, zlib.createZstdDecompress(), consume);
+    if (compressed) await pipeline(input, createZstdDecompress(), consume);
     else await consume(input);
 }
