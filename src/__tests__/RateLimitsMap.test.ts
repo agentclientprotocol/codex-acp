@@ -1,6 +1,6 @@
 import {describe, expect, it} from "vitest";
 import type {RateLimitSnapshot} from "../app-server/v2";
-import {createRateLimitsMap, mergeRateLimitSnapshot} from "../RateLimitsMap";
+import {createRateLimitsMap, formatRateLimitWindow, mergeRateLimitSnapshot} from "../RateLimitsMap";
 
 function snapshot(overrides: Partial<RateLimitSnapshot> = {}): RateLimitSnapshot {
     return {
@@ -19,6 +19,15 @@ function snapshot(overrides: Partial<RateLimitSnapshot> = {}): RateLimitSnapshot
 }
 
 describe("RateLimitsMap", () => {
+    it.each([
+        [null, null],
+        [0, null],
+        [90, {window: "PT90M", label: "90m limit"}],
+        [14 * 1440, {window: "P14D", label: "14d limit"}],
+    ] as const)("formats a %s-minute window without rounding", (minutes, expected) => {
+        expect(formatRateLimitWindow(minutes)).toEqual(expected);
+    });
+
     it("uses every bucket from the complete rate-limit response", () => {
         const codex = snapshot({limitId: "codex"});
         const fast = snapshot({limitId: "fast", limitName: "Fast"});

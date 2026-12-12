@@ -6,7 +6,7 @@ import {type CodexAcpClient, OPENAI_PROVIDER_ID} from "./CodexAcpClient";
 import type {CodexErrorInfo, GetAccountRateLimitsResponse, RateLimitSnapshot, RateLimitWindow} from "./app-server/v2";
 import {isRecord} from "./permissions/json";
 import {readableServiceErrorMessage} from "./ServiceErrorMessage";
-import {createRateLimitsMap, updateRateLimits, type RateLimitsMap} from "./RateLimitsMap";
+import {createRateLimitsMap, formatRateLimitWindow, updateRateLimits, type RateLimitsMap} from "./RateLimitsMap";
 
 type AccountLimits = Pick<RateLimitSnapshot, "credits" | "individualLimit" | "spendControlReached">;
 type Limits = AccountLimits & {rates: RateLimitsMap; ordinaryUsageAllowed: boolean | null};
@@ -49,18 +49,9 @@ function resetTime(seconds: number | null): string | undefined {
     return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
 }
 
-function duration(minutes: number | null): string | undefined {
-    if (minutes == null || minutes <= 0) return undefined;
-    if (minutes % 1440 === 0) return `P${minutes / 1440}D`;
-    if (minutes % 60 === 0) return `PT${minutes / 60}H`;
-    return `PT${minutes}M`;
-}
-
 function windowMeter(meterId: string, value: RateLimitWindow): QuotaMeter {
-    const meter: QuotaMeter = {meterId, usedPercent: value.usedPercent};
-    const window = duration(value.windowDurationMins);
+    const meter: QuotaMeter = {meterId, usedPercent: value.usedPercent, ...formatRateLimitWindow(value.windowDurationMins)};
     const resetsAt = resetTime(value.resetsAt);
-    if (window) meter.window = window;
     if (resetsAt) meter.resetsAt = resetsAt;
     if (value.usedPercent >= 100) meter.status = "exceeded";
     return meter;
