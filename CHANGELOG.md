@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.14.1](https://github.com/agentclientprotocol/codex-acp/compare/v2.14.0...v2.14.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* update codex to 0.177.1 ([#876](https://github.com/agentclientprotocol/codex-acp/issues/876)) ([17caeb5](https://github.com/agentclientprotocol/codex-acp/commit/17caeb5725aa9416840cc1c087bdf0b8b0b56bc5))
+* update codex to 0.177.3 ([ec0e60c](https://github.com/agentclientprotocol/codex-acp/commit/ec0e60cf4cddfb4aaa05fb640931862acd8aae87))
+
 ## [2.14.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.13.0...v2.14.0) (2026-12-11)
 
 
