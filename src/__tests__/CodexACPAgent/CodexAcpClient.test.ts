@@ -1480,7 +1480,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             _meta: {mcpStartupAwaitTimeoutMs: 5_000},
         })).rejects.toThrow("app-server exited");
 
-        expect(closeSpy).toHaveBeenCalledWith("new-id");
+        expect(closeSpy).toHaveBeenCalledWith("new-id", expect.objectContaining({acquireDescendantCloseFence: expect.any(Function)}));
         expect(() => codexAcpAgent.getSessionState("new-id")).toThrow();
     });
 

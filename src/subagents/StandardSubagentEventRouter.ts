@@ -828,6 +828,12 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         }
     }
 
+    cancelInteractionsExcept(threadIds: ReadonlySet<string>): void {
+        for (const child of this.children.values()) {
+            if (!threadIds.has(child.threadId)) this.cancelChildInteractions(child);
+        }
+    }
+
     private cancelChildInteractions(child: Child): void {
         if (child.turnId !== null) child.closedRequestTurns.add(child.turnId);
         child.requests.abort();
@@ -893,11 +899,12 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         child.foregroundTurnId = null;
         await this.publishCancellation(child);
     }
-    async finishOutstanding(state: SubagentState): Promise<void> {
+    async finishOutstanding(state: SubagentState, excludedThreadIds: ReadonlySet<string> = new Set()): Promise<void> {
         if (state !== "disconnected") return;
         this.retired = true;
-        this.cancelInteractions();
+        this.cancelInteractionsExcept(excludedThreadIds);
         for (const child of this.children.values()) {
+            if (excludedThreadIds.has(child.threadId)) continue;
             if (this.announced.has(child.threadId)) await this.unknown(child);
             else child.foreground.invalidate();
             child.turnId = null;
@@ -920,6 +927,7 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         return this.interruptionTree(this.rootSessionId, includeBackground).filter(child => child.live)
             .map(child => ({threadId: child.threadId, turnId: this.currentTurn(child)}));
     }
+    childThreadIds(): string[] { return [...this.children.values()].map(child => child.threadId); }
     setInteractionObserver(observer: (event: ServerNotification, sessionId: string) => Promise<void>): void { this.interactionObserver = observer; }
     isRetired(): boolean { return this.retired; }
     openToolCalls(threadId: string): CodexSessionToolCalls | undefined { return this.children.get(threadId)?.toolCalls; }
