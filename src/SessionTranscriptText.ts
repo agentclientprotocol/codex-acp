@@ -1,6 +1,5 @@
 import path from "node:path";
-import {createZstdDecompress} from "node:zlib";
-import {openRollout} from "./CodexRollout";
+import {createZstdDecompress, openRollout} from "./CodexRollout";
 import {renderAgentMessageText} from "./agent-message-text/AgentMessageText";
 import {recordOrNull} from "./permissions/json";
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
