@@ -44,6 +44,7 @@ import {DynamicToolReporter} from "./tool-calls/reporters/DynamicToolReporter";
 import {FileChangeReporter} from "./tool-calls/reporters/FileChangeReporter";
 import {AgentMessageTextStream, renderAgentMessageText} from "./agent-message-text/AgentMessageText";
 import {CodexItemStreamState} from "./CodexItemStreamState";
+import {clearedMessage, messageEndChunk, type MessageEnd, MessageEnds, type SentMessage} from "./MessageEnd";
 import {PLAIN_TOOL_CALL_ITEM_TYPES} from "./CodexSessionToolCalls";
 import {ImageGenerationReporter} from "./tool-calls/reporters/ImageGenerationReporter";
 import {ImageViewReporter} from "./tool-calls/reporters/ImageViewReporter";
@@ -251,6 +252,7 @@ export class CodexEventHandler {
     private readonly session: ACPSessionConnection;
     private readonly renderer: AcpToolCallRenderer;
     private readonly itemStreams = new CodexItemStreamState();
+    private readonly messageEnds = new MessageEnds();
     private readonly plans: CodexPlanStream;
     private disposed = false;
     private readonly turnDiffs = new Map<string, string>();
@@ -539,12 +541,26 @@ export class CodexEventHandler {
             return;
         }
         if (ignoredBySubagents) return;
+        const sessionId = this.subagents.notificationSessionId(notification);
+        // Before the update of the notification, such as the warning that Codex retries the request.
+        await this.publishMessageEnd(this.messageEnds.droppedBy(notification), "dropped", sessionId);
         if (updateEvent === undefined) updateEvent = await this.createUpdateEvent(notification);
         if (updateEvent) {
-            await this.publishUpdate(updateEvent, this.subagents.notificationSessionId(notification));
+            await this.publishUpdate(updateEvent, sessionId);
+            if (typeof threadId === "string") this.messageEnds.sent(threadId, updateEvent);
         }
+        await this.publishMessageEnd(this.messageEnds.completedBy(notification), "completed", sessionId);
         if (finishTerminal) {
-            await this.sessionState.asyncTasks.handleNotification(notification, this.subagents.notificationSessionId(notification));
+            await this.sessionState.asyncTasks.handleNotification(notification, sessionId);
+        }
+    }
+
+    private async publishMessageEnd(message: SentMessage | null, end: MessageEnd, sessionId: string): Promise<void> {
+        if (message === null) return;
+        if (this.session.protocolVersion === 2) {
+            if (end === "dropped") await this.publishUpdate(clearedMessage(message), sessionId);
+        } else if (this.sessionState.clientCapabilities.air.messageEnd) {
+            await this.publishUpdate(messageEndChunk(message, end), sessionId);
         }
     }
 
