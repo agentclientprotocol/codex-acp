@@ -76,6 +76,14 @@ describe("PromptTokenUsage", () => {
         expect(new PromptTokenUsage(count(1000)).usage()).toBeNull();
     });
 
+    it("distinguishes a reported zero from missing usage", () => {
+        const usage = new PromptTokenUsage(null);
+        usage.observeModelOutput();
+        usage.observe(count(0), count(0));
+
+        expect(usage.usage()).toEqual(count(0));
+    });
+
     it("sums the requests once the total went back, even after it passes the start again", () => {
         const usage = new PromptTokenUsage(count(1000));
 
