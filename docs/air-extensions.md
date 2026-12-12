@@ -63,7 +63,8 @@ Only these differences are allowed:
 - Bug fixes: a unique MCP startup tool call id, the result of a dynamic tool in `content`,
   no output after a tool call ended, a terminal status for a replayed image generation,
   the command as the title of a command approval, `<server>: <tool>` as the title of an MCP tool call,
-  and edited file paths in the tool call's standard `locations`.
+  edited file paths in the tool call's standard `locations`,
+  and the command that Codex runs in the `rawInput` of a command and of its approval.
 - Feature changes for every client: the `/mcp` command has a new description and an input hint.
   The adapter advertises [`auth.status`](auth-status.md) and sends `auth/status_update` alongside the legacy `_auth/status_update`.
   Session `configOptions` list model, reasoning effort, Fast mode, Ultrafast mode, permissions mode, and collaboration mode
@@ -365,7 +366,7 @@ The other clients get the same fields as before the AIR extensions.
 | Codex item | AIR | Other clients |
 | --- | --- | --- |
 | `commandExecution` with one `read`, `search`, or `listFiles` action | `kind` `read` or `search`, a title that names the path or the query, `locations`. No terminal. The whole output is `rawOutput` text at completion, from `aggregatedOutput`. No chunks. | The same start. The output follows [Zed conventions](#zed-conventions): chunks, or `content` text at completion. |
-| Any other `commandExecution` | `kind: execute`, `title` is the command, `rawInput = {command, cwd}`, a terminal. Output streams to `_meta.terminal_output_delta`. Stdin goes to `_meta.terminal_input`. The end sends `_meta.terminal_exit`. With `asyncTasks`, a command that keeps running gets `_meta.jetbrains.air.asyncTasks.backgrounded`. | The same start. Output and stdin follow [Zed conventions](#zed-conventions). The output goes only to the chunks. |
+| Any other `commandExecution` | `kind: execute`, `title` is the command without its shell wrapper, `rawInput = {command, cwd}` with the command that Codex runs, a terminal. Output streams to `_meta.terminal_output_delta`. Stdin goes to `_meta.terminal_input`. The end sends `_meta.terminal_exit`. With `asyncTasks`, a command that keeps running gets `_meta.jetbrains.air.asyncTasks.backgrounded`. | The same start. Output and stdin follow [Zed conventions](#zed-conventions). The output goes only to the chunks. |
 | `fileChange` | `kind: edit`, `title: "Editing files"`. With `diffPatch`, one `diff` block per changed file carries a Git patch. Without a patch, see [Fallback](#fallback): one block per hunk of an update, the whole text of an added or a deleted file. The block has `_meta.kind` `add`, `update`, or `delete`. | The same, without a patch. |
 | `mcpToolCall` | `kind: execute`, `title: "<server>: <tool>"`, `rawInput = {server, tool, arguments}`, `_meta.is_mcp_tool_call`. No `content`. `rawOutput = {result, error}` with the whole Codex result and error. AIR shows the text of `result` and `error.message`. No progress. | The same. The progress text goes to `_meta.mcp_output_delta`, trimmed. |
 | `dynamicToolCall` | `name`, `kind: execute`, `title` is the tool, `rawInput = {arguments}`. The content items go to `content`. | The same. |
@@ -555,6 +556,10 @@ The `toolCall` is an ACP `ToolCallUpdate`. The client merges it into the stored 
 
 - The request always carries `toolCallId`. Except for approvals of started MCP tool calls, it also carries `title` and `rawInput`.
 - `rawInput` holds the structured command, working directory, URL, or permission profile.
+  The command is the one that Codex sends for this approval, unchanged, with its shell wrapper. Only the title drops the wrapper.
+  For a command approval it is the tool call's `rawInput.command`.
+  A subcommand or stdin approval can name another command under the same `toolCallId`.
+  A read, search, or list tool call has no `rawInput`, and the request omits a `cwd` that Codex does not send.
 - `locations` holds the affected paths when Codex supplies them.
 - `content` holds details that do not fit a location, such as a network host, a filesystem glob, or a special Codex scope.
 - When the client already has the command or file-change tool call, the request omits `status` and `kind`.

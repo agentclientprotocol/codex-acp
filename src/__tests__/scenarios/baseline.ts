@@ -111,6 +111,12 @@ const FILE_CHANGE_PATHS: Record<string, string[]> = {
     "h-fc": ["/workspace/src/app.ts"],
 };
 
+/** The command that Codex ran, where the baseline sent the parsed action in `rawInput`, by scenario and tool call id. */
+const EXECUTED_COMMANDS: Record<string, Record<string, string>> = {
+    "command-output-stdin": {"cmd-1": "/bin/zsh -lc 'npm test'"},
+    "history-replay": {"h-cmd": "/bin/zsh -lc 'npm test'"},
+};
+
 /**
  * The bug fixes of the compatibility rule that change the messages of the scenarios:
  * - the MCP startup tool call id is unique, so it ends with a random id;
@@ -118,9 +124,11 @@ const FILE_CHANGE_PATHS: Record<string, string[]> = {
  * - a command approval keeps the command visible in the title.
  * - an MCP tool call shows its server and tool as `server: tool`.
  * - an edit reports the paths it changes in `locations`.
+ * - the `rawInput` of a command has the command that Codex runs.
  */
 function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMessage[] {
     const results = {...DYNAMIC_TOOL_RESULTS[scenario]};
+    const executed = EXECUTED_COMMANDS[scenario] ?? {};
     return messages.map(message => {
         if (scenario === "command-approval" && message.method === "session/request_permission") {
             const params = message.params as Json;
@@ -143,6 +151,9 @@ function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMe
             fixed["content"] = [{type: "content", content: {type: "text", text: result}}];
             delete results[toolCallId];
         }
+        const rawInput = update["rawInput"] as Json | undefined;
+        const command = executed[toolCallId];
+        if (command !== undefined && typeof rawInput?.["command"] === "string") fixed["rawInput"] = {...rawInput, command};
         return {...message, params: {...(message.params as Json), update: fixed}};
     });
 }
