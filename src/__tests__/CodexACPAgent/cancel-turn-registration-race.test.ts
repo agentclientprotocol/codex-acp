@@ -49,6 +49,16 @@ describe("session/cancel racing Codex's turn registration", () => {
         await turn.finish();
     });
 
+    it("reports cancellation when a failed completion races an accepted session/cancel", async () => {
+        const turn = await startPrompt();
+        const interrupt = vi.spyOn(turn.codexAcpClient, "turnInterrupt").mockResolvedValue(undefined);
+        await turn.codexAcpAgent.cancel({sessionId});
+        expect(interrupt).toHaveBeenCalledWith({threadId: sessionId, turnId});
+        await expect(turn.finish({status: "failed", error: {message: "Synthetic overload",
+            codexErrorInfo: "serverOverloaded", additionalDetails: null, misalignment: null}}))
+            .resolves.toMatchObject({stopReason: "cancelled"});
+    });
+
     it("retries a close interrupt the same way as a cancel", async () => {
         const turn = await startPrompt();
         const turnInterrupt = vi.spyOn(turn.codexAcpClient, "turnInterrupt")
@@ -76,7 +86,7 @@ describe("session/cancel racing Codex's turn registration", () => {
 async function startPrompt(): Promise<{
     codexAcpAgent: CodexAcpServer,
     codexAcpClient: CodexAcpClient,
-    finish: () => Promise<void>,
+    finish: (completion?: Pick<TurnCompletedNotification["turn"], "status" | "error">) => ReturnType<CodexAcpServer["prompt"]>,
 }> {
     const fixture: CodexMockTestFixture = createCodexMockTestFixture();
     const codexAcpAgent = fixture.getCodexAcpAgent();
@@ -123,12 +133,12 @@ async function startPrompt(): Promise<{
     return {
         codexAcpAgent,
         codexAcpClient,
-        finish: async () => {
+        finish: async (completion = {status: "interrupted", error: null}) => {
             completeTurn({
                 threadId: sessionId,
-                turn: {...inProgressTurn, status: "interrupted"},
+                turn: {...inProgressTurn, ...completion},
             });
-            await prompt;
+            return await prompt;
         },
     };
 }
