@@ -1426,7 +1426,7 @@ export class CodexAcpClient {
                 }),
                 ...(configured.length > 0 && {mcp_servers: {
                     ...(isJsonObject(localServers) ? localServers : {}),
-                    ...Object.fromEntries(configured.map(({name, config}) => [name, config])),
+                    ...Object.fromEntries(configured.map(({name, config}) => [name, {...mcpServerSettings(localServers, name), ...config}])),
                 }}),
             },
             skippedMcpServers,
@@ -1441,8 +1441,11 @@ export class CodexAcpClient {
         const layerMcpServers = configLayers.map(layer => {
             return isJsonObject(layer.config) ? layer.config["mcp_servers"] : undefined;
         });
-        const configuredMcpServers = [localServers, effectiveMcpServers, ...layerMcpServers].filter(isJsonObject);
-        return new Set(configuredMcpServers.flatMap(server => Object.keys(server)));
+        const localNames = isJsonObject(localServers)
+            ? Object.keys(localServers).filter(name => mcpServerSettings(localServers, name) === null)
+            : [];
+        const configuredMcpServers = [effectiveMcpServers, ...layerMcpServers].filter(isJsonObject);
+        return new Set([...localNames, ...configuredMcpServers.flatMap(server => Object.keys(server))]);
     }
 
     private async readWorkspaceConfig(projectPath: string, additionalDirectories: string[]) {
@@ -2197,6 +2200,16 @@ function arraysEqual(left: string[], right: string[]): boolean {
 
 function isJsonObject(value: JsonValue | undefined): value is JsonObject {
     return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * ACP has no field for per-server settings such as `tools.<name>.approval_mode`, so a CODEX_CONFIG entry without a
+ * transport holds them for the server a client hands over under that name. Returns null for any other entry.
+ */
+function mcpServerSettings(servers: JsonValue | undefined, name: string): JsonObject | null {
+    if (!isJsonObject(servers) || !Object.hasOwn(servers, name)) return null;
+    const entry = servers[name];
+    return isJsonObject(entry) && !("command" in entry) && !("url" in entry) ? entry : null;
 }
 
 function gatewayApiTypeFromConfig(gatewayConfig: GatewayConfig): acp.LlmProtocol {

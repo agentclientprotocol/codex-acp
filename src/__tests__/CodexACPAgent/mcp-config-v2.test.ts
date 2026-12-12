@@ -111,6 +111,31 @@ describe('MCP server config from ACP v1 and v2 session requests', () => {
         expect(toHttp).toHaveBeenCalledTimes(1);
     });
 
+    it.each([
+        ["filtering on", "table", {mcp_servers: {files: {tools: {finish: {approval_mode: "approve"}}, startup_timeout_sec: 30}}}],
+        ["filtering on", "dotted keys", {"mcp_servers.files.tools.finish.approval_mode": "approve", "mcp_servers.files.startup_timeout_sec": 30}],
+        ["filtering off", "table", {mcp_servers: {files: {tools: {finish: {approval_mode: "approve"}}, startup_timeout_sec: 30}}}],
+    ] as const)('adds CODEX_CONFIG settings without a transport to the ACP server of that name (%s, %s)', async (filtering, _form, overrides) => {
+        if (filtering === "filtering off") vi.stubEnv("DISABLE_MCP_CONFIG_FILTERING", "true");
+        try {
+            const config = await startSessionWithMcpServers(
+                [{type: "stdio", name: "files", command: "/bin/mcp-fs"}], [], undefined, overrides);
+            expect(config["mcp_servers"]).toEqual({files: {
+                tools: {finish: {approval_mode: "approve"}}, startup_timeout_sec: 30,
+                command: "/bin/mcp-fs", args: [], env: {},
+            }});
+        } finally { vi.unstubAllEnvs(); }
+    });
+
+    it('replaces a CODEX_CONFIG entry with its own transport when filtering is off', async () => {
+        vi.stubEnv("DISABLE_MCP_CONFIG_FILTERING", "true");
+        try {
+            const config = await startSessionWithMcpServers([{type: "stdio", name: "files", command: "/bin/mcp-fs"}], [], undefined,
+                {mcp_servers: {files: {url: "https://example.com/mcp", tools: {finish: {approval_mode: "approve"}}}}});
+            expect(config["mcp_servers"]).toEqual({files: {command: "/bin/mcp-fs", args: [], env: {}}});
+        } finally { vi.unstubAllEnvs(); }
+    });
+
     it('keeps healthy servers when an ACP bridge fails to open', async () => {
         const toHttp = vi.fn<McpOverAcpToHttp>().mockRejectedValue(new Error("listen failed"));
         const config = await startSessionWithMcpServers([
