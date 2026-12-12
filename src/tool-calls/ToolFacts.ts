@@ -80,7 +80,7 @@ export type CommandEnd = {
     exitCode: number | null;
     /** The command shows a terminal. */
     terminal: boolean;
-    /** Output or stdin chunks of the command came before the end. */
+    /** The output chunks before the end carried the whole output. */
     streamed: boolean;
 };
 

@@ -289,7 +289,8 @@ The adapter keeps these Zed conventions for every client:
 
 The terminal id is the tool call id.
 
-The output of a command goes to the client once. The chunk channel follows the declaration of the client:
+The output of a command goes to the client once, except that the final snapshot of a command whose chunks missed
+some of its output repeats what streamed (see below). The chunk channel follows the declaration of the client:
 
 - A client that declares `terminal_output_delta` gets the output chunks of every command in `_meta.terminal_output_delta`.
 - Otherwise, a client that declares `terminal_output` gets output chunks in `_meta.terminal_output = {terminal_id, data}`
@@ -302,7 +303,9 @@ The output of a command goes to the client once. The chunk channel follows the d
 A client that is not AIR gets the output of a command in one of two ways:
 
 - With a chunk channel, the output goes only to the chunks. Output that did not stream goes in one chunk at the end,
-  also for a replayed command. The text that was written to the stdin of a command goes to the chunks as `\n<stdin>\n`.
+  also for a replayed command. When the chunks did not carry the whole output, that chunk at the end is the whole output,
+  sent with `terminal_exit` as the final snapshot: Codex does not stream what a command writes before Codex starts
+  watching its output. The text that was written to the stdin of a command goes to the chunks as `\n<stdin>\n`.
 - Without a chunk channel, the whole output goes once to `content` as text at the end.
 - The end of a command without a terminal carries `rawOutput = {exit_code}`. A terminal command sends its exit in `terminal_exit`.
   No client gets `rawOutput.formatted_output`: Zed shows `rawOutput` only when `content` is empty, and the chunks or `content` hold the output already.

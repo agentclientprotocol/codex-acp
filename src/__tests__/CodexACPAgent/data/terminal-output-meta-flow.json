@@ -75,6 +75,10 @@
         "toolCallId": "command-terminal-output",
         "status": "completed",
         "_meta": {
+          "terminal_output": {
+            "data": "Applying migrations\n\nyes\nDone\n",
+            "terminal_id": "command-terminal-output"
+          },
           "terminal_exit": {
             "exit_code": 0,
             "signal": null,
