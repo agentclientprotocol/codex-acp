@@ -8,6 +8,16 @@ export type RateLimitEntry = {
 
 export type RateLimitsMap = Map<string, RateLimitEntry>;
 
+export function formatRateLimitWindow(minutes: number | null): {window: string; label: string} | null {
+    if (minutes == null || minutes <= 0) return null;
+    if (minutes % 1440 === 0) {
+        const days = minutes / 1440;
+        return {window: `P${days}D`, label: days === 7 ? "Weekly limit" : `${days}d limit`};
+    }
+    if (minutes % 60 === 0) return {window: `PT${minutes / 60}H`, label: `${minutes / 60}h limit`};
+    return {window: `PT${minutes}M`, label: `${minutes}m limit`};
+}
+
 /** A rolling update covers one bucket; the other buckets still apply. */
 export function updateRateLimits(rates: RateLimitsMap, update: RateLimitSnapshot): void {
     const limitId = rateLimitId(update);

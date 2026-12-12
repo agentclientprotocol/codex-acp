@@ -9,7 +9,7 @@ The adapter advertises `quota: {}` in v1 `agentCapabilities` and v2 `capabilitie
       "poolId": "codex",
       "label": "Codex",
       "meters": [
-        {"meterId": "primary", "usedPercent": 42, "window": "PT5H", "resetsAt": "2026-10-06T18:00:00Z"}
+        {"meterId": "primary", "label": "5h limit", "usedPercent": 42, "window": "PT5H", "resetsAt": "2026-10-06T18:00:00Z"}
       ]
     }
   ]
@@ -22,7 +22,7 @@ The connection can also receive `quota/status_update` with the same shape. Each 
 
 ## Pools and meters
 
-- Each Codex rate-limit bucket has a stable pool ID and up to two meters, `primary` and `secondary`. Each can report its used percentage, window length and reset time. The adapter reports the plan's availability when Codex supplies it.
+- Each Codex rate-limit bucket has a stable pool ID and up to two meters, `primary` and `secondary`. Each can report its used percentage, window length and reset time. A known window includes the same `label` shown by `/status`. Use `window` to identify the duration. For example, `primary` can be a weekly limit (`P7D`) on a plan with no five-hour window. The adapter reports the plan's availability when Codex supplies it.
 - The `credits` pool can report a `balance` in credits and a monthly `spend_cap` in the unit Codex supplies, including USD. Unlimited credit balances omit the balance meter. Unlimited caps omit the numeric limit. A rounded spending percentage alone does not establish that the cap blocks work.
 - The provider's unavailable measurements are omitted. The session's context-window usage and per-turn token counts have their own ACP updates.
 
