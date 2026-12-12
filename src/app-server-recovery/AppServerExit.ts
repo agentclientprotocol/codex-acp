@@ -9,8 +9,10 @@ export interface AppServerExit {
     pid: number | undefined;
     code: number | null;
     signal: NodeJS.Signals | null;
-    /** The spawn error, when the child never started (ENOENT, EACCES). */
+    /** Why a child could not be started or its exit could not be confirmed. */
     error?: string;
+    /** The adapter sent SIGKILL before observing a SIGKILL exit. */
+    sigkillSent?: true;
     /** The adapter stopped the child on purpose: shutdown or a provider restart. */
     intentional: boolean;
     at: number;
@@ -18,16 +20,17 @@ export interface AppServerExit {
     stderrTail: string;
 }
 
-/** `true` for an exit that the kernel's OOM killer causes: SIGKILL, or the shell form 128 + 9. */
-export function likelyOutOfMemory(exit: Pick<AppServerExit, "code" | "signal">): boolean {
-    return exit.signal === "SIGKILL" || exit.code === 137;
+/** SIGKILL or its shell code 137 may indicate an OOM kill outside an adapter escalation. */
+export function likelyOutOfMemory(exit: Pick<AppServerExit, "code" | "signal" | "sigkillSent">): boolean {
+    return !exit.sigkillSent && (exit.signal === "SIGKILL" || exit.code === 137);
 }
 
 /** "exited with code 1", "was killed by SIGKILL, which usually means it ran out of memory", ... */
-export function describeExit(exit: Pick<AppServerExit, "code" | "signal" | "error" | "pid">): string {
+export function describeExit(exit: Pick<AppServerExit, "code" | "signal" | "error" | "pid" | "sigkillSent">): string {
     if (exit.error !== undefined) {
         return exit.pid === undefined ? `could not be started (${exit.error})` : `stopped responding (${exit.error})`;
     }
+    if (exit.sigkillSent) return "was killed by SIGKILL during the adapter's stop escalation";
     const oom = likelyOutOfMemory(exit) ? ", which usually means it ran out of memory" : "";
     if (exit.signal !== null) return `was killed by ${exit.signal}${oom}`;
     return `exited with code ${exit.code ?? "unknown"}${oom}`;
