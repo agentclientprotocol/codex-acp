@@ -8,6 +8,15 @@ export type RateLimitEntry = {
 
 export type RateLimitsMap = Map<string, RateLimitEntry>;
 
+/** A rolling update covers one bucket; the other buckets still apply. */
+export function updateRateLimits(rates: RateLimitsMap, update: RateLimitSnapshot): void {
+    const limitId = rateLimitId(update);
+    const previous = rates.get(limitId);
+    const snapshot = previous ? mergeRateLimitSnapshot(previous.snapshot, update) : {...update, limitId};
+    snapshot.limitName ??= previous?.snapshot.limitName ?? null;
+    rates.set(limitId, {limitId, limitName: snapshot.limitName ?? limitId, snapshot});
+}
+
 function rateLimitId(snapshot: RateLimitSnapshot, fallback = "codex"): string {
     return snapshot.limitId ?? fallback;
 }

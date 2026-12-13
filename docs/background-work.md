@@ -1,24 +1,22 @@
 # Background work
 
-On ACP v2, each live `state_update` includes a `background` snapshot. It lists
-known detached work independently of the session's foreground state. `[]`
-means no known background work. During resume, `null` means the snapshot is
-being synchronized. The final resume snapshot follows current announcements
-for the listed entities and, if requested, follows `replay_complete`.
+On ACP v2, every live `state_update` includes a `background` snapshot. An
+empty list means nothing is running independently. The adapter sends `null`
+while synchronizing a resume or when it cannot tell which terminals are
+detached. It sends the verified list when available. The final resume snapshot
+follows any requested `replay_complete` and the announcements for listed items.
 
-The adapter reports standard [child sessions](subagent-sessions.md) after
-their parent releases them. A later Codex wait on a child makes it foreground
-for as long as the parent waits. Children use their own `state_update` and
-the immediate parent's `subagent_update`; a nested child's work is not listed
-again at the root.
+An active [child session](subagent-sessions.md) appears in its immediate parent's
+list once the parent releases it. An explicit Codex wait removes the child for
+the duration of the wait. The child's `state_update` and the parent's
+`subagent_update` report its progress.
 
-A shell process that outlives its Codex turn is listed by the existing display
-`terminalId`, not by a process handle or a duplicate tool call. Codex's process
-inventory also contains processes still serving foreground calls, so the
-adapter uses the turn boundary to confirm detachment. It rechecks the list
-while it has live terminals. A missing process gets an exit with an unknown
-status if Codex didn't report the exit. List errors don't turn running
-processes into exits.
+Codex's process inventory includes foreground commands. When the tools in a
+model step return, Codex sends a token-usage update. The adapter checks which
+commands survived and lists each by its existing display `terminalId`. A turn-end
+check catches missed launches. If a listed process disappears before Codex reports
+its exit, the adapter reports an unknown exit status. Codex reports a later
+`write_stdin` wait when it returns, so the terminal can stay listed through that wait.
 
 `session/cancel` leaves listed work and its pending approvals running.
 `session/close` stops the session's work, including background terminals and

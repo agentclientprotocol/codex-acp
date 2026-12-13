@@ -2,6 +2,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import type * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import * as path from 'node:path';
 import type {FileUpdateChange, ThreadItem} from '../../app-server/v2';
+import {DIFF_PATCH_MAX_BYTES} from '../../GitPatch';
 import {
     connectSession,
     dump,
@@ -38,11 +39,11 @@ function fileChangeItem(id: string, changes: FileUpdateChange[]): ThreadItem {
 }
 
 /** Runs one turn with a single file change and returns the tool call updates the client received. */
-async function runFileChange(item: ThreadItem, protocolVersion: 1 | 2 = 2): Promise<unknown[]> {
+async function runFileChange(item: ThreadItem, protocolVersion: 1 | 2 = 2, includeStart = true): Promise<unknown[]> {
     const client = await connectSession(protocolVersion);
     try {
         const {response} = await startTurn(client, protocolVersion);
-        client.emit(itemStarted(item));
+        if (includeStart) client.emit(itemStarted(item));
         client.emit(itemCompleted({...item, status: "completed"} as ThreadItem));
         client.emit(turnCompleted());
         await response;
@@ -151,6 +152,20 @@ describe('file change diffs over ACP v2', () => {
             diff: "not a diff",
         }]));
 
+        expect(diffs(updates)).toEqual([]);
+    });
+
+    it.each([true, false])('reports both paths of an oversized rename (start received: %s)', async includeStart => {
+        const source = file("old.txt");
+        const target = file("new-folder/large.txt");
+        const updates = await runFileChange(fileChangeItem("oversized", [{
+            path: source,
+            kind: {type: "update", move_path: target},
+            diff: `@@ -1 +1 @@\n-old\n+${"x".repeat(DIFF_PATCH_MAX_BYTES)}\n`,
+        }]), 2, includeStart);
+
+        expect(updates[0]).toMatchObject({kind: "edit", locations: [{path: source}, {path: target}]});
+        expect(updates.at(-1)).toMatchObject({status: "completed"});
         expect(diffs(updates)).toEqual([]);
     });
 

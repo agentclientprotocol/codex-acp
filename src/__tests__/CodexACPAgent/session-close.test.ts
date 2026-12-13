@@ -418,7 +418,7 @@ describe("ACP session close", () => {
         const codexAcpClient = fixture.getCodexAcpClient();
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
         vi.spyOn(codexAcpClient, "resumeSession").mockImplementation(async (_request, onSubscribed) => {
-            onSubscribed?.();
+            onSubscribed?.({type: "idle"});
             throw new Error("model list failed");
         });
         const closeSessionSpy = vi.spyOn(codexAcpClient, "closeSession").mockResolvedValue();
@@ -438,7 +438,7 @@ describe("ACP session close", () => {
         const codexAcpClient = fixture.getCodexAcpClient();
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
         vi.spyOn(codexAcpClient, "resumeSession").mockImplementation(async (_request, onSubscribed) => {
-            onSubscribed?.();
+            onSubscribed?.({type: "idle"});
             return createSessionMetadata();
         });
         vi.spyOn(codexAcpClient, "getAccount").mockRejectedValue(new Error("account read failed"));
@@ -564,6 +564,7 @@ function createTurnStartResponse(turnId: string): TurnStartResponse {
         turn: {
             id: turnId,
             items: [],
+            clientTurnId: null,
             rootTurnId: null,
             itemsView: "notLoaded",
             status: "inProgress",
@@ -579,6 +580,7 @@ function createCompletedTurn(turnId: string): TurnStartResponse["turn"] {
     return {
         id: turnId,
         items: [],
+        clientTurnId: null,
         rootTurnId: null,
         itemsView: "notLoaded",
         status: "completed",

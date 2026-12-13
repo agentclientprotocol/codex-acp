@@ -583,6 +583,7 @@ function createTurn(status: Turn["status"]): Turn {
     return {
         id: turnId,
         items: [],
+        clientTurnId: null,
         rootTurnId: null,
         itemsView: "full",
         status,

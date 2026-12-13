@@ -65,6 +65,20 @@
       },
       {
         "sessionUpdate": {
+          "cursorId": "after:turn-1",
+          "capabilities": {
+            "fork": {}
+          },
+          "anchor": {
+            "messageId": "<messageId>",
+            "position": "after",
+            "type": "user_message"
+          },
+          "sessionUpdate": "cursor_update"
+        }
+      },
+      {
+        "sessionUpdate": {
           "error": {
             "code": -32603,
             "message": "Codex turn failed."
@@ -160,6 +174,20 @@
       },
       {
         "codexNotification": "turn/completed"
+      },
+      {
+        "sessionUpdate": {
+          "cursorId": "after:turn-2",
+          "capabilities": {
+            "fork": {}
+          },
+          "anchor": {
+            "messageId": "<messageId>",
+            "position": "after",
+            "type": "user_message"
+          },
+          "sessionUpdate": "cursor_update"
+        }
       },
       {
         "sessionUpdate": {

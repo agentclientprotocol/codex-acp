@@ -19,6 +19,11 @@
               "kind": "delete"
             }
           }
+        ],
+        "locations": [
+          {
+            "path": "/test/project/RawDeleteFile.kt"
+          }
         ]
       }
     }

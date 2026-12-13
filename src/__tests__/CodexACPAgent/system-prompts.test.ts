@@ -1,6 +1,6 @@
 import {afterEach, describe, expect, it, vi} from "vitest";
 import {
-    codexResponse, connectSession, createThread, createTurn, cwd, sessionId, settle,
+    codexResponse, connectSession, createThread, createTurn, cwd, sessionId, settle, stateUpdates,
     type PromptSession,
     createReplacementCodexAcpClient,
 } from "./v2-prompt-harness";
@@ -77,6 +77,7 @@ describe.each([1, 2] as const)("client system prompts over ACP v%s", (version) =
         expect(calls.map(call => call.method)).toEqual(["thread/read", "thread/unsubscribe", "thread/resume"]);
         expect(calls.at(-1)?.params.developerInstructions).toBe("AIR instructions\n\nNew");
         expect(client.agent.getSessionState(sessionId).instructions?.text).toBe("New");
+        if (version === 2) expect(stateUpdates(client.transcript).at(-1)).toEqual({state: "idle"});
         expect(client.turnInterruptCalls()).toEqual([]);
     });
 

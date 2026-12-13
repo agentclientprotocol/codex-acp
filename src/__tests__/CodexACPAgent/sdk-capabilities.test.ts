@@ -3,15 +3,24 @@ import {createRequire} from "node:module";
 import {Ajv2020} from "ajv/dist/2020.js";
 import {codexResponse, connectSession, createThread, cwd, sessionId} from "./v2-prompt-harness";
 
-it.each([false, true])("v2 delete succeeds when the session is already gone (sessionIndex: %s)", async indexed => {
-    const missing = vi.fn(async () => { throw new Error("thread not found: gone"); });
+it.each([
+    {client: "plain", capabilities: {}, method: "thread/delete"},
+    {client: "AIR with sessionIndex", capabilities: {_meta: {jetbrains: {air: {version: 1, capabilities: ["sessionIndex"]}}}}, method: "thread/delete"},
+    {client: "legacy AIR", capabilities: {_meta: {jetbrains: {air: {version: 1}}}}, method: "thread/archive"},
+])("v2 delete for $client uses $method and only tolerates missing sessions", async ({capabilities, method}) => {
+    const remove = vi.fn()
+        .mockRejectedValueOnce(new Error("thread not found: gone"))
+        .mockRejectedValueOnce(new Error("storage unavailable"));
     const h = await connectSession(2, {
-        clientCapabilities: indexed ? {_meta: {jetbrains: {air: {version: 1, capabilities: ["sessionIndex"]}}}} : {},
-        codexResponses: {[indexed ? "thread/delete" : "thread/archive"]: missing},
+        clientCapabilities: capabilities,
+        codexResponses: {[method]: remove},
     });
     try {
         await expect(h.request("session/delete", {sessionId: "gone"})).resolves.toEqual({});
-        expect(missing).toHaveBeenCalledOnce();
+        await expect(h.request("session/delete", {sessionId: "stored"})).rejects.toMatchObject({
+            code: -32603, data: {details: "storage unavailable"},
+        });
+        expect(remove).toHaveBeenCalledTimes(2);
     } finally { h.connection.close(); }
 });
 

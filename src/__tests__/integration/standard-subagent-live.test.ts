@@ -113,6 +113,12 @@ describeIntegration("integration: live standard subagents", () => {
             const childId = updates.find(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "subagent_update")!.update.sessionId;
             if (ending === "exchange") {
                 await vi.waitFor(() => expect(updates.some(entry => entry.update.title === "Wait for agent activity"), stderr).toBe(true));
+                if (version === 2) {
+                    const states = updates.filter(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "state_update");
+                    expect(states).toContainEqual({sessionId, update: {sessionUpdate: "state_update", state: "running",
+                        background: [{type: "subagent", sessionId: childId}]}});
+                    expect(states.at(-1)?.update).toMatchObject({state: "running", background: []});
+                }
                 releaseChild();
                 await prompt;
                 await vi.waitFor(() => expect(updates.some(entry => entry.sessionId === sessionId
@@ -190,6 +196,12 @@ describeIntegration("integration: live standard subagents", () => {
                 await vi.waitFor(() => expect(updates.some(entry => entry.sessionId === childId && (version === 2
                     ? entry.update.sessionUpdate === "terminal_update" && typeof entry.update.command === "string"
                     : entry.update._meta?.terminal_info)), stderr).toBe(true), {timeout: 15_000});
+                if (version === 2) {
+                    // This command is still waiting on the release file inside its initial tool call.
+                    await request("session/resume", {sessionId, cwd});
+                    const latest = updates.filter(entry => entry.sessionId === childId && entry.update.sessionUpdate === "state_update").at(-1);
+                    expect(latest?.update).toMatchObject({state: "running", background: []});
+                }
                 await request("session/prompt", {sessionId, prompt: [{type: "text", text: "Continue independently"}]});
                 const terminalStart = updates.length;
                 writeFileSync(join(cwd, "release-child"), "");
@@ -210,7 +222,7 @@ describeIntegration("integration: live standard subagents", () => {
                     state(entry)?.state === "idle" && state(entry)?.stopReason === "cancelled"), stderr).toBe(true), {timeout: 15_000});
                 await request("session/prompt", {sessionId, prompt: [{type: "text", text: "Continue independently"}]});
             } else if (ending === "cancel" && version === 2) {
-                // The parent's final turn released the child. Parent cancel must not interrupt it.
+                // The child is still independent after its parent finishes the turn.
                 await vi.waitFor(() => expect(updates.some(entry => entry.sessionId === sessionId
                     && entry.update.sessionUpdate === "state_update" && entry.update.state === "idle"
                     && entry.update.background?.some((item: {type: string; sessionId?: string}) =>

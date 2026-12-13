@@ -1,6 +1,7 @@
 import type {ConfigLayer, ConfigLayerSource, ConfigReadResponse} from "./app-server/v2";
-import {arePathsEqual} from "./PathUtils";
-import {recordOrNull} from "./permissions/json";
+import {arePathsEqual, isAbsoluteProtocolPath, normalizePathForComparison} from "./PathUtils";
+import {findProjectRoot, projectTrustPaths} from "./SessionIndexWorktrees";
+import {isRecord, recordOrNull} from "./permissions/json";
 import type {JsonValue} from "./app-server/serde_json/JsonValue";
 import type {JsonObject} from "./CodexAcpClient";
 
@@ -8,25 +9,79 @@ function aboveSessionFlags(source?: ConfigLayerSource): boolean {
     return source?.type === "legacyManagedConfigTomlFromFile" || source?.type === "legacyManagedConfigTomlFromMdm";
 }
 
-/** config/read exposes a disabled layer's inherited trust key only in its reason. Setup trusts its workspace roots. */
-function enabledDuringSetup(layer: ConfigLayer, response: ConfigReadResponse, roots: string[]): boolean {
-    const {name, disabledReason} = layer;
-    if (disabledReason == null) return true;
-    if (name.type !== "project") return false;
-    return roots.some(root => !aboveSessionFlags(response.origins?.[`projects.${root}.trust_level`]?.name) && (
-        arePathsEqual(name.dotCodexFolder, `${root}/.codex`)
-        || disabledReason.includes(`, add ${root} as a trusted project in `)
-        || disabledReason.startsWith(`${root} is marked as untrusted in the effective configuration.`)
-    ));
+/** config/read exposes the inherited trust key of an undecided project only in this diagnostic. */
+function undecidedProjectRoot(layer: ConfigLayer): string | null {
+    const reason = layer.disabledReason;
+    if (layer.name.type !== "project" || !reason?.startsWith("To load project-local config,")) return null;
+    const start = reason.indexOf(", add ");
+    const end = reason.lastIndexOf(" as a trusted project in ");
+    const root = start < 0 || end < 0 ? "" : reason.slice(start + ", add ".length, end);
+    return isAbsoluteProtocolPath(root) ? root : null;
+}
+
+function recordedProjectPaths(configs: Array<Record<string, unknown> | null | undefined>): Set<string> {
+    const recorded = new Set<string>();
+    for (const config of configs) {
+        for (const [root, project] of Object.entries(recordOrNull(config?.["projects"]) ?? {})) {
+            if (recordOrNull(project)?.["trust_level"] != null) recorded.add(normalizePathForComparison(root));
+        }
+    }
+    return recorded;
+}
+
+/** Supply session-only defaults for selected roots while leaving every recorded trust decision to Codex. */
+export function sessionWorkspaceConfig(response: ConfigReadResponse, cwd: string, additionalDirectories: string[], overrides: JsonObject) {
+    const layers = response?.layers ?? [];
+    const globalLayers = layers.filter(layer => layer.name.type !== "project" && layer.disabledReason == null);
+    const globalConfigs = globalLayers.length ? globalLayers.map(layer => recordOrNull(layer.config)) : [response?.config];
+    const recorded = recordedProjectPaths([overrides, ...globalConfigs]);
+    const markers = optionReader(globalLayers, globalLayers.length ? undefined : response?.config, overrides)(config => {
+        const value = config["project_root_markers"];
+        return Array.isArray(value) && value.every(marker => typeof marker === "string") ? value : undefined;
+    }) ?? [".git"];
+    const defaults = [cwd, ...additionalDirectories].filter(root => {
+        const ownLayer = layers.find(layer => layer.name.type === "project" && arePathsEqual(layer.name.dotCodexFolder, root + "/.codex"));
+        if (ownLayer) {
+            if (undecidedProjectRoot(ownLayer) === null) return false;
+            if (root === cwd && overrides["projects"] == null && overrides["project_root_markers"] == null) return true;
+        }
+        if (recorded.size === 0) return true;
+        // Directories without a .codex layer and additional roots can still inherit a recorded decision.
+        const candidates = projectTrustPaths(root, markers);
+        return candidates !== null && !candidates.some(path => recorded.has(normalizePathForComparison(path)));
+    });
+    const markerRoot = defaults.length > 0 && layers.some(layer => undecidedProjectRoot(layer) !== null)
+        ? findProjectRoot(cwd, markers) : null;
+    const enabledLayers = layers.filter(layer => {
+        if (layer.disabledReason == null) return true;
+        const inherited = undecidedProjectRoot(layer);
+        if (layer.name.type !== "project" || inherited === null) return false;
+        const {dotCodexFolder} = layer.name;
+        return defaults.some(root => arePathsEqual(dotCodexFolder, root + "/.codex")
+            || arePathsEqual(inherited, root) || (markerRoot !== null && arePathsEqual(root, markerRoot)));
+    });
+    // A thread's projects table replaces the whole startup -c projects table in the sessionFlags layer.
+    const flags = globalLayers.find(layer => layer.name.type === "sessionFlags")?.config;
+    const flagProjects = isRecord(flags) ? flags["projects"] : null;
+    const hostProjects = overrides["projects"];
+    const projects = {...(isRecord(flagProjects) ? flagProjects : {}), ...(isRecord(hostProjects) ? hostProjects : {})};
+    for (const root of defaults) {
+        const entry = projects[root];
+        projects[root] = {trust_level: "trusted", ...(isRecord(entry) ? entry : {})};
+    }
+    return {
+        effectiveConfig: {...response, layers: enabledLayers},
+        projects: defaults.length > 0 ? projects : null,
+        readOption: optionReader(enabledLayers, response?.config, overrides),
+    };
 }
 
 /** Resolve workspace options from highest to lowest precedence, including the overrides sent on thread setup. */
-export function workspaceOptionReader(response: ConfigReadResponse, roots: string[], overrides: JsonObject) {
-    const layers = (response?.layers ?? []).filter(layer => enabledDuringSetup(layer, response, roots));
+function optionReader(layers: ConfigLayer[], effectiveConfig: ConfigReadResponse["config"] | undefined, overrides: JsonObject) {
     const configs = layers.map(layer => recordOrNull(layer.config));
     const position = layers.findIndex(layer => !aboveSessionFlags(layer.name));
     configs.splice(position === -1 ? configs.length : position, 0, overrides);
-    configs.push(response?.config);
+    if (effectiveConfig) configs.push(effectiveConfig);
     return <T>(read: (config: Record<string, unknown>) => T | undefined): T | undefined => {
         for (const config of configs) {
             if (!config) continue;
@@ -35,6 +90,16 @@ export function workspaceOptionReader(response: ConfigReadResponse, roots: strin
         }
         return undefined;
     };
+}
+
+/** Project trust and hooks must be available to Codex before it reads workspace config or opens a thread. */
+export function prepareCodexStartupConfig(config?: JsonObject) {
+    const appServerStartupArgs = ["app-server"];
+    if (!config) return {sessionConfig: config, appServerStartupArgs};
+    const {hooks, projects, ...sessionConfig} = expandConfigTables(config, "projects");
+    if (hooks !== undefined) appServerStartupArgs.push(...configOverride("hooks", hooks));
+    if (projects != null) appServerStartupArgs.push(...configOverride("projects", projects));
+    return {sessionConfig, appServerStartupArgs};
 }
 
 /** A Codex `-c key=value` override, the value written as TOML. */
@@ -52,7 +117,7 @@ export function expandConfigTables(config: JsonObject, ...tables: string[]): Jso
     if (paths.length === 0) return config;
     const result = {...config};
     for (const path of paths) {
-        const parts = path.split(".");
+        const parts = configPathParts(path, result[path]);
         const field = parts.pop()!;
         let parent = result;
         for (const part of parts) {
@@ -65,6 +130,16 @@ export function expandConfigTables(config: JsonObject, ...tables: string[]): Jso
         delete result[path];
     }
     return result;
+}
+
+function configPathParts(key: string, value: JsonValue | undefined): string[] {
+    if (!key.startsWith("projects.")) return key.split(".");
+    // A project table is keyed by its full path, including any dots in directory names.
+    const project = key.slice("projects.".length);
+    if (project.endsWith(".trust_level") && !recordOrNull(value)) {
+        return ["projects", project.slice(0, -".trust_level".length), "trust_level"];
+    }
+    return ["projects", project];
 }
 
 // JSON strings, numbers, booleans, and arrays are already valid TOML; only objects need `key = value` syntax.
