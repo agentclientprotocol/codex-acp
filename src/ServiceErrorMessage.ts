@@ -1,3 +1,6 @@
+import {RequestError} from "@agentclientprotocol/sdk/unstable";
+import {ResponseError} from "vscode-jsonrpc";
+import {CODEX_PROCESS_EXITED_ERROR_CODE} from "./app-server-recovery/AppServerExit";
 import {isWorkspaceRoutingUnavailableMessage} from "./CodexThreadErrors";
 
 const SERVICE_ERROR_TYPES = new Set([
@@ -27,6 +30,18 @@ function workspaceRoutingUnavailableMessage(text: string): string {
     return "Codex can't reach chatgpt.com to look up your ChatGPT workspace. "
         + "Check your network connection and any proxy, VPN, or firewall that blocks chatgpt.com, then try again. "
         + `(${text})`;
+}
+
+/**
+ * The text a client may see for a failed prompt: the message of an ACP or app-server error.
+ * Opaque request data, process diagnostics and other errors are not user-facing failure details.
+ * Pass it through {@link readableServiceErrorMessage} before showing it.
+ */
+export function userFacingFailureMessage(error: unknown): string {
+    if (error instanceof RequestError || error instanceof ResponseError) {
+        return error.code === CODEX_PROCESS_EXITED_ERROR_CODE ? "Connection to Codex was lost." : error.message;
+    }
+    return "Codex encountered an internal error.";
 }
 
 /**

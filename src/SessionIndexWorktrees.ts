@@ -12,6 +12,9 @@
 import fs from "node:fs";
 import path from "node:path";
 
+const DOT_GIT = ".git";
+const GITDIR_PREFIX = "gitdir:";
+
 interface RepositoryIdentity {
     /** The canonical shared Git directory of the repository and its worktrees. */
     commonDir: string;
@@ -98,7 +101,7 @@ function repositoryIdentity(cwd: string): RepositoryIdentity | null {
     const canonicalCwd = canonicalize(cwd);
     if (canonicalCwd === null || !isDirectory(canonicalCwd)) return null;
 
-    const repoRoot = findGitRepoRoot(canonicalCwd);
+    const repoRoot = findProjectRoot(canonicalCwd);
     if (repoRoot === null) return null;
     const checkoutRoot = canonicalize(repoRoot);
     if (checkoutRoot === null || !isWithin(canonicalCwd, checkoutRoot)) return null;
@@ -145,24 +148,56 @@ function primaryCheckoutRoot(commonDir: string): string | null {
     return primaryRoot;
 }
 
-/** The nearest ancestor of `dir` with a `.git` file, or a `.git` directory that has a `HEAD`. */
-function findGitRepoRoot(dir: string): string | null {
+/** Codex uses the closest project marker. A .git directory must contain HEAD. */
+export function findProjectRoot(dir: string, markers: readonly string[] = [DOT_GIT]): string | null {
+    if (!markers.length || !path.isAbsolute(dir)) return null;
     let current = dir;
     for (;;) {
-        const dotGit = path.join(current, ".git");
-        if (fs.existsSync(dotGit) && (!isDirectory(dotGit) || fs.existsSync(path.join(dotGit, "HEAD")))) {
-            return current;
-        }
+        if (markers.some(marker => {
+            const entry = path.join(current, marker);
+            return fs.existsSync(entry) && (marker !== DOT_GIT || !isDirectory(entry) || fs.existsSync(path.join(entry, "HEAD")));
+        })) return current;
         const parent = path.dirname(current);
         if (parent === current) return null;
         current = parent;
     }
 }
 
+/** Candidate keys to leave to Codex if they have a saved decision, including path aliases. */
+export function projectTrustPaths(cwd: string, markers: readonly string[]): string[] | null {
+    if (!path.isAbsolute(cwd)) return null;
+    const candidates = new Set<string>();
+    for (const dir of canonicalCwds(cwd)) {
+        candidates.add(dir);
+        const gitRoot = findProjectRoot(dir);
+        const projectRoot = markers.length === 1 && markers[0] === DOT_GIT ? gitRoot : findProjectRoot(dir, markers);
+        if (projectRoot) candidates.add(projectRoot);
+        if (!gitRoot) continue;
+        const gitEntry = path.join(gitRoot, DOT_GIT);
+        if (isDirectory(gitEntry)) {
+            candidates.add(gitRoot);
+        } else {
+            const gitDir = gitPathInFile(gitEntry, gitRoot, GITDIR_PREFIX, 64 * 1024);
+            const canonical = gitDir && canonicalize(gitDir);
+            if (!gitDir || !canonical) return null;
+            // Codex can inherit trust from <main>/.git/worktrees/<name>. It retains the original path spelling.
+            if (path.basename(path.dirname(canonical)) === "worktrees") {
+                candidates.add(path.resolve(gitDir, "../../.."));
+            }
+        }
+    }
+    return [...candidates].flatMap(canonicalCwds);
+}
+
 /** Reads a one-line Git path file, as `.git`, `commondir` or `gitdir`, and resolves it against `relativeTo`. */
 function readGitPath(file: string, relativeTo: string, prefix: string): string | null {
+    const resolved = gitPathInFile(file, relativeTo, prefix);
+    return resolved === null ? null : canonicalize(resolved);
+}
+
+function gitPathInFile(file: string, relativeTo: string, prefix: string, maxBytes = Infinity): string | null {
     const stats = lstat(file);
-    if (stats === null || !stats.isFile()) return null;
+    if (stats === null || !stats.isFile() || stats.size > maxBytes) return null;
     let contents: string;
     try {
         contents = fs.readFileSync(file, "utf8").trim();
@@ -172,7 +207,7 @@ function readGitPath(file: string, relativeTo: string, prefix: string): string |
     if (!contents.startsWith(prefix)) return null;
     const value = contents.slice(prefix.length).trim();
     if (value.length === 0 || value.includes("\n") || value.includes("\r")) return null;
-    return canonicalize(path.resolve(relativeTo, value));
+    return path.resolve(relativeTo, value);
 }
 
 function canonicalize(value: string): string | null {
@@ -275,8 +310,6 @@ export class CodexWorktreeMarks {
     }
 }
 
-const DOT_GIT = ".git";
-const GITDIR_PREFIX = "gitdir:";
 const MAX_GIT_FILE_BYTES = 4096;
 
 /** `cwd` normalized, without resolving links, when it is absolute; `null` otherwise. Java's `Path.normalize`. */

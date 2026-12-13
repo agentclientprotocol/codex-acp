@@ -68,6 +68,20 @@
   },
   {
     "sessionUpdate": {
+      "cursorId": "after:turn-1",
+      "capabilities": {
+        "fork": {}
+      },
+      "anchor": {
+        "messageId": "<messageId>",
+        "position": "after",
+        "type": "user_message"
+      },
+      "sessionUpdate": "cursor_update"
+    }
+  },
+  {
+    "sessionUpdate": {
       "stopReason": "end_turn",
       "background": [],
       "_meta": {

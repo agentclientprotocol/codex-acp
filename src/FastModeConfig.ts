@@ -1,26 +1,62 @@
 import type {SessionConfigOption} from "@agentclientprotocol/sdk/unstable";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
-import type {ServiceTier} from "./app-server/ServiceTier";
-import type {Model} from "./app-server/v2";
+import type {Model, ModelServiceTier} from "./app-server/v2";
 
 export const FAST_MODE_CONFIG_ID = "fast-mode";
+export const ULTRAFAST_MODE_CONFIG_ID = "ultrafast-mode";
 export const FAST_MODE_CATEGORY = "speed";
 export const FAST_MODE_ON = "on";
 export const FAST_MODE_OFF = "off";
 
 const FAST_MODE_DESCRIPTION = "1.5x speed, increased usage";
+const ULTRAFAST_MODE_DESCRIPTION = "The fastest available responses for latency-sensitive work.";
 
-export function modelSupportsFast(model: Model | undefined): boolean {
-    return model?.additionalSpeedTiers?.includes("fast") ?? false;
+/** The speed a session selected. Null means the default speed. */
+export type SpeedTier = "fast" | "ultrafast";
+
+/** The speeds the current model offers. */
+export type ModelSpeedTiers = {
+    fast: boolean;
+    /** The catalog entry, which describes the tier. */
+    ultrafast: ModelServiceTier | null;
+};
+
+export function modelSpeedTiers(model: Model | undefined): ModelSpeedTiers {
+    // Codex lists Fast as the "priority" tier. Older catalogs list it only in `additionalSpeedTiers`.
+    const fast = model?.serviceTiers?.some(tier => tier.id === "priority" || tier.id === "fast")
+        || (model?.additionalSpeedTiers?.includes("fast") ?? false);
+    return {fast, ultrafast: model?.serviceTiers?.find(tier => tier.id === "ultrafast") ?? null};
 }
 
-export function serviceTierEnablesFast(serviceTier: string | null | undefined): boolean {
-    // Codex returns the canonical "priority" tier even when configured with "fast".
-    return serviceTier === "fast" || serviceTier === "priority";
+export function speedTierFromServiceTier(serviceTier: string | null | undefined): SpeedTier | null {
+    switch (serviceTier) {
+        // Codex returns the canonical "priority" tier even when configured with "fast".
+        case "fast":
+        case "priority":
+            return "fast";
+        case "ultrafast":
+            return "ultrafast";
+        default:
+            return null;
+    }
 }
 
-export function resolveFastServiceTier(fastModeEnabled: boolean, currentModelSupportsFast: boolean): ServiceTier | null {
-    return fastModeEnabled && currentModelSupportsFast ? "fast" : null;
+/** The tier to send with a turn. Null resets the thread to the default speed. */
+export function resolveServiceTier(speedTier: SpeedTier | null, supported: ModelSpeedTiers): SpeedTier | null {
+    switch (speedTier) {
+        case "fast":
+            return supported.fast ? "fast" : null;
+        case "ultrafast":
+            return supported.ultrafast ? "ultrafast" : null;
+        case null:
+            return null;
+    }
+}
+
+/** Turning a speed on replaces the other one. Turning it off only clears that speed. */
+export function changeSpeedTier(current: SpeedTier | null, tier: SpeedTier, enabled: boolean): SpeedTier | null {
+    if (enabled) return tier;
+    return current === tier ? null : current;
 }
 
 export function clientSupportsBooleanConfigOptions(clientCapabilities?: acp.ClientCapabilities | null): boolean {
@@ -28,24 +64,43 @@ export function clientSupportsBooleanConfigOptions(clientCapabilities?: acp.Clie
 }
 
 export function createFastModeConfigOption(fastModeEnabled: boolean, useBooleanConfigOption = false): SessionConfigOption {
+    return createSpeedConfigOption(FAST_MODE_CONFIG_ID, "Fast mode", FAST_MODE_DESCRIPTION, fastModeEnabled, useBooleanConfigOption);
+}
+
+export function createUltrafastModeConfigOption(
+    enabled: boolean,
+    tier: ModelServiceTier,
+    useBooleanConfigOption = false,
+): SessionConfigOption {
+    const description = tier.description || ULTRAFAST_MODE_DESCRIPTION;
+    return createSpeedConfigOption(ULTRAFAST_MODE_CONFIG_ID, "Ultrafast mode", description, enabled, useBooleanConfigOption);
+}
+
+function createSpeedConfigOption(
+    id: string,
+    name: string,
+    description: string,
+    enabled: boolean,
+    useBooleanConfigOption: boolean,
+): SessionConfigOption {
     if (useBooleanConfigOption) {
         return {
-            id: FAST_MODE_CONFIG_ID,
-            name: "Fast mode",
-            description: FAST_MODE_DESCRIPTION,
+            id,
+            name,
+            description,
             category: FAST_MODE_CATEGORY,
             type: "boolean",
-            currentValue: fastModeEnabled,
+            currentValue: enabled,
         };
     }
 
     return {
-        id: FAST_MODE_CONFIG_ID,
-        name: "Fast mode",
-        description: FAST_MODE_DESCRIPTION,
+        id,
+        name,
+        description,
         category: FAST_MODE_CATEGORY,
         type: "select",
-        currentValue: fastModeEnabled ? FAST_MODE_ON : FAST_MODE_OFF,
+        currentValue: enabled ? FAST_MODE_ON : FAST_MODE_OFF,
         options: [
             {
                 value: FAST_MODE_OFF,
@@ -55,7 +110,7 @@ export function createFastModeConfigOption(fastModeEnabled: boolean, useBooleanC
             {
                 value: FAST_MODE_ON,
                 name: "On",
-                description: FAST_MODE_DESCRIPTION,
+                description,
             },
         ],
     };

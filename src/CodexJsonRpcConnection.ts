@@ -1,11 +1,14 @@
 import * as rpc from "vscode-jsonrpc/node";
 import type {Message} from "vscode-jsonrpc/node";
 import type {MessageConnection} from "vscode-jsonrpc/node";
-import type {ChildProcessWithoutNullStreams} from "node:child_process";
+import {spawn, type ChildProcessWithoutNullStreams} from "node:child_process";
+import {createRequire} from "node:module";
+import crossSpawn from "cross-spawn";
 
-import {spawnCodex} from "./CodexCli";
 import {createJSONRPCReader, createJSONRPCWriter} from "./StdUtils";
 import {logger} from "./Logger";
+
+const require = createRequire(import.meta.url);
 
 export interface CodexConnection {
     readonly connection: MessageConnection
@@ -34,9 +37,7 @@ export function startCodexConnection(
     appServerStartupArgs: string[] = ["app-server"],
     options: StartCodexConnectionOptions = {},
 ): CodexConnection {
-    const spawnEnv = env ?? process.env;
-
-    const codex = spawnCodex(codexPath, appServerStartupArgs, {env: spawnEnv}) as ChildProcessWithoutNullStreams;
+    const codex = spawnCodexProcess(codexPath, appServerStartupArgs, env ?? process.env);
 
     attachLogs(codex);
     // A write to a process that is dying fails with EPIPE. Without a listener that error would end the adapter.
@@ -65,6 +66,22 @@ export function startCodexConnection(
     }
 
     return {connection: connection, process: codex, drained};
+}
+
+/** Runs the Codex binary at `codexPath` with `args`, else the bundled `@openai/codex`. */
+export function spawnCodexProcess(
+    codexPath: string | undefined,
+    args: string[],
+    env: NodeJS.ProcessEnv,
+): ChildProcessWithoutNullStreams {
+    if (codexPath) {
+        // cross-spawn runs `.cmd` shims through cmd.exe with correct escaping for the TOML hook override.
+        return process.platform === "win32"
+            ? crossSpawn(codexPath, args, {env}) as ChildProcessWithoutNullStreams
+            : spawn(codexPath, args, {env});
+    }
+    const bundledCodexPath = require.resolve("@openai/codex/bin/codex.js");
+    return spawn(process.execPath, [bundledCodexPath, ...args], {env});
 }
 
 /**

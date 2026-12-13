@@ -8,17 +8,23 @@ import type {ThreadItem} from "./app-server/v2";
  * Session cursors (the unstable session cursors RFD): the positions of a session that a method
  * can act at.
  *
- * The adapter announces one kind: the position before the first user message of a turn, with the
- * `fork` capability. Codex cuts whole turns, so the position is a turn boundary, and a steer (a
- * user message inside a turn) has none. The first turn of a session has no cursor either:
- * nothing is before it.
+ * The adapter announces two kinds, both with the `fork` capability. Codex cuts whole turns, so
+ * each position is a turn boundary:
+ *
+ * - The position before the first user message of a turn. A steer (a user message inside a turn)
+ *   has none. The first turn of a session has none either: nothing is before it.
+ * - The end of the session, when a prompt or a turn that Codex started ends and at the end of a
+ *   replay (see {@link endCursorUpdate}). A fork at it keeps the session up to the turn that
+ *   ended, whatever ran since.
  *
  * The `cursorId` is derived from the turn id, which Codex stores. So it is the same live, in
  * every replay and after a restart, and the adapter keeps no cursors of its own.
  */
 
-/** What the cursor ids start with. The rest is the id of the turn that the cursor lies before. */
+/** What the id of a cursor before a turn starts with. The rest is the id of that turn. */
 const BEFORE_TURN = "before:";
+/** What the id of an end cursor starts with. The rest is the id of the turn that the cursor lies after. */
+const AFTER_TURN = "after:";
 
 export type CursorUpdate = Extract<UpdateSessionEvent, {sessionUpdate: "cursor_update"}>;
 
@@ -58,6 +64,19 @@ export function forkCursorUpdate(turnId: string, anchor: CursorAnchor): CursorUp
     return {
         sessionUpdate: "cursor_update",
         cursorId: cursorIdForTurn(turnId),
+        capabilities: {fork: {}},
+        anchor,
+    };
+}
+
+/**
+ * The cursor after the turn `turnId`, which was the end of the session when the adapter announced
+ * it. `anchor` places it after the last entity that the client holds.
+ */
+export function endCursorUpdate(turnId: string, anchor: CursorAnchor): CursorUpdate {
+    return {
+        sessionUpdate: "cursor_update",
+        cursorId: `${AFTER_TURN}${turnId}`,
         capabilities: {fork: {}},
         anchor,
     };
@@ -183,6 +202,11 @@ export class ReplayCursors {
         this.turnId = turnId;
     }
 
+    /** The turn of the last entry that {@link observe} got, or `null` for an empty history. */
+    get lastTurnId(): string | null {
+        return this.turnId;
+    }
+
     /**
      * The cursor update to send after the replayed `updates` of `item`, or `null` if `item` has none.
      * A first user message that the client does not see (hidden, or shown as something else) has none.
@@ -245,6 +269,32 @@ export async function resolveCursorTurn(
             }
             return {turnId, previousTurnId: previous.id};
         }
+    }
+    throw RequestError.invalidParams({cursorId}, `Cursor ${cursorId} is not in session ${threadId}. Use a cursorId from a cursor_update of the session`);
+}
+
+/**
+ * The last turn that a fork at `cursorId` keeps, in the thread `threadId`: the turn of an end
+ * cursor, or the turn before the one of a cursor before a turn (see {@link resolveCursorTurn}).
+ * Throws invalid params, saying what to do, for an id that is no cursor of the thread.
+ */
+export async function resolveForkTurn(
+    cursorId: string,
+    threadId: string,
+    codexClient: Pick<CodexAppServerClient, "threadTurnPages">,
+    historyUpdates: (item: ThreadItem) => Promise<UpdateSessionEvent[]>,
+): Promise<string> {
+    if (!cursorId.startsWith(AFTER_TURN)) {
+        return (await resolveCursorTurn(cursorId, threadId, codexClient, historyUpdates)).previousTurnId;
+    }
+    const turnId = cursorId.slice(AFTER_TURN.length);
+    for await (const page of codexClient.threadTurnPages({threadId, limit: 100, sortDirection: "asc", itemsView: "notLoaded"})) {
+        const turn = page.find(candidate => candidate.id === turnId);
+        if (turn === undefined) continue;
+        if (turn.status === "inProgress") {
+            throw RequestError.invalidParams({cursorId}, `The turn of cursor ${cursorId} is still running. Cancel it or wait until it ends`);
+        }
+        return turnId;
     }
     throw RequestError.invalidParams({cursorId}, `Cursor ${cursorId} is not in session ${threadId}. Use a cursorId from a cursor_update of the session`);
 }

@@ -3,8 +3,6 @@ import * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
 import {appendFileSync, mkdirSync, mkdtempSync} from "node:fs";
-import {createServer} from "node:http";
-import type {AddressInfo} from "node:net";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {Readable, Writable} from "node:stream";
@@ -18,6 +16,7 @@ import {CodexAppServerClient} from "../../CodexAppServerClient";
 import {startCodexConnection} from "../../CodexJsonRpcConnection";
 import {removeDirectoryWithRetry, writeCodexHomeConfig} from "../acp-test-utils";
 import {describeIntegration, INTEGRATION_MODEL_ID} from "./integration-fixture";
+import {startHttpMcpServer} from "../mock-http-mcp-server";
 import {functionCallResponse, startMockResponsesServer, textResponse} from "./mock-responses-server";
 
 async function connectClient(
@@ -51,26 +50,6 @@ const progress = {progressToken: "missing-tool", progress: 1};
 const error = {code: -32000, message: "Unknown tool", data: null};
 const cache = {ttlMs: 0, cacheScope: "private"};
 
-/** An HTTP server that only speaks the initialize-based protocol. */
-async function legacyHttpServer() {
-    const methods: string[] = [];
-    const server = createServer(async (req, res) => {
-        if (req.method !== "POST") { res.writeHead(405).end(); return; }
-        const chunks = [];
-        for await (const chunk of req) chunks.push(chunk);
-        const {id, method} = JSON.parse(Buffer.concat(chunks).toString());
-        methods.push(method);
-        if (id == null) { res.writeHead(202).end(); return; }
-        const outcome = method === "initialize" ? {result: {
-            protocolVersion: "2025-06-18", serverInfo: {name: "legacy", version: "1"}, capabilities: {tools: {}},
-        }} : method === "tools/list" ? {result: {tools: []}} : {error: {code: -32601, message: "Method not found"}};
-        res.writeHead(200, {"content-type": "application/json"}).end(JSON.stringify({jsonrpc: "2.0", id, ...outcome}));
-    });
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    return {server, methods, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`};
-}
-
 async function serve(request: acp.McpOperationContext): Promise<acp.McpOutcome> {
     switch (request.method) {
         case "server/discover":
@@ -92,7 +71,7 @@ async function serve(request: acp.McpOperationContext): Promise<acp.McpOutcome> 
 }
 
 /** Inspect the HTTP stream directly: the app-server tool-call response contains only its final result. */
-async function expectProgressAndError(http: acp.McpServerHttp) {
+async function callMissingTool(http: acp.McpServerHttp) {
     const response = await fetch(http.url, {
         method: "POST",
         signal: AbortSignal.timeout(5000),
@@ -104,12 +83,11 @@ async function expectProgressAndError(http: acp.McpServerHttp) {
         body: JSON.stringify({jsonrpc: "2.0", id: 7, method: "tools/call",
             params: acp.withMcpRequestMeta({name: "missing", _meta: {progressToken: progress.progressToken}})}),
     });
-    expect(response.headers.get("content-type")).toContain("text/event-stream");
+    const type = response.headers.get("content-type");
+    if (type?.includes("application/json")) return [await response.json()];
+    expect(type).toContain("text/event-stream");
     const data = (await response.text()).split("\n").filter(line => line.startsWith("data:"));
-    expect(data.map(line => JSON.parse(line.slice(5)))).toEqual([
-        {jsonrpc: "2.0", method: "notifications/progress", params: progress},
-        {jsonrpc: "2.0", id: 7, error},
-    ]);
+    return data.map(line => JSON.parse(line.slice(5)));
 }
 
 // Drive the bundled Codex MCP client directly; no model, API key, or external MCP server.
@@ -122,7 +100,7 @@ describeIntegration("integration: MCP-over-ACP", () => {
             "model_providers.offline.base_url": "http://127.0.0.1:1/v1",
             "model_providers.offline.wire_api": "responses",
         });
-        const legacy = await legacyHttpServer();
+        const legacy = await startHttpMcpServer();
         const overrides = {mcp_servers: {legacy_stdio: {
             command: process.execPath, args: [fileURLToPath(import.meta.resolve("mcp-hello-world/build/stdio.js"))],
         }}};
@@ -140,16 +118,34 @@ describeIntegration("integration: MCP-over-ACP", () => {
             });
             return new CodexAcpServer(connection, client);
         });
-        const routed = router.connect(acp.ndJsonStream(outgoing.writable, incoming.readable));
+        const outerErrors: number[] = [];
+        const routed = router.connect(acp.ndJsonStream(outgoing.writable, observed(incoming.readable, message => {
+            if (message.error) outerErrors.push(message.error.code);
+        })));
         const stream = acp.ndJsonStream(incoming.writable, outgoing.readable);
         const provider = new acp.McpOverAcpProvider();
         const requests: acp.McpOperationContext[] = [];
         try {
+            if (version === 1) {
+                // Retry at v1 on the same stream after the agent selects v2.
+                const writer = stream.writable.getWriter();
+                const reader = stream.readable.getReader();
+                try {
+                    await writer.write({jsonrpc: "2.0", id: "negotiate", method: "initialize", params: {
+                        protocolVersion: 3, info: {name: "test", version: "1"},
+                    }});
+                    expect((await reader.read()).value).toMatchObject({id: "negotiate", result: {protocolVersion: 2}});
+                } finally {
+                    reader.releaseLock();
+                    writer.releaseLock();
+                }
+            }
             const {agent, closeSession} = await connectClient(version, stream, provider);
-            const {declaration} = provider.registerServer(agent, {name: "client tools", handler: request => {
+            const registration = provider.registerServer(agent, {name: "client tools", handler: request => {
                 requests.push(request);
                 return serve(request);
             }});
+            const {declaration} = registration;
             const session = await agent.buildSession(cwd)
                 .withMcpServer(declaration)
                 .withMcpServer({type: "http", name: "legacy_http", url: legacy.url, headers: []})
@@ -176,7 +172,14 @@ describeIntegration("integration: MCP-over-ACP", () => {
 
             await closeSession(session.sessionId);
             expect((await fetch(endpoint.url)).status).toBe(401);
-            await expectProgressAndError(endpoint); // The registration belongs to the connection, not the session.
+            expect(await callMissingTool(endpoint)).toEqual([
+                {jsonrpc: "2.0", method: "notifications/progress", params: progress},
+                {jsonrpc: "2.0", id: 7, error},
+            ]);
+            expect(outerErrors).toEqual([]);
+            await registration.dispose();
+            expect(await callMissingTool(endpoint)).toMatchObject([{id: 7, error: {code: -33001}}]);
+            expect(outerErrors).toEqual([-32002]);
         } finally {
             await incoming.writable.close();
             await routed.closed;

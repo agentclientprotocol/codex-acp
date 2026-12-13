@@ -77,7 +77,7 @@ describe("standard ACP v2 terminal failures", () => {
         await settle();
 
         const idle = lastIdle(client);
-        expect(idle).toMatchObject({state: "idle", stopReason: "error", error: {code: -32603, message: "Try again later."}});
+        expect(idle).toMatchObject({state: "idle", stopReason: "error", error: {code: -32003, message: "Try again later."}});
         expect(JSON.stringify(idle)).not.toContain("private diagnostics");
         if (air) expect(idle._meta).toHaveProperty("jetbrains.air.sessionFailure.severity", "error");
         else expect(idle._meta).not.toHaveProperty("jetbrains");
