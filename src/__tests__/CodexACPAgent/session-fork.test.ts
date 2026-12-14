@@ -12,7 +12,7 @@ describe("ACP session fork", () => {
         vi.spyOn(client, "readAuthRequirement").mockResolvedValue({required: false, account: null});
         vi.spyOn(client, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
         vi.spyOn(client, "listSkills").mockResolvedValue({data: []});
-        const forkSpy = vi.spyOn(client, "forkSession").mockResolvedValue({
+        vi.spyOn(client, "forkSession").mockResolvedValue({
             sessionId: "fork-id",
             currentModelId: "gpt-5[medium]",
             models: [model],
@@ -38,11 +38,6 @@ describe("ACP session fork", () => {
             },
             {method: "notify", args: ["auth/status_update", {state: "not_required"}]},
         ]);
-        expect(forkSpy.mock.calls[0]![0]).toEqual({
-            sessionId: "source-id",
-            cwd: "/workspace",
-            mcpServers: [],
-        });
         // Regression pin: v1 must keep sending `modes` (v2 drops it via `forkSessionV2`).
         expect(response.modes).toBeDefined();
     });

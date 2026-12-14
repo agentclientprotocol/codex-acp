@@ -743,7 +743,7 @@ export class CodexAcpClient {
                     settings: {
                         collaborationMode: response.collaborationMode?.mode ?? this.getCollaborationMode(response.thread.id),
                         currentServiceTier: response.serviceTier ?? null,
-                        ...AgentMode.threadPermissions(response, response.sandbox),
+                        ...AgentMode.threadPermissions(response),
                     },
                     itemsBackwardsCursor: response.itemsBackwardsCursor ?? null,
                 },
@@ -772,12 +772,12 @@ export class CodexAcpClient {
         }
     }
 
-    async resumeSession(
+    private async restoreSession(
         request: WithAcpMcpServers<acp.ResumeSessionRequest>,
         onSubscribed?: (status: Thread["status"]) => void,
         previousInstructions?: SessionInstructions,
         live?: LiveSessionOptions,
-    ): Promise<SessionMetadata> {
+    ) {
         const instructions = await this.resolveSessionInstructions(request, previousInstructions);
         const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
         await this.refreshSkills(request.cwd, additionalDirectories);
@@ -794,17 +794,16 @@ export class CodexAcpClient {
             ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
         }, request, previousInstructions);
         onSubscribed?.(response.thread.status);
-        const codexModels = await this.fetchAvailableModels();
-        const currentModelId = this.createModelId(codexModels, response.model, response.reasoningEffort).toString();
-        const sessionTitle = normalizeSessionTitle(response.thread.name);
+        const settings = response.rollout?.settings ?? this.liveThreadOptions(response.thread.id, live) ?? {
+            collaborationMode: "default",
+            currentServiceTier: null,
+            activePermissionProfileId: defaultPermissionProfileId ?? null,
+        };
         return {
+            response,
             sessionId: request.sessionId,
-            currentModelId: currentModelId,
-            models: codexModels,
-            ...this.resumedSessionOptions(response, defaultPermissionProfileId, live),
+            ...settings,
             threadStatus: response.thread.status,
-            sessionTitle,
-            sessionPreviewTitle: sessionTitle === null ? normalizeSessionTitle(listedSessionTitle(response.thread)) : null,
             rewindable: isRewindableThread(response.thread),
             rolloutPath: response.thread.path,
             modelProvider: response.modelProvider,
@@ -812,7 +811,25 @@ export class CodexAcpClient {
             skippedMcpServers,
             ...(instructions ? {instructions} : {}),
             ...permissionProfileMetadata,
-        }
+        };
+    }
+
+    async resumeSession(
+        request: WithAcpMcpServers<acp.ResumeSessionRequest>,
+        onSubscribed?: (status: Thread["status"]) => void,
+        previousInstructions?: SessionInstructions,
+        live?: LiveSessionOptions,
+    ): Promise<SessionMetadata> {
+        const {response, ...metadata} = await this.restoreSession(request, onSubscribed, previousInstructions, live);
+        const models = await this.fetchAvailableModels();
+        const sessionTitle = normalizeSessionTitle(response.thread.name);
+        return {
+            ...metadata,
+            models,
+            currentModelId: this.createModelId(models, response.model, response.reasoningEffort).toString(),
+            sessionTitle,
+            sessionPreviewTitle: sessionTitle === null ? normalizeSessionTitle(listedSessionTitle(response.thread)) : null,
+        };
     }
 
     async forkSession(
@@ -849,56 +866,25 @@ export class CodexAcpClient {
         previousInstructions?: SessionInstructions,
         live?: LiveSessionOptions,
     ): Promise<SessionMetadataWithThread> {
-        const instructions = await this.resolveSessionInstructions(request, previousInstructions);
-        const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
-        await this.refreshSkills(request.cwd, additionalDirectories);
-
-        const {config, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata} =
-            await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
-        const response = await this.resumeThreadWithInstructions({
-            excludeTurns: true,
-            config,
-            cwd: request.cwd,
-            runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],
-            modelProvider: await this.getResumeModelProvider(),
-            threadId: request.sessionId,
-            ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
-        }, request, previousInstructions);
-        onSubscribed?.(response.thread.status);
+        const {response, ...metadata} = await this.restoreSession(request, onSubscribed, previousInstructions, live);
         // Resume cursors bound durable history; later turns arrive through live events.
         // A null paginated cursor means there was no durable history at resume time.
-        let thread: Thread = {...response.thread, turns: []};
+        const {rollout} = response;
+        let {thread} = response;
         let history: AsyncIterable<ThreadItemEntry[]> = noItems();
-        if (response.rollout && response.thread.historyMode === "paginated") {
-            if (response.rollout.itemsBackwardsCursor !== null) {
-                history = this.codexClient.threadItemEntryPages(
-                    response.thread.id,
-                    {lastItemCursor: response.rollout.itemsBackwardsCursor},
-                );
-            }
-        } else if (response.rollout) {
-            // A legacy store reads the whole history in one request.
-            const legacy = (await this.codexClient.threadReadWithHistory(response.thread.id)).thread;
-            thread = {...legacy, turns: []};
-            history = legacyHistoryEntries(legacy.turns);
+        if (rollout && thread.historyMode !== "paginated") {
+            thread = (await this.codexClient.threadReadWithHistory(thread.id)).thread;
+            history = legacyHistoryEntries(thread.turns);
+        } else if (rollout?.itemsBackwardsCursor != null) {
+            history = this.codexClient.threadItemEntryPages(thread.id, {lastItemCursor: rollout.itemsBackwardsCursor});
         }
-        const codexModels = await this.fetchAvailableModels();
-        const currentModelId = this.createModelId(codexModels, response.model, response.reasoningEffort).toString();
+        const models = await this.fetchAvailableModels();
         return {
-            sessionId: request.sessionId,
-            currentModelId: currentModelId,
-            models: codexModels,
-            ...this.resumedSessionOptions(response, defaultPermissionProfileId, live),
-            modelProvider: response.modelProvider,
-            thread,
-            rewindable: isRewindableThread(response.thread),
-            rolloutPath: response.thread.path,
-            threadStatus: response.thread.status,
+            ...metadata,
+            models,
+            currentModelId: this.createModelId(models, response.model, response.reasoningEffort).toString(),
+            thread: {...thread, turns: []},
             history,
-            additionalDirectories,
-            skippedMcpServers,
-            ...(instructions ? {instructions} : {}),
-            ...permissionProfileMetadata,
         };
     }
 
@@ -1013,20 +999,8 @@ export class CodexAcpClient {
         return settings ? {
             collaborationMode: settings.collaborationMode.mode,
             currentServiceTier: settings.serviceTier,
-            ...AgentMode.threadPermissions(settings, settings.sandboxPolicy),
+            ...AgentMode.threadPermissions(settings),
         } : fallback;
-    }
-
-    private resumedSessionOptions(
-        response: ResumedThread,
-        defaultPermissionProfileId: string | null | undefined,
-        live?: LiveSessionOptions,
-    ): LiveSessionOptions {
-        return response.rollout?.settings ?? this.liveThreadOptions(response.thread.id, live) ?? {
-            collaborationMode: "default",
-            currentServiceTier: null,
-            activePermissionProfileId: defaultPermissionProfileId ?? null,
-        };
     }
 
     /** Reads the same workspace defaults and catalog as setup, without opening a thread. */

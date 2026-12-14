@@ -20,6 +20,7 @@ function checkpoint(owner: string | null, mode: string, profile: string | null, 
             ...(owner !== null && {thread_id: owner}),
             thread_settings: {
                 collaboration_mode: {mode},
+                approvals_reviewer: "user",
                 permission_profile: {type: "disabled"},
                 active_permission_profile: profile === null ? null : {id: profile},
                 ...(tier !== null && {service_tier: tier}),
@@ -105,23 +106,23 @@ describe("stored session options", () => {
     });
 
     it("retains the owned checkpoint when a fork references another thread's settings", async () => {
-        const owned = checkpoint(id, "plan", ":workspace", "priority");
-        Object.assign(owned.payload.thread_settings, {approvals_reviewer: "user"});
         expect(await read([
-            owned,
+            checkpoint(id, "plan", ":workspace", "priority"),
             checkpoint("other", "default", "other-profile", null),
             context("default", null),
         ])).toMatchObject({
             collaborationMode: "plan", permissionProfileId: ":workspace", serviceTier: "priority",
-            restoredPermissions: {approvalsReviewer: "user"},
+            restoredPermissions: {userReview: true},
         });
     });
 
-    it("recognizes legacy read-only restrictions but not unattributed write grants", async () => {
+    it.each([
+        ["read-only", {sandbox: "readOnly", userReview: false}],
+        ["workspace-write", undefined],
+    ] as const)("only retains read restrictions from an unattributed %s turn", async (type, expected) => {
         const legacy = context("default", null);
-        const record = (type: string) => ({...legacy, payload: {...legacy.payload, sandbox_policy: {type}}});
-        expect(await read([record("read-only")])).toMatchObject({restoredPermissions: {sandbox: "readOnly"}});
-        expect(await read([record("workspace-write")])).toEqual({collaborationMode: "default"});
+        const saved = await read([{...legacy, payload: {...legacy.payload, sandbox_policy: {type}}}]);
+        expect(saved?.restoredPermissions).toEqual(expected);
     });
 
     it("uses the last legacy turn context in the absence of an owned checkpoint", async () => {

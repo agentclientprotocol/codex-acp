@@ -4,7 +4,9 @@ import type {
     PermissionProfileSummary,
     SandboxMode,
     SandboxPolicy,
+    ThreadSettings,
 } from "./app-server/v2";
+import type {ExperimentalThreadForkResponse, ExperimentalThreadResumeResponse} from "./CodexAppServerClient";
 import {RequestError, type SessionConfigOption, type SessionMode, type SessionModeState} from "@agentclientprotocol/sdk/unstable";
 import {AIR_KIND_KEY, airOnlyMeta} from "./AirExtension";
 
@@ -17,7 +19,7 @@ type AgentModeKind = "plan" | "auto_review" | "standard" | "full_access";
 export type RestoredPermissions = {
     sandbox: SandboxPolicy["type"] | null;
     approvalPolicy?: AskForApproval;
-    approvalsReviewer: ApprovalsReviewer | null;
+    userReview: boolean;
 };
 
 /** Managed requirements (`configRequirements/read`) that limit the settings Codex accepts for a turn. */
@@ -122,21 +124,12 @@ export class AgentMode {
         return this.permissionProfileId ?? (this.sandboxMode === "workspace-write" ? ":workspace" : `:${this.sandboxMode}`);
     }
 
-    static threadPermissions(thread: {
-        activePermissionProfile?: {id: string} | null;
-        approvalPolicy: AskForApproval;
-        approvalsReviewer: ApprovalsReviewer;
-    }, sandbox: SandboxPolicy) {
+    static threadPermissions(thread: ExperimentalThreadResumeResponse | ExperimentalThreadForkResponse | ThreadSettings) {
         const activePermissionProfileId = thread.activePermissionProfile?.id ?? null;
+        const sandbox = ("sandbox" in thread ? thread.sandbox : thread.sandboxPolicy)?.type ?? null;
         if (!sandbox && !activePermissionProfileId) return {activePermissionProfileId};
-        return {
-            activePermissionProfileId,
-            restoredPermissions: {
-                sandbox: sandbox?.type ?? null,
-                approvalPolicy: thread.approvalPolicy,
-                approvalsReviewer: thread.approvalsReviewer,
-            },
-        };
+        const restoredPermissions = {sandbox, approvalPolicy: thread.approvalPolicy, userReview: thread.approvalsReviewer === "user"};
+        return {activePermissionProfileId, restoredPermissions};
     }
 
     /** Only AIR gets the mode kind, in `_meta.jetbrains.air.kind`. */
@@ -256,7 +249,7 @@ export class AgentMode {
         }
 
         // Workspace access and Auto review share a sandbox but route approvals differently.
-        const reviewer = restored.approvalsReviewer === "user" ? "user" : "auto_review";
+        const reviewer = restored.userReview ? "user" : "auto_review";
         const agentMode = availableModes.find(mode => {
             if (mode.sandboxMode === "workspace-write" && mode.approvalsReviewer !== reviewer) return false;
             return activePermissionProfileId

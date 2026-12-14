@@ -87,7 +87,7 @@ export async function forkSession(
         currentServiceTier: response.serviceTier ?? null,
         additionalDirectories,
         skippedMcpServers,
-        ...AgentMode.threadPermissions(response, response.sandbox),
+        ...AgentMode.threadPermissions(response),
         rewindable: isRewindableThread(response.thread),
         rolloutPath: response.thread.path,
         ...permissionProfileMetadata,

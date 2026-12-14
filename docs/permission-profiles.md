@@ -28,7 +28,7 @@ Every mode stays offered when Codex reports no requirements, when the request fa
 
 ## Applying permissions
 
-On resume and fork the adapter sends `cwd` and additional directories as `runtimeWorkspaceRoots`, not as writable grants. Forking a session with a local mode selection passes its Codex profile ID, approval policy and reviewer to `thread/fork`. If Codex substitutes another profile, the adapter releases the fork and returns `-32600`. Otherwise, when there is no local selection, Codex inherits the source thread's own permissions.
+Resume and fork send `cwd` and additional directories as `runtimeWorkspaceRoots`, not as writable grants. Codex inherits the source thread's permissions unless the adapter has a local mode selection. In that case `thread/fork` receives the selected profile ID, approval policy and reviewer. If Codex substitutes another profile, the adapter releases the fork and returns `-32600`.
 
 Until a mode is explicitly selected, prompts on a restored thread leave its profile, sandbox and approvals untouched. This preserves restrictions that the picker cannot express. Selecting a custom profile sends its ID as `turn/start.permissions`, without a legacy `sandboxPolicy`.
 
