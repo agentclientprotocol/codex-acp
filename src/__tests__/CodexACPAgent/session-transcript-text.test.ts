@@ -1,6 +1,7 @@
 import {mkdtemp, writeFile, rm, stat, utimes, truncate} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import {zstdCompressSync} from "node:zlib";
 import {afterEach, describe, expect, it, vi} from "vitest";
 import type {Thread, ThreadItem} from "../../app-server/v2";
 import {CodexAppServerClient} from "../../CodexAppServerClient";
@@ -122,10 +123,16 @@ describe("stored transcript text", () => {
         pending.reject(new Error("Late history failure"));
     });
 
-    it("does not hydrate legacy history beyond the uncompressed size budget", async () => {
+    it.each([false, true])("does not hydrate legacy history beyond the uncompressed size budget (compressed: %s)", async compressed => {
         const {client, thread, file, backend} = await stored();
         thread.historyMode = "legacy";
-        await truncate(file, 64 * 1024 * 1024 + 1);
+        const size = 64 * 1024 * 1024 + 1;
+        if (compressed) {
+            await writeFile(file + ".zst", zstdCompressSync(Buffer.alloc(size)));
+            await rm(file);
+        } else {
+            await truncate(file, size);
+        }
         expect(await readTranscriptText(client, thread, "transcriptTextSnapshot"))
             .toMatchObject({messages: [], truncated: true});
         expect(backend.mock.calls).toEqual([["thread/read", {threadId: thread.id, includeTurns: false}]]);

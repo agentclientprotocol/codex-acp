@@ -1372,6 +1372,8 @@ Ordinary list and batch requests contain no transcript text.
 
 The adapter reads paginated items through the app-server. Legacy history uses a bounded full-history read.
 Archived and old sessions remain eligible, including compressed rollouts.
+For a zstd-compressed legacy rollout, `transcriptTextSnapshot` requires Node.js 22.15+ on 22.x or 23.8+.
+Without zstd support, the request returns `-32603` with the required Node.js versions. `transcriptRevision` still works.
 The projection excludes tools, reasoning, and non-text input.
 Assistant text is converted as in the chat: file citations become Markdown links resolved in the thread's directory,
 and the `<heartbeat>` block that a Codex App automation adds at the end of its answer is omitted.
