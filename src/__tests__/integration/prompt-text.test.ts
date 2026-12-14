@@ -87,6 +87,23 @@ describeIntegration("integration: text reply", () => {
         expect(preview.configOptions).toEqual(resumed.configOptions);
     });
 
+    it("rejects a provider failure over ACP v1 and accepts the next successful reply", async () => {
+        mock.setErrorResponse({
+            status: 400,
+            body: {error: {type: "invalid_request_error", code: "model_not_found", message: "Model unavailable"}},
+        });
+        await expect(sendPrompt(agent, sessionId, "Hello")).rejects.toMatchObject({
+            code: -32603, data: {message: "Codex turn failed.", codexErrorInfo: "modelNotFound"},
+        });
+        expect(agentText(agent, sessionId)).not.toBe("");
+
+        mock.setErrorResponse(null);
+        mock.enqueue(textResponse("The provider error is resolved."));
+        await expect(sendPrompt(agent, sessionId, "Try again")).resolves.toMatchObject({stopReason: "end_turn"});
+        expect(agentText(agent, sessionId)).toContain("The provider error is resolved.");
+        expectNoUnscriptedModelRequests(mock);
+    });
+
     it("falls back when saved settings disappear and recovers when the rollout returns", async () => {
         mock.enqueue(textResponse("OK"));
         await sendPrompt(agent, sessionId, "Reply with OK");

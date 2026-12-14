@@ -51,8 +51,7 @@ describe("/review turn ids", () => {
         review.send(error(overloadedError));
         review.send(turnCompleted("failed", overloadedError));
 
-        const result = await review.prompt.then(() => null, (err: unknown) => err);
-        expect(result).toMatchObject({code: -32603, data: {message: "Codex turn failed.", codexErrorInfo: "serverOverloaded"}});
+        const result = await review.prompt.catch((err: unknown) => err);
         await expect(review.dump(result)).toMatchFileSnapshot("data/review-turn-error.json");
     });
 
@@ -198,8 +197,7 @@ describe("/review turn ids", () => {
         // Codex sends nothing after this error: no turn/started and no turn/completed.
         review.send(error(notGitRepositoryError));
 
-        const result = await review.prompt.then(() => null, (err: unknown) => err);
-        expect(result).toMatchObject({code: -32603, data: {message: "Codex turn failed."}});
+        const result = await review.prompt.catch((err: unknown) => err);
         expect(review.sessionState.currentTurnId).toBeNull();
         expect(review.sessionState.interruptTurnId).toBeNull();
         await expect(review.dump(result)).toMatchFileSnapshot("data/review-unspawned-error.json");
@@ -232,18 +230,7 @@ describe("/review turn ids", () => {
         await expect(review.prompt).rejects.toMatchObject({code: -32603});
 
         const next = await runNextPrompt(review, notGitRepositoryError);
-        expect(next.result).toMatchObject({code: -32603, data: {message: "Codex turn failed."}});
         await expect(next.dump).toMatchFileSnapshot("data/review-unspawned-error-next-prompt-fails.json");
-    });
-
-    it("accepts a genuinely successful next turn after a delayed unspawned review error", async () => {
-        const review = await startReview(undefined, undefined, false, false);
-        review.send(error(notGitRepositoryError));
-        await expect(review.prompt).rejects.toMatchObject({code: -32603});
-
-        const next = await runNextPrompt(review, null, {successful: true, lateReviewError: true});
-        expect(next.result).toMatchObject({stopReason: "end_turn"});
-        expect(next.dump).toContain("Hi.");
     });
 
     it("keeps waiting for turn/completed after a fatal error once the review has started", async () => {
@@ -345,7 +332,6 @@ async function startReview(
 async function runNextPrompt(
     review: Awaited<ReturnType<typeof startReview>>,
     ownError: ErrorNotification["error"] | null = null,
-    scenario?: {successful?: boolean; lateReviewError?: boolean},
 ): Promise<{result: unknown, dump: string}> {
     const {fixture, agent, sessionState, send} = review;
     fixture.clearAcpConnectionDump();
@@ -356,12 +342,10 @@ async function runNextPrompt(
     send({method: "item/completed", params: {threadId: sessionId, turnId: "next-turn", completedAtMs: 0,
         item: {type: "userMessage", id: "next-user", clientId: null, content: [{type: "text", text: "hello", text_elements: []}]}}});
     send({method: "item/agentMessage/delta", params: {threadId: sessionId, turnId: "next-turn", itemId: "next-message", delta: "Hi."}});
-    if (scenario?.lateReviewError) send(error(notGitRepositoryError));
     if (ownError) {
         send({method: "error", params: {threadId: sessionId, turnId: "next-turn", willRetry: false, error: ownError}});
     }
-    send({method: "turn/completed", params: {threadId: sessionId, turn: scenario?.successful
-        ? turn("next-turn", "completed") : turn("next-turn", "failed", ownError ?? notGitRepositoryError)}});
+    send({method: "turn/completed", params: {threadId: sessionId, turn: turn("next-turn", "failed", ownError ?? notGitRepositoryError)}});
     const result = await prompt.catch((err: unknown) => err);
     return {result, dump: review.dump(result)};
 }

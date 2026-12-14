@@ -6084,10 +6084,6 @@ export class CodexAcpServer {
         };
         const disposePromptRequestCancellation = this.observePromptRequestCancellation(signal, sessionState, activePrompt);
         let eventHandler: CodexEventHandler | null = null;
-        const reportTurnFailure = (turn: Turn) => {
-            const error = eventHandler?.getTurnFailure(turn);
-            if (error) insertion?.onFailure?.(error);
-        };
         let promptNotificationsActive = true;
         // The app-server of this prompt. A restart during the prompt must not mix clients, see AppServerRecovery.
         let promptClient = this.codexAcpClient;
@@ -6156,6 +6152,23 @@ export class CodexAcpServer {
                 this.accountQuota,
             );
             eventHandler = promptEventHandler;
+            const finishTurn = async (turn?: Turn): Promise<acp.PromptResponse | null> => {
+                promptNotificationsActive = false;
+                const error = promptEventHandler.finishPromptTurn(turn);
+                // A provider error while interrupting a turn must not replace the client's cancellation.
+                const cancelledFailure = activePrompt.cancelRequested
+                    && (insertion ? turn?.status === "failed" : error?.code === -32603);
+                if (turn?.status === "interrupted" || cancelledFailure) {
+                    await promptEventHandler.flushPendingPlanUpdates();
+                    return cancelledPromptResponse();
+                }
+                if (insertion && turn) {
+                    const failure = promptEventHandler.getTurnFailure(turn);
+                    if (failure) insertion.onFailure?.(failure);
+                }
+                if (error) throw error;
+                return this.terminalFailurePromptResponse(sessionState, promptEventHandler, turn?.id ?? sessionState.currentTurnId);
+            };
             const permissionLifecycle = this.permissionLifecycleContext(sessionState);
             const permissionContext = permissionLifecycle.beginPrompt();
             const toolCallRenderer = new AcpToolCallRenderer(this.capabilities);
@@ -6289,29 +6302,8 @@ export class CodexAcpServer {
                 await promptClient.waitForSessionNotifications(params.sessionId);
                 await eventHandler.flushPendingErrors();
                 await eventHandler.flushPendingErrorsAsSessionScoped();
-                if (commandResult.turnCompleted) {
-                    await eventHandler.handleFailedTurn(commandResult.turnCompleted.turn);
-                    if (insertion && activePrompt.cancelRequested && commandResult.turnCompleted.turn.status === "failed") {
-                        return cancelledPromptResponse();
-                    }
-                    reportTurnFailure(commandResult.turnCompleted.turn);
-                }
-                if (commandResult.turnCompleted?.turn.status === "interrupted") {
-                    return cancelledPromptResponse();
-                }
-                const error = eventHandler.getFailure();
-                if (error) {
-                    // noinspection ExceptionCaughtLocallyJS
-                    throw error;
-                }
-                const terminalFailure = this.terminalFailurePromptResponse(
-                    sessionState,
-                    eventHandler,
-                    commandResult.turnCompleted?.turn.id ?? sessionState.currentTurnId,
-                );
-                if (terminalFailure) {
-                    return terminalFailure;
-                }
+                const terminalFailure = await finishTurn(commandResult.turnCompleted?.turn);
+                if (terminalFailure) return terminalFailure;
                 if (commandResult.turnCompleted?.turn.status === "completed") {
                     agentFileChangeReportTurnId = commandResult.turnCompleted.turn.id;
                 } else if (commandResult.turnCompleted === undefined) {
@@ -6421,31 +6413,8 @@ export class CodexAcpServer {
                 );
             }
             await eventHandler.flushPendingErrors();
-            await eventHandler.handleFailedTurn(turnCompleted.turn);
-            if (insertion && activePrompt.cancelRequested && turnCompleted.turn.status === "failed") {
-                return cancelledPromptResponse();
-            }
-            reportTurnFailure(turnCompleted.turn);
-            promptNotificationsActive = false;
-
-            if (turnCompleted.turn.status === "interrupted") {
-                await eventHandler.flushPendingPlanUpdates();
-                return cancelledPromptResponse();
-            }
-
-            const error = eventHandler.getFailure();
-            if (error) {
-                // noinspection ExceptionCaughtLocallyJS
-                throw error;
-            }
-            const terminalFailure = this.terminalFailurePromptResponse(
-                sessionState,
-                eventHandler,
-                turnCompleted.turn.id,
-            );
-            if (terminalFailure) {
-                return terminalFailure;
-            }
+            const terminalFailure = await finishTurn(turnCompleted.turn);
+            if (terminalFailure) return terminalFailure;
 
             await eventHandler.flushPendingPlanUpdates();
             const completedPlan = eventHandler.takeCompletedPlan();
@@ -6537,29 +6506,8 @@ export class CodexAcpServer {
                         );
                     }
                     await eventHandler.flushPendingErrors();
-                    await eventHandler.handleFailedTurn(turnCompleted.turn);
-                    if (insertion && activePrompt.cancelRequested && turnCompleted.turn.status === "failed") {
-                        return cancelledPromptResponse();
-                    }
-                    reportTurnFailure(turnCompleted.turn);
-                    promptNotificationsActive = false;
-                    if (turnCompleted.turn.status === "interrupted") {
-                        await eventHandler.flushPendingPlanUpdates();
-                        return cancelledPromptResponse();
-                    }
-
-                    const implementationError = eventHandler.getFailure();
-                    if (implementationError) {
-                        throw implementationError;
-                    }
-                    const implementationFailure = this.terminalFailurePromptResponse(
-                        sessionState,
-                        eventHandler,
-                        turnCompleted.turn.id,
-                    );
-                    if (implementationFailure) {
-                        return implementationFailure;
-                    }
+                    const implementationFailure = await finishTurn(turnCompleted.turn);
+                    if (implementationFailure) return implementationFailure;
                 }
             }
             if (turnCompleted.turn.status === "completed") {
@@ -6592,11 +6540,7 @@ export class CodexAcpServer {
             const lostAppServer = this.recovery !== null
                 && err instanceof RequestError
                 && err.code === CODEX_PROCESS_EXITED_ERROR_CODE;
-            // Do not surface the new legacy terminal failure after the client cancelled the prompt.
-            const legacyTerminalFailure = caught instanceof RequestError && caught.code === -32603
-                && eventHandler?.getFailure() === caught;
-            if (activePrompt.signal.aborted || this.sessionIsClosing(params.sessionId)
-                || activePrompt.cancelRequested && (insertion || legacyTerminalFailure)) {
+            if (activePrompt.signal.aborted || this.sessionIsClosing(params.sessionId) || insertion && activePrompt.cancelRequested) {
                 if (lostAppServer) await this.finishPromptAfterAppServerLoss(sessionState, eventHandler, promptClient, "cancelled");
                 return cancelledPromptResponse();
             }
