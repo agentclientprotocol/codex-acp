@@ -38,6 +38,7 @@ export const AIR_SUBAGENT_KEY = "subagent";
 export const AIR_SESSION_REWIND_KEY = "sessionRewind";
 export const AIR_CUSTOM_ANSWER_KEY = "customAnswer";
 export const AIR_CUSTOM_ANSWER_FIELDS_KEY = "customAnswerFields";
+export const AIR_MODEL_LIST_KEY = "modelList";
 export const AIR_KNOWN_MODELS_KEY = "knownModels";
 /**
  * The root `_meta` spelling of {@link AIR_CUSTOM_ANSWER_KEY} that released AIR versions read.
@@ -128,6 +129,18 @@ export function airCustomInstructions(meta: unknown): string | undefined {
     const air = asRecord(jetbrains[AIR_META_KEY]);
     const instructions = air[AIR_CUSTOM_INSTRUCTIONS_KEY];
     return typeof instructions === "string" ? instructions : undefined;
+}
+
+/**
+ * Read the model list revision from `providers/set` metadata: `modelList.revision`, a whole number that is
+ * not negative. Another value is ignored, as an absent one.
+ */
+export function airModelListRevision(meta: unknown): number | null {
+    const root = asRecord(meta);
+    const jetbrains = asRecord(root[JETBRAINS_META_KEY]);
+    const air = asRecord(jetbrains[AIR_META_KEY]);
+    const revision = asRecord(air[AIR_MODEL_LIST_KEY])["revision"];
+    return typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0 ? revision : null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

@@ -5,6 +5,7 @@ import {createAcpAgentRouter} from '../../AcpAgentRouter';
 import {CodexAcpServer} from '../../CodexAcpServer';
 import {CodexAcpClient, type JsonObject} from '../../CodexAcpClient';
 import {CodexAppServerClient} from '../../CodexAppServerClient';
+import {ZERO_TOKEN_COUNT} from '../../TokenCount';
 import type {ServerNotification} from '../../app-server';
 import type {Thread, ThreadItem, Turn, TurnStatus} from '../../app-server/v2';
 import type {McpStartupResult} from '../../mcp/McpStartupTracker';
@@ -55,6 +56,7 @@ export function createTurn(status: TurnStatus, id = turnId): Turn {
     return {
         id,
         items: [],
+        clientTurnId: null,
         rootTurnId: null,
         itemsView: "notLoaded",
         status,
@@ -212,7 +214,9 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     if (options.mcpBridge) vi.spyOn(appServer, "hasExperimentalFeature").mockResolvedValue(true);
     vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
     vi.spyOn(codexAcpClient, "getAgentConfiguredModelProvider").mockResolvedValue("openai");
-    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
+    if (!codexResponseOverrides.has("account/read")) {
+        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
+    }
     vi.spyOn(codexAcpClient, "awaitMcpServerStartup").mockResolvedValue(options.mcpStartup ?? {ready: [], failed: [], cancelled: []});
     let agent: CodexAcpServer | null = null;
     const router = createAcpAgentRouter((connection) => {
@@ -506,6 +510,11 @@ export function agentMessageDelta(delta: string, id = turnId, itemId = "item-1")
 
 export function turnStarted(id = turnId): ServerNotification {
     return {method: "turn/started", params: {threadId: sessionId, turn: createTurn("inProgress", id)}};
+}
+
+export function tokenUsageUpdated(id = turnId): ServerNotification {
+    return {method: "thread/tokenUsage/updated", params: {threadId: sessionId, turnId: id,
+        tokenUsage: {last: ZERO_TOKEN_COUNT, total: ZERO_TOKEN_COUNT, modelContextWindow: null}}};
 }
 
 export function turnCompleted(id = turnId): ServerNotification {

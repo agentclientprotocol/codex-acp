@@ -23,6 +23,8 @@ and the MCP method and parameters. Return `{ "result": ... }` or `{ "error": ...
 outer ACP errors indicate binding failures. Request-scoped `mcp/message` notifications go back to Codex.
 The listener closes with the ACP connection, not with an individual session.
 
+An unregistered or released `serverId` gets ACP `-32002`. A provider at capacity returns `-32004`, and a backend failure without an MCP outcome gets `-32603`. The SDK bridge translates these to `-33001`, `-33000`, and `-33002` respectively on the HTTP connection to Codex. An inner MCP error keeps its original code.
+
 ## Session and tool call
 
 A `tools/call` request also names the ACP session and tool call it was sent for. The adapter takes them from

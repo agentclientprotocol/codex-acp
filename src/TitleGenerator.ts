@@ -1,5 +1,6 @@
 import type { CodexAppServerClient } from "./CodexAppServerClient";
 import type { ThreadStartParams, Turn } from "./app-server/v2";
+import {recordOrNull} from "./permissions/json";
 import {settledWithin} from "./StdUtils";
 
 // Use cheap model to generate a title
@@ -121,17 +122,26 @@ export class TitleGenerator {
     }
 
     private async generateAndPersist(userPromptText: string): Promise<void> {
-        // Ephemeral thread: not persisted to disk, not visible in thread list,
-        // but goes through the same auth layer as the main session.
-        const config = this.getThreadConfig();
-        const { thread: epThread } = await this.client.threadStart({
+        // The subscription belongs to this connection, even if the app-server restarts.
+        const client = this.client;
+        const base = this.getThreadConfig();
+        const {config} = await client.configRead({cwd: this.cwd, includeLayers: false});
+        // Codex merges servers by name, so an empty table would leave configured servers enabled.
+        const servers = Object.keys(config["mcp_servers"] ?? {});
+        const {thread} = await client.threadStart({
             cwd: this.cwd,
             ephemeral: true,
-            ...(config ? { config } : {}),
+            // A writable thread can enable project settings that config/read did not see.
+            sandbox: "read-only",
+            config: {
+                ...base,
+                features: {...recordOrNull(base?.["features"]), hooks: false},
+                mcp_servers: Object.fromEntries(servers.map(name => [name, {enabled: false}])),
+            },
         });
 
-        const turnResult = await this.client.runTurn({
-            threadId: epThread.id,
+        const {turn} = await client.runTurn({
+            threadId: thread.id,
             input: [{
                 type: "text",
                 text: `${SYSTEM_PROMPT}\n\nUser's first message:\n${titleSource(userPromptText)}`,
@@ -139,9 +149,9 @@ export class TitleGenerator {
             }],
             outputSchema: TITLE_OUTPUT_SCHEMA,
             model: TITLE_MODEL,
-        });
+        }).finally(() => client.threadUnsubscribe({threadId: thread.id}).catch(() => {}));
 
-        const title = turnResult.turn.status === "completed" ? extractTitle(turnResult.turn) : null;
+        const title = turn.status === "completed" ? extractTitle(turn) : null;
         if (title === null) throw new Error("Codex returned no usable session title");
 
         if (this.deferToExplicitTitle()) return;

@@ -125,8 +125,25 @@ describeIntegration("integration: ACP v2 foreground state", () => {
             expect(fork.availableCommands).toEqual(failedSession.availableCommands);
             expect(updates.some(({update}) => update.sessionUpdate === "available_commands_update")).toBe(false);
             await connection.agent.request(acpV2.methods.agent.session.close, {sessionId: fork.sessionId});
-            expect(mock.unexpectedRequests).toBe(0);
             await connection.agent.request(acpV2.methods.agent.session.close, {sessionId});
+            const secondRoot = join(root, "second-worktree");
+            mkdirSync(secondRoot);
+            updates.splice(0);
+            await connection.agent.request(acpV2.methods.agent.session.resume, {
+                sessionId, cwd, additionalDirectories: [secondRoot],
+            });
+            expect(updates.filter(({update}) => update.sessionUpdate === "state_update").at(-1)?.update)
+                .toMatchObject({state: "idle"});
+            updates.splice(0);
+            mock.enqueue(textResponse("second-worktree-ok"));
+            await connection.agent.request(acpV2.methods.agent.session.prompt, {
+                sessionId, prompt: [{type: "text", text: "Continue with the second worktree"}],
+            });
+            await vi.waitFor(() => {
+                expect(updates.some(({sessionId: id, update}) => id === sessionId && acpV2.SessionUpdate.isStateUpdate(update)
+                    && update.state === "idle" && update.stopReason === "end_turn")).toBe(true);
+            }, {timeout: 10_000});
+            expect(mock.unexpectedRequests).toBe(0);
         } finally {
             connection.close();
             if (!processHandle.stdin.destroyed && !processHandle.stdin.writableEnded) processHandle.stdin.end();

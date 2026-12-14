@@ -6,7 +6,7 @@ import path from "node:path";
 import {afterEach, expect, it} from "vitest";
 import {legacySetSessionModel} from "../../AcpExtensions";
 import {createSpawnedAgentFixture, DEFAULT_TEST_MODEL_ID, type SpawnedAgentFixture} from "../CodexACPAgent/e2e/spawned-agent-fixture";
-import {agentText, describeIntegration, expectNoUnscriptedModelRequests, openSession, sendPrompt, stopAll} from "./integration-fixture";
+import {agentText, describeIntegration, expectNoUnscriptedModelRequests, INTEGRATION_MODEL_ID, openSession, sendPrompt, stopAll} from "./integration-fixture";
 import {type MockResponsesServer, startMockResponsesServer, textResponse} from "./mock-responses-server";
 
 const REWIND = "_session/rewind";
@@ -83,8 +83,10 @@ describeIntegration("integration: _session/rewind", () => {
         sessionId = await openSession(agent);
     }
 
-    const cursorIds = (): string[] => agent.readSessionUpdates(sessionId)
+    const allCursorIds = (): string[] => agent.readSessionUpdates(sessionId)
         .flatMap(update => update.sessionUpdate === "cursor_update" ? [update.cursorId] : []);
+    /** The cursors before a turn, which a rewind takes: not the end cursors. */
+    const cursorIds = (): string[] => allCursorIds().filter(id => id.startsWith("before:"));
     const rewind = (cursorId: string) => agent.connection.request(REWIND, {sessionId, cursorId});
 
     /** Three turns, one marker word each. Returns the cursor before each turn but the first. */
@@ -114,6 +116,32 @@ describeIntegration("integration: _session/rewind", () => {
         expect(agent.readSessionUpdates(sessionId).slice(updatesBefore)).toEqual([]);
         expectRecalled(await recall(), ["ZEBRA", "MANGO"]);
         await expect(rewind(beforeThird!)).rejects.toMatchObject({code: -32602});
+        if (mock) expectNoUnscriptedModelRequests(mock);
+    });
+
+    it("forks at the end cursor of a turn while a later turn runs: the fork has the turns up to it only", async () => {
+        let release: () => void = () => {};
+        await start({prompt: "SLOW", release: new Promise<void>(resolve => { release = resolve; })});
+        await markedTurns();
+        const endOfSecond = allCursorIds().filter(id => id.startsWith("after:"))[1]!;
+        const slow = sendPrompt(agent, sessionId, REAL_MODEL
+            ? "SLOW work: write a 600-word story about a lighthouse keeper."
+            : "SLOW work");
+        if (mock) await expect.poll(() => mock!.requests.some(request => JSON.stringify(request).includes("SLOW work"))).toBe(true);
+
+        // The third turn has ended and the fourth runs: neither is in the fork.
+        const fork = await agent.connection.request(acp.methods.agent.session.fork, {
+            sessionId, cwd: agent.workspaceDir, mcpServers: [], cursorId: endOfSecond,
+        });
+        await legacySetSessionModel(agent.connection, {
+            sessionId: fork.sessionId,
+            modelId: (REAL_MODEL ? DEFAULT_TEST_MODEL_ID : INTEGRATION_MODEL_ID).toString(),
+        });
+        expect((await sendPrompt(agent, fork.sessionId, RECALL_PROMPT)).stopReason).toBe("end_turn");
+        expectRecalled(agentText(agent, fork.sessionId), ["ZEBRA", "MANGO"]);
+
+        release();
+        expect((await slow).stopReason).toBe("end_turn");
         if (mock) expectNoUnscriptedModelRequests(mock);
     });
 

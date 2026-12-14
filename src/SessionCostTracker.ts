@@ -1,4 +1,5 @@
 import type {Cost} from "@agentclientprotocol/sdk";
+import type {SpeedTier} from "./FastModeConfig";
 import type {TokenCount} from "./TokenCount";
 import type {ModelPricingSnapshot, TierPricing, TokenRates} from "./PricingProvider";
 
@@ -25,7 +26,7 @@ export class SessionCostTracker {
         totalUsage: TokenCount,
         lastUsage: TokenCount,
         currentModelId: string,
-        fastModeEnabled: boolean,
+        speedTier: SpeedTier | null,
     ): Cost | null {
         const delta = usageDelta(totalUsage, this.previousTotalUsage);
         this.previousTotalUsage = {...totalUsage};
@@ -36,7 +37,7 @@ export class SessionCostTracker {
 
         const modelId = currentModelId.replace(/\[[^\]]*]$/, "");
         const modelPricing = this.pricing.get(modelId);
-        const tierPricing = fastModeEnabled ? modelPricing?.fast : modelPricing?.standard;
+        const tierPricing = speedTier === "ultrafast" ? undefined : modelPricing?.[speedTier ?? "standard"];
         const rates = selectRates(tierPricing, lastUsage);
         if (rates === null) {
             this.available = false;

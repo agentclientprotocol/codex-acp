@@ -70,7 +70,7 @@ describe("/review turn ids", () => {
 
         const failure = await review.prompt.then(() => null, (err: unknown) => err);
         expect(failure).toBeInstanceOf(acp.RequestError);
-        expect(failure).toMatchObject({data: {message: "Usage limits were exceeded", codexErrorInfo: "usageLimitExceeded"}});
+        expect(failure).toMatchObject({code: -32003, message: "Usage limits were exceeded"});
     });
 
     it("returns a typed review failure once, on the prompt response only", async () => {
@@ -378,6 +378,7 @@ function turn(
     return {
         id,
         items: [],
+        clientTurnId: null,
         rootTurnId: null,
         itemsView: "notLoaded" as const,
         status,

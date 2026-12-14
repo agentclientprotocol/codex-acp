@@ -27,7 +27,7 @@ describe("Astra pricing", () => {
                 costs.push({
                     fast,
                     contextTokens: inputTokens + usage.cachedInputTokens,
-                    cost: new SessionCostTracker(pricing).update(usage, usage, "gpt-6-astra[max]", fast),
+                    cost: new SessionCostTracker(pricing).update(usage, usage, "gpt-6-astra[max]", fast ? "fast" : null),
                 });
             }
         }
@@ -62,7 +62,7 @@ describe("pricing table schema changes", () => {
         // One real update was priced at $8.0548 by the positional parser.
         const usage = {inputTokens: 175, cachedInputTokens: 161024, outputTokens: 148,
             totalTokens: 161347, cacheWriteInputTokens: 0, reasoningOutputTokens: 0};
-        expect(new SessionCostTracker(pricing).update(usage, usage, "gpt-6-astra", false)?.amount)
+        expect(new SessionCostTracker(pricing).update(usage, usage, "gpt-6-astra", null)?.amount)
             .toBeCloseTo(0.170174, 8);
     });
 

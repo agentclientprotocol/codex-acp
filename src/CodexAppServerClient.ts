@@ -399,6 +399,7 @@ export class CodexAppServerClient {
                 threadId: error.threadId,
                 turn: {
                     id: error.turnId,
+                    clientTurnId: null,
                     rootTurnId: null,
                     items: [],
                     itemsView: "notLoaded",
@@ -1053,6 +1054,7 @@ export class CodexAppServerClient {
             threadId,
             turn: {
                 id: turnId,
+                clientTurnId: null,
                 rootTurnId: null,
                 items: [],
                 itemsView: "notLoaded",

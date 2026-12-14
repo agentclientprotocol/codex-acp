@@ -62,10 +62,11 @@ Only these differences are allowed:
   ACP defines no merge for `_meta` keys, so the `_meta` of each report keeps every key that the adapter sent before.
 - Bug fixes: a unique MCP startup tool call id, the result of a dynamic tool in `content`,
   no output after a tool call ended, a terminal status for a replayed image generation,
-  the command as the title of a command approval, and `<server>: <tool>` as the title of an MCP tool call.
+  the command as the title of a command approval, `<server>: <tool>` as the title of an MCP tool call,
+  and edited file paths in the tool call's standard `locations`.
 - Feature changes for every client: the `/mcp` command has a new description and an input hint.
   The adapter advertises [`auth.status`](auth-status.md) and sends `auth/status_update` alongside the legacy `_auth/status_update`.
-  Session `configOptions` list model, reasoning effort, fast mode, permissions mode, and collaboration mode
+  Session `configOptions` list model, reasoning effort, Fast mode, Ultrafast mode, permissions mode, and collaboration mode
   in that order, omitting unavailable options.
   The first recorded text prompt starts automatic naming during the turn. Its text supplies the fallback title if generation or saving fails.
 - The client gets no AIR-only key.
@@ -144,6 +145,7 @@ The `initialize` response carries the agent side of the extension only when the 
           "rawInputRendering",
           "planContentDelta",
           "codexHooks",
+          "modelList",
           "knownModels"
         ]
       }
@@ -186,10 +188,11 @@ Five agent capabilities come with `sessionIndex` and are listed exactly when it 
 | `sessionListSubscribe` | The agent serves `_session/list/subscribe` and `_session/list/unsubscribe` and sends `_session/list/changes`. | [Session list subscription](#session-list-subscription) |
 | `sessionWorktrees` | A list row of a thread in a linked Git worktree that Codex made carries `agentWorktree: true`. | [Agent worktrees](#agent-worktrees) |
 
-One agent capability needs no client declaration and is listed for every AIR client:
+Two agent capabilities need no client declaration and are listed for every AIR client:
 
 | Agent capability | What it tells the client | Section |
 | --- | --- | --- |
+| `modelList` | AIR may send `modelList.revision` in `providers/set`. The agent lists the gateway models again for a new revision. The agent reads an `x_air` model list of the listing for any client. | [Model list](model-list.md) |
 | `knownModels` | The agent serves `_providers/models` without a session. The answer gives the Codex models, and the candidates that match one, each with the `knownId` of its Codex model. | [Known models](known-models.md) |
 
 The goal extension has no client capability.
@@ -240,6 +243,7 @@ The adapter sends these keys only to AIR. "AIR" in the gate column means that th
 | `sessionFailure` | `session_info_update._meta.jetbrains.air` or `PromptResponse._meta.jetbrains.air` | failure record | `sessionFailure` |
 | `subagent` | `tool_call._meta.jetbrains.air` of a `spawnAgent` collaboration item or a subagent activity item | `true` | AIR |
 | `contextCompaction` | `tool_call` and `tool_call_update` `_meta.jetbrains.air` of the synthetic compaction tool call | `{version: 1}` | AIR, when the client has no ACP compaction |
+| `modelList` | `providers/set` request `_meta.jetbrains.air` (client to agent) | `{revision}` | none |
 | `fork` | `session/fork` request `_meta.jetbrains.air` (client to agent) | `{version: 1, messageId, messageFingerprint?, messageOccurrence?}` | none |
 | `phase` | `agent_message_chunk._meta.jetbrains.air` | Codex message phase string | AIR |
 | `kind` | session mode `_meta.jetbrains.air` and `mode` config option value `_meta.jetbrains.air` | `standard`, `auto_review`, or `full_access` | AIR |
@@ -460,7 +464,8 @@ The standard diff comes from the Codex diff alone. The adapter never reads the f
   A line keeps its line break, except a line that the `\ No newline at end of file` marker follows.
 - A pure rename gets one block for the new path, with empty `oldText` and `newText`.
 - An added or a deleted file gets its whole text, because the change is the whole file.
-- A Codex diff larger than 1 MiB gets no block. The tool call still names the change in its title.
+- The adapter omits diff blocks larger than 1 MiB. The tool call reports all edited paths in `locations`,
+  including the source and destination of a rename.
 
 When the adapter cannot parse the hunks, it omits the block and logs the change.
 These rules apply to every client, because the standard diff is the ACP diff.
@@ -1016,11 +1021,12 @@ A prompt fails when its turn fails, or when an app-server request of the prompt 
 
 | Protocol | Failure | The client gets |
 | --- | --- | --- |
-| v1 | any | A `PromptResponse` with `stopReason: end_turn` and the record in `_meta.jetbrains.air`, next to `_meta.quota`. The request does not fail. |
-| v2 | before the user message is inserted | The `session/prompt` request fails. The error message is the record's title. The code is the code of the app-server error, `1001` for an app-server exit, and `-32603` for an unexpected adapter error. The record is not sent. |
+| v1 | Account quota exhausted | A `-32003` request error. A failed Codex turn carries its negotiated terminal record in `error.data._meta.jetbrains.air.sessionFailure`. |
+| v1 | Other runtime failures | A `PromptResponse` with `stopReason: end_turn` and the record in `_meta.jetbrains.air`, next to `_meta.quota`. The request does not fail. |
+| v2 | before the user message is inserted | The `session/prompt` request fails. The error message is the record's title. A quota refusal uses `-32003`, an app-server exit uses `1001`, and an unexpected adapter error uses `-32603`. Other app-server errors keep their respective codes. The record is not sent. |
 | v2 | after the user message is inserted | A `state_update` with `state: idle` and `stopReason: error`. Its `error.message` is the record's title, and its `_meta.jetbrains.air` holds the record. |
 
-An ACP request error, such as `authRequired` or invalid params, ends the prompt with that error on both versions and sends no record.
+Authentication and invalid-parameter errors end the request on both versions. See [account quota](account-quota.md) for the placement of quota failures before and after insertion.
 
 ### Categories and actions
 
@@ -1028,7 +1034,7 @@ An ACP request error, such as `authRequired` or invalid params, ends the prompt 
 | --- | --- | --- |
 | `httpConnectionFailed`, `responseStreamConnectionFailed`, `responseStreamDisconnected`, `responseTooManyFailedAttempts`, app-server exit | `connection` | `retry`, `new_session` |
 | `rateLimitExceeded`, HTTP 429 | `limit` | `retry` |
-| `usageLimitExceeded` | `limit` | none |
+| `usageLimitExceeded`, `apiKeySpendLimitExceeded`, `projectSpendLimitExceeded`, `organizationSpendLimitExceeded` | `limit` | none |
 | `contextWindowExceeded`, `sessionBudgetExceeded` | `limit` | `new_session` |
 | `cyberPolicy`, `misalignmentPolicyViolation`, `badRequest` | `request` | none |
 | `serverOverloaded` | `service` | `retry` |
@@ -1088,7 +1094,7 @@ It sends `subagent_spawned` and `subagent_state_update`.
 AIR uses `session/list` as its index of Codex threads when it declares `sessionIndex`.
 Everything in this section applies only to such a client. The `initialize` answer to it lists `sessionIndex`,
 `sessionBatchGet`, `sessionArchive`, `sessionRename`, `sessionListSubscribe` and `sessionWorktrees` in `_meta.jetbrains.air.capabilities`.
-Another client, AIR included, keeps the old `session/list`, `session/delete` and `initialize` answers.
+Clients without the extension get the standard session list and initialization response.
 ACP v1 and v2 connections get the same session index.
 
 The extension follows two ACP RFDs field for field: the session list extensions RFD (`limit`, order, row fields)
@@ -1264,12 +1270,15 @@ A thread that is not loaded here has no `state`. A change of `state` is a row ch
   - `session/load` and `session/resume` of an archived thread fail, and do not unarchive it.
 - Errors:
   - A thread that another Codex process holds fails with the `thread_active_writer` reason in `data.reason`.
+  - If a fork still reads the thread's history, deletion fails with `-32600`, `data.reason: "forked_history_in_use"`
+    and the parent's `data.sessionId`. Retry after deleting the dependent forks.
   - A thread that Codex does not have, or has deleted, fails with `-32002`, as does a thread that `thread/read`
     shows without a rollout. V2 `session/delete` succeeds if the thread is already gone. Unarchive never brings back a deleted thread.
-- Without `sessionIndex` the three `_session/*` methods answer method-not-found, and `session/delete` keeps
-  archiving the thread: old AIR builds send `session/delete` for "Done". Threads they closed that way show as
-  archived to a `sessionIndex` client. For a v2 client without the separate archive operation, resume, fork
-  and set-title on a soft-deleted session return `-32002` with `data.sessionId`.
+- Without `sessionIndex` the three `_session/*` methods answer method-not-found. Ordinary ACP v2 clients
+  permanently delete the thread with `session/delete`. ACP v1 clients and AIR clients without `sessionIndex`
+  archive it. Older AIR builds use this for "Done", and the thread remains available in the archived list.
+  For v2 clients without the archive operation, resume, fork and set-title on an archived session return
+  `-32002` with `data.sessionId`.
 
 ### Batch get
 
@@ -1363,7 +1372,11 @@ Ordinary list and batch requests contain no transcript text.
 
 The adapter reads paginated items through the app-server. Legacy history uses a bounded full-history read.
 Archived and old sessions remain eligible, including compressed rollouts.
+For a zstd-compressed legacy rollout, `transcriptTextSnapshot` requires Node.js 22.15+ on 22.x or 23.8+.
+Without zstd support, the request returns `-32603` with the required Node.js versions. `transcriptRevision` still works.
 The projection excludes tools, reasoning, and non-text input.
+Assistant text is converted as in the chat: file citations become Markdown links resolved in the thread's directory,
+and the `<heartbeat>` block that a Codex App automation adds at the end of its answer is omitted.
 The current app-server exposes compaction markers without summary text.
 Such a marker preserves available matches and sets `truncated: true`; it creates no synthetic summary.
 A response beyond the projection budget also preserves complete messages and sets `truncated: true`.
