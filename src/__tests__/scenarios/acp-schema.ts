@@ -11,13 +11,14 @@ import type {RecordedMessage} from "./scenario-harness";
 const SCHEMA_ID = "acp";
 const ajv = new Ajv2020({strict: false, allErrors: true});
 ajv.addSchema(JSON.parse(fs.readFileSync(
-    createRequire(import.meta.url).resolve("@agentclientprotocol/sdk/schema/schema.json"),
+    createRequire(import.meta.url).resolve("@agentclientprotocol/sdk/schema/v1/schema.unstable.json"),
     "utf8",
 )), SCHEMA_ID);
 
 /** The ACP type of each recorded message. */
 const MESSAGE_TYPES: Record<string, string> = {
     "notify session/update": "SessionNotification",
+    "notify auth/status_update": "AuthStatusUpdateNotification",
     "request session/request_permission": "RequestPermissionRequest",
     "request elicitation/create": "CreateElicitationRequest",
     "notify elicitation/complete": "CompleteElicitationNotification",

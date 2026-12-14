@@ -1,6 +1,6 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import * as acp from '@agentclientprotocol/sdk';
-import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2';
+import * as acp from '@agentclientprotocol/sdk/unstable';
+import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import {createAcpAgentRouter} from '../../AcpAgentRouter';
 import {CodexAcpServer} from '../../CodexAcpServer';
 import {CodexAcpClient} from '../../CodexAcpClient';
@@ -9,6 +9,7 @@ import {AIR_NATIVE_SUBAGENT_SESSIONS_KEY} from '../../AirExtension';
 import type {Thread} from '../../app-server/v2';
 import {createCodexMockTestFixture, createTestModel} from '../acp-test-utils';
 import {createMockConnections} from './test-utils';
+import {commandExecutionItem, createTurn} from './v2-prompt-harness';
 import {checkV2SessionUpdate, expectConformingV2SessionUpdates} from './v2-session-update-guard';
 
 const sessionId = "thread-1";
@@ -64,6 +65,8 @@ function createThread(overrides?: Partial<Thread>): Thread {
 const reviewReplayTurns: Thread["turns"] = [
     {
         id: T_ID,
+        clientTurnId: null,
+        rootTurnId: null,
         itemsView: "full",
         status: "interrupted",
         error: null,
@@ -82,6 +85,8 @@ const reviewReplayTurns: Thread["turns"] = [
     },
     {
         id: P_ID,
+        clientTurnId: null,
+        rootTurnId: null,
         itemsView: "full",
         status: "completed",
         error: null,
@@ -90,12 +95,13 @@ const reviewReplayTurns: Thread["turns"] = [
         durationMs: null,
         items: [
             {type: "enteredReviewMode", id: "review-entered", review: "Review the diff"},
-            {type: "exitedReviewMode", id: "review-exited", review: "Looks good"},
+            {type: "exitedReviewMode", id: "review-exited", review: "Review complete."},
             {
                 type: "agentMessage",
                 id: "review-summary",
                 text: "Review complete.",
                 phase: null,
+                moderation: null,
                 memoryCitation: null,
                 delivery: null,
                 questions: null,
@@ -104,6 +110,8 @@ const reviewReplayTurns: Thread["turns"] = [
     },
     {
         id: T2_ID,
+        clientTurnId: null,
+        rootTurnId: null,
         itemsView: "full",
         status: "completed",
         error: null,
@@ -122,6 +130,7 @@ const reviewReplayTurns: Thread["turns"] = [
                 id: "ordinary-reply",
                 text: "OK",
                 phase: null,
+                moderation: null,
                 memoryCitation: null,
                 delivery: null,
                 questions: null,
@@ -130,6 +139,8 @@ const reviewReplayTurns: Thread["turns"] = [
     },
     {
         id: P2_ID,
+        clientTurnId: null,
+        rootTurnId: null,
         itemsView: "full",
         status: "completed",
         error: null,
@@ -144,10 +155,29 @@ const reviewReplayTurns: Thread["turns"] = [
                 id: "review2-summary",
                 text: "Second review complete.",
                 phase: null,
+                moderation: null,
                 memoryCitation: null,
                 delivery: null,
                 questions: null,
             },
+        ],
+    },
+    // A reply in a later turn can independently repeat an earlier review's findings.
+    {
+        ...createTurn("completed", "legacy-review"),
+        itemsView: "full",
+        items: [{type: "exitedReviewMode", id: "legacy-exit", review: "Earlier finding."}],
+    },
+    {
+        ...createTurn("completed", "later-turn"),
+        itemsView: "full",
+        items: [
+            {type: "agentMessage", id: "later-reply", text: "Earlier finding.",
+                phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null},
+            {type: "exitedReviewMode", id: "interrupted-exit", review: "Reviewer failed to output a response."},
+            {type: "agentMessage", id: "interrupted-reply", text: "Review was interrupted. Please re-run /review and wait for it to complete.",
+                phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null},
+            {type: "exitedReviewMode", id: "last-exit", review: "Final finding."},
         ],
     },
 ];
@@ -220,7 +250,7 @@ async function connectV2Client(options?: {
     const codexAcpClient = new CodexAcpClient(new CodexAppServerClient(mocks.mockCodexConnection as any));
     vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
     vi.spyOn(codexAcpClient, "getAgentConfiguredModelProvider").mockResolvedValue("openai");
-    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, requiresOpenaiAuth: false});
+    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
     vi.spyOn(codexAcpClient, "awaitMcpServerStartup").mockResolvedValue({ready: [], failed: [], cancelled: []});
     const router = createAcpAgentRouter((connection) => new CodexAcpServer(connection, codexAcpClient));
     const clientToAgent = new TransformStream<Uint8Array, Uint8Array>();
@@ -257,7 +287,7 @@ const wholeMessageKindByChunk: Record<string, acpV2.SessionUpdate["sessionUpdate
 /**
  * Every replayed chunk with an id must be preceded (anywhere earlier in
  * the same session's update stream) by a whole-message update of the matching kind and id with
- * `content: []`, sent exactly once per id.
+ * `content: []` and `_meta: null`, sent exactly once per id.
  */
 function assertPrimerBeforeEveryChunk(updates: acpV2.UpdateSessionNotification[]): void {
     const primed = new Set<string>();
@@ -273,6 +303,7 @@ function assertPrimerBeforeEveryChunk(updates: acpV2.UpdateSessionNotification[]
             && (prior.update as {messageId?: string}).messageId === messageId
             && Array.isArray((prior.update as {content?: unknown[]}).content)
             && (prior.update as {content: unknown[]}).content.length === 0
+            && prior.update._meta === null
         ));
         expect(hasPrimer, `missing '${wholeKind}' primer before the first '${update.sessionUpdate}' for id ${messageId}`)
             .toBe(true);
@@ -297,8 +328,8 @@ describe('ACP v2 resume replay: review-mode ids, reviewer-prompt hiding, primers
         expectConformingV2SessionUpdates();
     });
 
-    it('gives review-mode chunks a stable messageId, hides only the minted-after reviewer prompt, and primes every replayed chunk', async () => {
-        const {connection, updates} = await connectV2Client({replayTurns: reviewReplayTurns});
+    it.each([false, true])('replays review findings with stable ids and hides the reviewer prompt (paginated: %s)', async paginated => {
+        const {connection, updates, codexMethods} = await connectV2Client({replayTurns: reviewReplayTurns, paginated});
         closeClient = () => connection.close();
 
         await connection.agent.request(acpV2.methods.agent.session.resume, {
@@ -313,33 +344,52 @@ describe('ACP v2 resume replay: review-mode ids, reviewer-prompt hiding, primers
             || update.sessionUpdate.endsWith("_thought_chunk")
             || update.sessionUpdate === "agent_thought"
         ));
+        expect(codexMethods().includes("thread/items/list")).toBe(paginated);
         await expect(dump(messages)).toMatchFileSnapshot('data/v2-resume-replay-review-and-hide.json');
         assertPrimerBeforeEveryChunk(updates);
     });
 
-    it('hides the reviewer prompt the same way when the history arrives one item per page', async () => {
-        const replay = async (paginated: boolean) => {
-            const {connection, updates, codexMethods} = await connectV2Client({replayTurns: reviewReplayTurns, paginated});
-            try {
-                await connection.agent.request(acpV2.methods.agent.session.resume, {
-                    sessionId,
-                    cwd,
-                    replayFrom: {type: "start"},
-                });
-                expect(codexMethods().includes("thread/items/list")).toBe(paginated);
-                return messageIdSequence(updates);
-            } finally {
-                connection.close();
-            }
-        };
-
-        const paged = await replay(true);
-        expect(paged).not.toContainEqual(["user_message_chunk", "reviewer-prompt"]);
-        expect(paged).toContainEqual(["user_message_chunk", "ordinary-prompt"]);
-        expect(paged).toEqual(await replay(false));
+    it.each([
+        {native: false, paginated: false},
+        {native: false, paginated: true},
+        {native: true, paginated: false},
+        {native: true, paginated: true},
+    ])('resynchronizes entity metadata on every replay (AIR: $native, paginated: $paginated)', async ({native, paginated}) => {
+        const replayTurns: Thread["turns"] = [{
+            ...createTurn("completed"),
+            itemsView: "full",
+            items: [
+                {...commandExecutionItem("command", "completed"), aggregatedOutput: "Recorded output"},
+                {type: "mcpToolCall", id: "mcp", server: "docs", environmentId: null, tool: "lookup", status: "completed",
+                    arguments: {}, appContext: null, mcpAppUi: null, pluginId: null, readOnlyHint: null,
+                    result: null, error: null, durationMs: null},
+                {type: "contextCompaction", id: "compaction"},
+            ],
+        }];
+        const {connection, updates} = await connectV2Client({
+            replayTurns, paginated,
+            capabilities: {
+                ...(native ? {_meta: {jetbrains: {air: {version: 1, capabilities: [AIR_NATIVE_SUBAGENT_SESSIONS_KEY]}}}} : {}),
+            },
+        });
+        closeClient = () => connection.close();
+        for (let replay = 0; replay < 2; replay++) {
+            const start = updates.length;
+            await connection.agent.request(acpV2.methods.agent.session.resume, {sessionId, cwd, replayFrom: {type: "start"}});
+            const current = updates.slice(start).map(({update}) => update);
+            const metadata = (match: (update: acpV2.SessionUpdate) => boolean) =>
+                current.filter(match).map(update => update._meta).filter(meta => meta !== undefined);
+            expect(metadata(update => acpV2.SessionUpdate.isTerminalUpdate(update) && update.terminalId === "command")).toEqual([null]);
+            expect(metadata(update => acpV2.SessionUpdate.isToolCallUpdate(update) && update.toolCallId === "command")).toEqual([null]);
+            expect(metadata(update => acpV2.SessionUpdate.isToolCallUpdate(update) && update.toolCallId === "mcp"))
+                .toEqual([null, {is_mcp_tool_call: true}]);
+            expect(current).toContainEqual(expect.objectContaining({sessionUpdate: "tool_call_update", toolCallId: "mcp",
+                title: "docs: lookup", rawInput: {server: "docs", tool: "lookup", arguments: {}}}));
+            expect(metadata(update => acpV2.SessionUpdate.isCompactionUpdate(update) && update.compactionId === "compaction")).toEqual([null]);
+        }
     });
 
-    it('leaves the reviewer prompt visible on v1 (regression pin: hiding is v2 only)', async () => {
+    it('keeps the reviewer prompt visible and replays the review body once on v1', async () => {
         const fixture = createCodexMockTestFixture();
         const agent = fixture.getCodexAcpAgent();
         const codexAcpClient = fixture.getCodexAcpClient();
@@ -365,16 +415,20 @@ describe('ACP v2 resume replay: review-mode ids, reviewer-prompt hiding, primers
         await agent.initialize({protocolVersion: 1});
         await agent.loadSession({sessionId, cwd, mcpServers: []});
 
-        const userChunkTexts = fixture.getAcpConnectionEvents([])
+        const updates = fixture.getAcpConnectionEvents([])
             .filter((event) => event.method === "sessionUpdate")
-            .map((event) => event.args[0].update)
-            .filter((update: {sessionUpdate: string}) => update.sessionUpdate === "user_message_chunk")
-            .map((update: {content: {type: string; text?: string}}) => (
-                update.content.type === "text" ? update.content.text : null
-            ));
-
-        // v1 is unchanged by the hiding rule: both userMessages, including the reviewer prompt, replay.
-        expect(userChunkTexts).toEqual(["Please review my changes", "Reply with just OK."]);
+            .map((event) => event.args[0].update);
+        const texts = (kind: "agent_message_chunk" | "user_message_chunk") =>
+            updates.filter(update => update.sessionUpdate === kind).map(update => update.content.text);
+        expect(texts("user_message_chunk")).toEqual(["Please review my changes", "Reply with just OK."]);
+        expect(texts("agent_message_chunk")).toEqual([
+            "Entered review mode: Review the diff\n\n", "Exited review mode.\n\n", "Review complete.",
+            "OK",
+            "Entered review mode: Second review\n\n", "Exited review mode: All good\n\n", "Second review complete.",
+            "Exited review mode: Earlier finding.\n\n", "Earlier finding.",
+            "Exited review mode.\n\n", "Review was interrupted. Please re-run /review and wait for it to complete.",
+            "Exited review mode: Final finding.\n\n",
+        ]);
     });
 });
 
@@ -438,5 +492,161 @@ describe('ACP v2 resume replay: native path primers and determinism', () => {
         });
 
         expect(messageIdSequence(secondUpdates)).toEqual(messageIdSequence(firstUpdates));
+    });
+});
+
+describe('resume replay of Codex file citations and heartbeat blocks', () => {
+    const citationTurns: Thread["turns"] = [{
+        id: T2_ID,
+        clientTurnId: null,
+        rootTurnId: null,
+        itemsView: "full",
+        status: "completed",
+        error: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+        items: [{
+            type: "agentMessage",
+            id: "cited-reply",
+            text: 'The limit is 12.\n\n:codex-file-citation{path="policy.txt" purpose="source"}',
+            phase: null,
+            moderation: null,
+            memoryCitation: null,
+            delivery: null,
+            questions: null,
+        }, ...[
+            ["monitor-reply", "Nothing new.\n\n<heartbeat>\n<automation_id>monitor</automation_id>\n<decision>NOTIFY</decision>\n<message>Done.</message>\n</heartbeat>"],
+            ["heartbeat-only-reply", "<heartbeat><automation_id>monitor</automation_id><decision>DONT_NOTIFY</decision></heartbeat>"],
+        ].map(([id, text]) => ({
+            type: "agentMessage" as const, id: id!, text: text!,
+            phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null,
+        }))],
+    }];
+
+    afterEach(() => {
+        vi.clearAllMocks();
+        expectConformingV2SessionUpdates();
+    });
+
+    it('replays citations as Markdown file links and drops heartbeat blocks on v2', async () => {
+        const {connection, updates} = await connectV2Client({replayTurns: citationTurns});
+        try {
+            await connection.agent.request(acpV2.methods.agent.session.resume, {
+                sessionId,
+                cwd,
+                replayFrom: {type: "start"},
+            });
+        } finally {
+            connection.close();
+        }
+
+        const chunks = updates.filter(({update}) => update.sessionUpdate === "agent_message_chunk");
+        await expect(dump(chunks)).toMatchFileSnapshot('data/v2-resume-replay-file-citations.json');
+    });
+
+    it('replays citations as Markdown file links and drops heartbeat blocks on v1', async () => {
+        const fixture = createCodexMockTestFixture();
+        const agent = fixture.getCodexAcpAgent();
+        const codexAcpClient = fixture.getCodexAcpClient();
+        const appServer = fixture.getCodexAppServerClient();
+        codexAcpClient.readAuthRequirement = vi.fn().mockResolvedValue({required: false, account: null});
+        codexAcpClient.getAccount = vi.fn().mockResolvedValue({account: null, requiresOpenaiAuth: false});
+        codexAcpClient.listSkills = vi.fn().mockResolvedValue({data: []});
+        const model = createTestModel();
+        appServer.listModels = vi.fn().mockResolvedValue({data: [model], nextCursor: null});
+        appServer.threadResume = vi.fn().mockResolvedValue({
+            thread: createThread(),
+            model: model.id,
+            modelProvider: "openai",
+            cwd,
+            approvalPolicy: "never",
+            sandbox: {type: "dangerFullAccess"},
+            reasoningEffort: model.defaultReasoningEffort,
+        });
+        appServer.threadReadWithHistory = vi.fn().mockResolvedValue({thread: createThread({turns: citationTurns})});
+
+        await agent.initialize({protocolVersion: 1});
+        await agent.loadSession({sessionId, cwd, mcpServers: []});
+
+        const chunks = fixture.getAcpConnectionEvents([])
+            .filter((event) => event.method === "sessionUpdate")
+            .map((event) => event.args[0].update)
+            .filter((update: {sessionUpdate: string}) => update.sessionUpdate === "agent_message_chunk");
+        await expect(dump(chunks)).toMatchFileSnapshot('data/v1-load-session-file-citations.json');
+    });
+});
+
+describe('resume replay of async question answers', () => {
+    const reply = '<send_user_message_question_reply>\n[{"answer":"Staging\\n\\nbut only for now","question":"Which environment?","questionItemId":"[\\"request_user_input_async\\",\\"call-question\\",0]"}]\n</send_user_message_question_reply>';
+    const answerTurns: Thread["turns"] = [{
+        id: T2_ID,
+        clientTurnId: null,
+        rootTurnId: null,
+        itemsView: "full",
+        status: "completed",
+        error: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+        items: [
+            {type: "userMessage", id: "answer", clientId: null, content: [{type: "text", text: reply, text_elements: []}]},
+            {type: "userMessage", id: "quoted", clientId: null, content: [{type: "text", text: `Quoted: ${reply}`, text_elements: []}]},
+        ],
+    }];
+
+    afterEach(() => {
+        vi.clearAllMocks();
+        expectConformingV2SessionUpdates();
+    });
+
+    it('replays v2 answers as completed interactions and keeps quoted envelopes as messages', async () => {
+        const {connection, updates} = await connectV2Client({replayTurns: answerTurns});
+        try {
+            await connection.agent.request(acpV2.methods.agent.session.resume, {
+                sessionId,
+                cwd,
+                replayFrom: {type: "start"},
+            });
+        } finally {
+            connection.close();
+        }
+
+        const interactions = updates.filter(({update}) => update.sessionUpdate === "tool_call_update");
+        const chunks = updates.filter(({update}) => update.sessionUpdate === "user_message_chunk");
+        expect(chunks).toHaveLength(1);
+        expect(chunks[0]?.update).toMatchObject({messageId: "quoted"});
+        await expect(dump([...interactions, ...chunks])).toMatchFileSnapshot('data/v2-resume-replay-async-question-answers.json');
+    });
+
+    it('replays answers as the questions and their answers on v1', async () => {
+        const fixture = createCodexMockTestFixture();
+        const agent = fixture.getCodexAcpAgent();
+        const codexAcpClient = fixture.getCodexAcpClient();
+        const appServer = fixture.getCodexAppServerClient();
+        codexAcpClient.readAuthRequirement = vi.fn().mockResolvedValue({required: false, account: null});
+        codexAcpClient.getAccount = vi.fn().mockResolvedValue({account: null, requiresOpenaiAuth: false});
+        codexAcpClient.listSkills = vi.fn().mockResolvedValue({data: []});
+        const model = createTestModel();
+        appServer.listModels = vi.fn().mockResolvedValue({data: [model], nextCursor: null});
+        appServer.threadResume = vi.fn().mockResolvedValue({
+            thread: createThread(),
+            model: model.id,
+            modelProvider: "openai",
+            cwd,
+            approvalPolicy: "never",
+            sandbox: {type: "dangerFullAccess"},
+            reasoningEffort: model.defaultReasoningEffort,
+        });
+        appServer.threadReadWithHistory = vi.fn().mockResolvedValue({thread: createThread({turns: answerTurns})});
+
+        await agent.initialize({protocolVersion: 1});
+        await agent.loadSession({sessionId, cwd, mcpServers: []});
+
+        const chunks = fixture.getAcpConnectionEvents([])
+            .filter((event) => event.method === "sessionUpdate")
+            .map((event) => event.args[0].update)
+            .filter((update: {sessionUpdate: string}) => update.sessionUpdate === "user_message_chunk");
+        await expect(dump(chunks)).toMatchFileSnapshot('data/v1-load-session-async-question-answers.json');
     });
 });

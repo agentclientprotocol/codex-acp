@@ -10,10 +10,14 @@
     "rawInputRendering",
     "planContentDelta",
     "codexHooks",
+    "modelList",
+    "knownModels",
     "sessionIndex",
+    "sessionBatchGet",
     "sessionArchive",
     "sessionRename",
-    "sessionListSubscribe"
+    "sessionListSubscribe",
+    "sessionWorktrees"
   ],
   "airWithoutSessionIndex": [
     "sessionFailure",
@@ -25,7 +29,9 @@
     "recommendedValue",
     "rawInputRendering",
     "planContentDelta",
-    "codexHooks"
+    "codexHooks",
+    "modelList",
+    "knownModels"
   ],
   "plain": null
 }

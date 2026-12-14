@@ -1,11 +1,11 @@
-import type * as acp from "@agentclientprotocol/sdk";
-import type {AvailableCommand} from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
+import type {AvailableCommand} from "@agentclientprotocol/sdk/unstable";
 import {ACPSessionConnection, type AcpClientConnection} from "./ACPSessionConnection";
 import {AIR_COMMAND_ACTION_KEY, AIR_SKILL_PATH_KEY, airOnlyMeta} from "./AirExtension";
 import type {CodexAcpClient} from "./CodexAcpClient";
-import type {RateLimitSnapshot, ReviewTarget, SkillsListEntry, SkillsListParams, TurnCompletedNotification} from "./app-server/v2";
+import type {RateLimitSnapshot, ReviewTarget, SkillsListEntry, SkillsListParams, SpendControlUnit, TurnCompletedNotification} from "./app-server/v2";
 import type {SessionState} from "./CodexAcpServer";
-import {createRateLimitsMap, type RateLimitsMap} from "./RateLimitsMap";
+import {formatRateLimitWindow, type RateLimitsMap} from "./RateLimitsMap";
 import type {TokenCount} from "./TokenCount";
 import {logger} from "./Logger";
 import {MCP_COMMAND_INPUT_HINT, McpCommand} from "./mcp/McpCommand";
@@ -46,6 +46,15 @@ export type CommandHandleOptions = {
 
 export type LogoutHandler = () => void | Promise<void>;
 
+/** How long a `skills/changed` burst settles before the commands are listed again. */
+const SKILLS_CHANGED_PUBLISH_DELAY_MS = 300;
+
+/** How long a `skills/changed` burst may hold the publish back before it goes out anyway. */
+const SKILLS_CHANGED_PUBLISH_MAX_DELAY_MS = 2_000;
+
+/** A publish that waits out a burst of skill file changes, and the moment it stops waiting for more. */
+type PendingSkillsPublish = {timer: ReturnType<typeof setTimeout>; deadline: number};
+
 export class CodexCommands {
     private readonly connection: AcpClientConnection;
     private readonly codexAcpClient: CodexAcpClient;
@@ -54,6 +63,12 @@ export class CodexCommands {
     private readonly mcpCommand: McpCommand;
     /** The commands that each session got last, to skip a publish that changes nothing. */
     private readonly published = new WeakMap<SessionState, string>();
+    /** The pending publish of each session whose skills changed, so one burst of file changes lists once. */
+    private readonly pendingSkillsPublishes = new WeakMap<SessionState, PendingSkillsPublish>();
+    /** The publish each session started last, so a slower earlier one does not overwrite its list. */
+    private readonly publishRevisions = new WeakMap<SessionState, number>();
+    /** Latest completed list, also used by v2 setup responses after history replay. */
+    private readonly snapshots = new WeakMap<SessionState, {revision: number; commands: AvailableCommand[]}>();
 
     constructor(
         connection: AcpClientConnection,
@@ -61,12 +76,81 @@ export class CodexCommands {
         runWithProcessCheck: <T>(operation: () => Promise<T>) => Promise<T>,
         onLogout: LogoutHandler,
         mcpServerSignIn: McpServerSignIn,
+        private readonly readRateLimits: () => Promise<RateLimitsMap>,
     ) {
         this.connection = connection;
         this.codexAcpClient = codexAcpClient;
         this.runWithProcessCheck = runWithProcessCheck;
         this.onLogout = onLogout;
         this.mcpCommand = new McpCommand(codexAcpClient, runWithProcessCheck, mcpServerSignIn);
+    }
+
+    /**
+     * Lists the skills again and publishes the commands once the skill files settle.
+     *
+     * Codex watches the skill files and reports every change as `skills/changed`, naming nothing that changed, so
+     * the list is the only way to learn what a session has now. An editor that writes a skill, or a checkout that
+     * adds one, fires several of those notifications, so the publish waits out the burst. Each session keeps one
+     * pending publish, and a publish that changes no command sends nothing.
+     */
+    publishOnSkillsChanged(sessionState: SessionState, shouldPublish: () => boolean): void {
+        const pending = this.pendingSkillsPublishes.get(sessionState);
+        clearTimeout(pending?.timer);
+        // A checkout, or a watcher that keeps writing, would otherwise push the publish out forever.
+        const deadline = pending?.deadline ?? Date.now() + SKILLS_CHANGED_PUBLISH_MAX_DELAY_MS;
+        const delay = Math.max(0, Math.min(SKILLS_CHANGED_PUBLISH_DELAY_MS, deadline - Date.now()));
+        const timer = setTimeout(() => {
+            this.pendingSkillsPublishes.delete(sessionState);
+            void this.publish(sessionState, shouldPublish, true);
+        }, delay);
+        // The adapter must not stay alive for a publish that no one waits for.
+        timer.unref?.();
+        this.pendingSkillsPublishes.set(sessionState, {timer, deadline});
+    }
+
+    /** Drops the publish a closing session was still waiting out. */
+    cancelPendingSkillsPublish(sessionState: SessionState): void {
+        const pending = this.pendingSkillsPublishes.get(sessionState);
+        if (pending === undefined) {
+            return;
+        }
+        clearTimeout(pending.timer);
+        this.pendingSkillsPublishes.delete(sessionState);
+    }
+
+    /** Loads v2's initial commands without sending an initial notification. */
+    async initialize(sessionState: SessionState, shouldPublish: () => boolean): Promise<void> {
+        try {
+            if (shouldPublish()) {
+                await this.loadCommands(sessionState);
+            }
+        } catch (err) {
+            if (shouldPublish()) {
+                logger.error(`Failed to load initial commands for session ${sessionState.sessionId}`, err);
+            }
+        }
+    }
+
+    /** Takes the response snapshot and seeds change detection for later notifications. */
+    initialCommands(sessionState: SessionState): AvailableCommand[] {
+        const commands = this.snapshots.get(sessionState)?.commands ?? [];
+        this.published.set(sessionState, JSON.stringify(commands));
+        return commands;
+    }
+
+    private async loadCommands(sessionState: SessionState): Promise<{revision: number; commands: AvailableCommand[]}> {
+        const revision = (this.publishRevisions.get(sessionState) ?? 0) + 1;
+        this.publishRevisions.set(sessionState, revision);
+        const skillsResponse = await this.runWithProcessCheck(() => this.codexAcpClient.listSkills(this.createSkillsListParams(sessionState)));
+        const commands = this.buildAvailableCommands(
+            skillsResponse?.data ?? [],
+            sessionState.clientCapabilities.airClient,
+        );
+        // A slower initial read must not replace a newer list published during setup or replay.
+        if ((this.snapshots.get(sessionState)?.revision ?? 0) < revision) {
+            this.snapshots.set(sessionState, {revision, commands});
+        }
+        return {revision, commands};
     }
 
     /** Sends the available commands. With `onlyChanges`, it sends nothing when the commands did not change. */
@@ -79,11 +163,11 @@ export class CodexCommands {
             if (!shouldPublish()) {
                 return;
             }
-            const skillsResponse = await this.runWithProcessCheck(() => this.codexAcpClient.listSkills(this.createSkillsListParams(sessionState)));
-            const availableCommands = this.buildAvailableCommands(
-                skillsResponse?.data ?? [],
-                sessionState.clientCapabilities.airClient,
-            );
+            const {revision, commands: availableCommands} = await this.loadCommands(sessionState);
+            // A publish that started later already listed the skills, and its list is the newer one.
+            if (this.publishRevisions.get(sessionState) !== revision) {
+                return;
+            }
             if (availableCommands.length === 0 || !shouldPublish()) {
                 return;
             }
@@ -140,7 +224,7 @@ export class CodexCommands {
      * See the original cli commands documentation here: https://developers.openai.com/codex/cli/slash-commands/
      * Only AIR gets a command action, in `_meta.jetbrains.air.commandAction`.
      */
-    private getBuiltinCommands(airClient: boolean): AvailableCommand[] {
+    getBuiltinCommands(airClient: boolean): AvailableCommand[] {
         const commandAction = (action: Record<string, unknown>) => {
             const meta = airOnlyMeta(airClient, AIR_COMMAND_ACTION_KEY, action);
             return meta ? {_meta: meta} : {};
@@ -281,6 +365,11 @@ export class CodexCommands {
         if (commandName.startsWith("$")) return { handled: false };
 
         const sessionId = sessionState.sessionId;
+        const sendReply = async (text: string) => {
+            if (options.signal?.aborted) return;
+            const session = new ACPSessionConnection(this.connection, sessionId);
+            await session.update(createAgentTextMessageChunk(text));
+        };
         switch (commandName) {
             case "plan": {
                 if (command.rest.length > 0) {
@@ -300,7 +389,7 @@ export class CodexCommands {
                     (turnId) => options.onTurnStarted?.(turnId, sessionId),
                     options.onCommandAccepted,
                 ));
-                return { handled: true, ...(turnCompleted === undefined ? {} : {turnCompleted}) };
+                return { handled: true, turnCompleted };
             }
             case "goal": {
                 return await this.runGoalCommand(sessionState, command.rest, options);
@@ -334,10 +423,8 @@ export class CodexCommands {
                 return { handled: true, turnCompleted };
             }
             case "status": {
-                await this.refreshRateLimits(sessionState);
-                const session = new ACPSessionConnection(this.connection, sessionId);
-                const message = this.buildStatusMessage(sessionState);
-                await session.update(createAgentTextMessageChunk(message));
+                await this.refreshRateLimits(sessionState, options.signal);
+                await sendReply(this.buildStatusMessage(sessionState));
                 return { handled: true };
             }
             case "rename": {
@@ -353,8 +440,7 @@ export class CodexCommands {
             case "logout": {
                 await this.runWithProcessCheck(() => this.codexAcpClient.logout());
                 await this.onLogout();
-                const session = new ACPSessionConnection(this.connection, sessionId);
-                await session.update(createAgentTextMessageChunk("Logged out from Codex account."));
+                await sendReply("Logged out from Codex account.");
                 return { handled: true };
             }
             case "skills": {
@@ -367,17 +453,12 @@ export class CodexCommands {
                 const text = lines.length > 0
                     ? ["Available skills:", ...lines].join("\n")
                     : "No skills configured.";
-                const session = new ACPSessionConnection(this.connection, sessionId);
-                await session.update(createAgentTextMessageChunk(text));
+                await sendReply(text);
                 return { handled: true };
             }
             case "mcp": {
                 const text = await this.mcpCommand.run(command.rest, sessionState, options.signal);
-                if (text === null) {
-                    return { handled: true };
-                }
-                const session = new ACPSessionConnection(this.connection, sessionId);
-                await session.update(createAgentTextMessageChunk(text));
+                if (text !== null) await sendReply(text);
                 return { handled: true };
             }
             default:
@@ -500,12 +581,15 @@ export class CodexCommands {
             sessionState.lastTokenUsage,
             sessionState.modelContextWindow
         );
+        const permissionLine = agentMode.permissionProfileId
+            ? `**Permission profile:** ${agentMode.permissionProfileId}`
+            : `**Sandbox:** ${agentMode.sandboxMode}`;
 
         const lines = [
             `**Model:** ${sessionState.currentModelId}`,
             `**Directory:** ${sessionState.cwd}`,
             `**Approval:** ${agentMode.approvalPolicy}`,
-            `**Sandbox:** ${agentMode.sandboxMode}`,
+            permissionLine,
             `**Account:** ${accountText}`,
             `**Session:** \`${sessionState.sessionId}\``,
             ``,
@@ -517,12 +601,10 @@ export class CodexCommands {
         return lines.join("  \n");
     }
 
-    private async refreshRateLimits(sessionState: SessionState): Promise<void> {
+    private async refreshRateLimits(sessionState: SessionState, signal?: AbortSignal): Promise<void> {
         try {
-            const response = await this.runWithProcessCheck(() => this.codexAcpClient.getRateLimits());
-            if (response) {
-                sessionState.rateLimits = createRateLimitsMap(response);
-            }
+            const rates = await this.readRateLimits();
+            if (!signal?.aborted) sessionState.rateLimits = rates;
         } catch (err) {
             logger.error(`Failed to refresh rate limits for session ${sessionState.sessionId}`, err);
         }
@@ -587,17 +669,11 @@ export class CodexCommands {
         const lines: string[] = [];
         const prefix = limitName ? `${limitName} ` : "";
 
-        if (rateLimits.primary) {
-            const percentLeft = Math.round(100 - rateLimits.primary.usedPercent);
-            const resetText = this.formatResetTime(rateLimits.primary.resetsAt);
-            const label = this.formatWindowLabel(rateLimits.primary.windowDurationMins);
-            lines.push(`**${prefix}${label}:** ${percentLeft}% left${resetText}`);
-        }
-
-        if (rateLimits.secondary) {
-            const percentLeft = Math.round(100 - rateLimits.secondary.usedPercent);
-            const resetText = this.formatResetTime(rateLimits.secondary.resetsAt);
-            const label = this.formatWindowLabel(rateLimits.secondary.windowDurationMins);
+        for (const window of [rateLimits.primary, rateLimits.secondary]) {
+            if (!window) continue;
+            const percentLeft = Math.round(100 - window.usedPercent);
+            const resetText = this.formatResetTime(window.resetsAt);
+            const label = formatRateLimitWindow(window.windowDurationMins)?.label ?? "Limit";
             lines.push(`**${prefix}${label}:** ${percentLeft}% left${resetText}`);
         }
 
@@ -611,14 +687,16 @@ export class CodexCommands {
 
         if (rateLimits.individualLimit) {
             const limit = rateLimits.individualLimit;
-            const used = this.formatCreditAmount(limit.used);
-            const total = this.formatCreditAmount(limit.limit);
+            const unit = limit.unit ?? "credit";
+            const used = this.formatSpendAmount(limit.used, unit);
+            const total = this.formatSpendAmount(limit.limit, unit);
             if (used !== null && total !== null) {
                 const percentLeft = Math.round(Math.min(100, Math.max(0, limit.remainingPercent)));
                 const resetDate = new Date(limit.resetsAt * 1000)
                     .toLocaleDateString("en-US", {month: "short", day: "numeric"});
+                const units = unit === "credit" ? " credits" : "";
                 lines.push(
-                    `**${prefix}individual spend limit:** ${percentLeft}% left (${used} of ${total} credits used; resets ${resetDate})`,
+                    `**${prefix}individual spend limit:** ${percentLeft}% left (${used} of ${total}${units} used; resets ${resetDate})`,
                 );
             }
         }
@@ -626,7 +704,7 @@ export class CodexCommands {
         return lines;
     }
 
-    private formatCreditAmount(raw: string): string | null {
+    private formatSpendAmount(raw: string, unit: SpendControlUnit): string | null {
         const trimmed = raw.trim();
         if (trimmed.length === 0) {
             return null;
@@ -635,25 +713,10 @@ export class CodexCommands {
         if (!Number.isFinite(value) || value < 0) {
             return null;
         }
+        if (unit === "usd") {
+            return value.toLocaleString("en-US", {style: "currency", currency: "USD"});
+        }
         return Math.round(value).toLocaleString("en-US");
-    }
-
-    private formatWindowLabel(windowDurationMins: number | null): string {
-        if (windowDurationMins === null) {
-            return "Limit";
-        }
-        if (windowDurationMins < 60) {
-            return `${windowDurationMins}m limit`;
-        }
-        if (windowDurationMins < 1440) {
-            const hours = Math.round(windowDurationMins / 60);
-            return `${hours}h limit`;
-        }
-        if (windowDurationMins < 10080) {
-            const days = Math.round(windowDurationMins / 1440);
-            return `${days}d limit`;
-        }
-        return "Weekly limit";
     }
 
     private formatResetTime(resetsAt: number | null): string {

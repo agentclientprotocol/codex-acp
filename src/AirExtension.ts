@@ -1,4 +1,5 @@
-import type {ClientCapabilities} from "@agentclientprotocol/sdk";
+import type {ClientCapabilities} from "@agentclientprotocol/sdk/unstable";
+import type {ACPSessionConnection} from "./ACPSessionConnection";
 
 /**
  * Wire names for the versioned JetBrains AIR ACP extension.
@@ -19,6 +20,7 @@ export const AIR_CUSTOM_INSTRUCTIONS_KEY = "customInstructions";
 export const AIR_NATIVE_SUBAGENT_SESSIONS_KEY = "nativeSubagentSessions";
 export const AIR_ASYNC_TASKS_KEY = "asyncTasks";
 export const AIR_RECOMMENDED_CONFIG_VALUE_KEY = "recommendedValue";
+export const AIR_MODEL_REASONING_EFFORTS_KEY = "reasoningEfforts";
 export const AIR_ASYNC_TASKS_BACKGROUNDED_KEY = "backgrounded";
 export const AIR_AGENT_FILE_CHANGE_REPORT_REQUEST_KEY = "agentFileChangeReportRequest";
 export const AIR_MESSAGE_PHASE_KEY = "phase";
@@ -33,7 +35,11 @@ export const AIR_PLAN_CONTENT_DELTA_KEY = "planContentDelta";
 export const AIR_CODEX_HOOKS_KEY = "codexHooks";
 export const AIR_CONTENT_DELTA_KEY = "contentDelta";
 export const AIR_SUBAGENT_KEY = "subagent";
+export const AIR_SESSION_REWIND_KEY = "sessionRewind";
 export const AIR_CUSTOM_ANSWER_KEY = "customAnswer";
+export const AIR_CUSTOM_ANSWER_FIELDS_KEY = "customAnswerFields";
+export const AIR_MODEL_LIST_KEY = "modelList";
+export const AIR_KNOWN_MODELS_KEY = "knownModels";
 /**
  * The root `_meta` spelling of {@link AIR_CUSTOM_ANSWER_KEY} that released AIR versions read.
  * Remove it when the ACP registry no longer serves AIR versions that read only this spelling.
@@ -47,6 +53,14 @@ export function withAirMeta(
     key: string,
     value: unknown,
 ): Record<string, unknown> {
+    return withAirMetadata(meta, {[key]: value});
+}
+
+/** Compose AIR-owned fields; this is a producer operation, not a protocol metadata merge. */
+export function withAirMetadata(
+    meta: Record<string, unknown> | null | undefined,
+    fields: Record<string, unknown>,
+): Record<string, unknown> {
     const root = asRecord(meta);
     const jetbrains = asRecord(root[JETBRAINS_META_KEY]);
     const air = asRecord(jetbrains[AIR_META_KEY]);
@@ -57,10 +71,20 @@ export function withAirMeta(
             [AIR_META_KEY]: {
                 ...air,
                 [AIR_EXTENSION_VERSION_KEY]: AIR_EXTENSION_VERSION,
-                [key]: value,
+                ...fields,
             },
         },
     };
+}
+
+/** A v2 session patch replaces the whole JetBrains value, so compose it at publication time. */
+export function publishAirSessionMetadata(session: ACPSessionConnection, key: string, value: unknown): Promise<void> {
+    if (session.protocolVersion === 2) {
+        return session.patchSessionMetadata(current => ({
+            [JETBRAINS_META_KEY]: withAirMeta(current, key, value)[JETBRAINS_META_KEY],
+        }));
+    }
+    return session.update({sessionUpdate: "session_info_update", _meta: withAirMeta(undefined, key, value)});
 }
 
 /**
@@ -107,8 +131,29 @@ export function airCustomInstructions(meta: unknown): string | undefined {
     return typeof instructions === "string" ? instructions : undefined;
 }
 
+/**
+ * Read the model list revision from `providers/set` metadata: `modelList.revision`, a whole number that is
+ * not negative. Another value is ignored, as an absent one.
+ */
+export function airModelListRevision(meta: unknown): number | null {
+    const root = asRecord(meta);
+    const jetbrains = asRecord(root[JETBRAINS_META_KEY]);
+    const air = asRecord(jetbrains[AIR_META_KEY]);
+    const revision = asRecord(air[AIR_MODEL_LIST_KEY])["revision"];
+    return typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0 ? revision : null;
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
     return value !== null && typeof value === "object" && !Array.isArray(value)
         ? value as Record<string, unknown>
         : {};
+}
+
+/** Whether property metadata marks a text companion to a choice. */
+export function isAirCustomAnswer(meta: unknown): boolean {
+    const root = asRecord(meta);
+    const air = asRecord(asRecord(root[JETBRAINS_META_KEY])[AIR_META_KEY]);
+    const marker = air[AIR_CUSTOM_ANSWER_KEY] === undefined
+        ? root[LEGACY_AIR_CUSTOM_ANSWER_KEY] : air[AIR_CUSTOM_ANSWER_KEY];
+    return marker === true;
 }

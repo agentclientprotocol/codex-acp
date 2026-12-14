@@ -3,13 +3,15 @@
     "sessionFailure",
     "agentFileChangeReport",
     "customInstructions",
-    "nativeSubagentSessions",
-    "asyncTasks",
     "recommendedValue",
+    "modelList",
+    "knownModels",
     "sessionIndex",
+    "sessionBatchGet",
     "sessionArchive",
     "sessionRename",
-    "sessionListSubscribe"
+    "sessionListSubscribe",
+    "sessionWorktrees"
   ],
   "list": {
     "sessions": [

@@ -1,0 +1,16 @@
+[
+  "state:running",
+  "prompt_response",
+  "turn/started",
+  "item/started",
+  "item/completed",
+  "turn/completed",
+  "turn/start",
+  "state:idle",
+  "state:running",
+  "turn/started",
+  "item/completed",
+  "prompt_response",
+  "turn/completed",
+  "state:idle"
+]

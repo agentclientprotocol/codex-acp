@@ -1,13 +1,66 @@
 import {describe, expect, it, vi} from "vitest";
-import * as acp from "@agentclientprotocol/sdk";
-import {createCodexMockTestFixture, createTestSessionState} from "../acp-test-utils";
+import * as acp from "@agentclientprotocol/sdk/unstable";
+import {createCodexMockTestFixture, createTestSessionState, stubGatewayModelListing} from "../acp-test-utils";
 import {CodexAcpClient, CUSTOM_GATEWAY_PROVIDER_ID, OPENAI_PROVIDER_ID} from "../../CodexAcpClient";
+import {readBundledModelCatalog} from "../../ModelCatalog";
+
+vi.mock("../../ModelCatalog", async (importOriginal) => ({
+    ...await importOriginal<typeof import("../../ModelCatalog")>(),
+    readBundledModelCatalog: vi.fn(async () => ({
+        models: [{slug: "model-id", visibility: "list", priority: 1, base_instructions: "instructions", context_window: 272_000}],
+    })),
+}));
+
+/** A client for a provider restart that resumes each session with no models. */
+function replacementClient(): CodexAcpClient {
+    const replacement = createCodexMockTestFixture().getCodexAcpClient();
+    vi.spyOn(replacement, "initialize").mockResolvedValue();
+    vi.spyOn(replacement, "resumeSession").mockResolvedValue({models: []} as never);
+    vi.spyOn(replacement, "fetchAvailableModels").mockResolvedValue([]);
+    return replacement;
+}
+
+/** The routing of an AIR proxy, with the model list revision in `_meta` when it is given. */
+function proxy(revision?: number) {
+    return {
+        providerId: OPENAI_PROVIDER_ID,
+        apiType: "openai",
+        baseUrl: "https://proxy.example/v1",
+        headers: {Authorization: "Bearer proxy"},
+        ...(revision === undefined ? {} : {_meta: {jetbrains: {air: {modelList: {revision}}}}}),
+    };
+}
+
+/**
+ * An initialized agent with one open session whose provider restart starts `replacement`. The proxy lists one model of
+ * an `x_air` listing of version 1, with the number of the listing as its revision.
+ */
+async function modelListAgent() {
+    const replacement = replacementClient();
+    const restart = vi.fn().mockResolvedValue(replacement);
+    const agent = createCodexMockTestFixture(restart).getCodexAcpAgent();
+    await agent.initialize({protocolVersion: acp.PROTOCOL_VERSION});
+    const sessions = (agent as unknown as {sessions: Map<string, ReturnType<typeof createTestSessionState>>}).sessions;
+    sessions.set("thread-1", createTestSessionState({sessionId: "thread-1"}));
+    const fetchMock = vi.fn(async (_url: string) => Response.json({object: "list", data: [
+        {id: "vendor/model-id", x_air: {v: 1, key: "model", behavesAs: "model-id"}},
+    ], x_air: {v: 1}}, {headers: {"X-Air-Model-List-Revision": String(fetchMock.mock.calls.length)}}));
+    vi.stubGlobal("fetch", fetchMock);
+    return {agent, replacement, restart, fetchMock};
+}
+
+/** The `model_catalog_json` override that the app-server of `client` starts with. */
+function catalogOf(client: CodexAcpClient): string | undefined {
+    return client.providerStartupConfig().args.find(arg => arg.startsWith("model_catalog_json="));
+}
 
 async function expectInvalidParams(fn: () => unknown): Promise<void> {
     const caught = await Promise.resolve().then(fn).catch((err: unknown) => err);
     expect(caught).toBeInstanceOf(acp.RequestError);
     expect((caught as acp.RequestError).code).toBe(-32602);
 }
+
+stubGatewayModelListing(["model-id"]);
 
 describe("Configurable LLM providers (providers/*)", () => {
     it("advertises the providers capability in initialize", async () => {
@@ -36,7 +89,7 @@ describe("Configurable LLM providers (providers/*)", () => {
         });
     });
 
-    it("restores the startup-configured proxy after the last override is disabled", () => {
+    it("restores the startup-configured proxy after the last override is disabled", async () => {
         const fixture = createCodexMockTestFixture();
         const client = new CodexAcpClient(fixture.getCodexAppServerClient(), {
             model_provider: "company-proxy",
@@ -44,11 +97,11 @@ describe("Configurable LLM providers (providers/*)", () => {
                 "company-proxy": {base_url: "https://proxy.example/openai/v1"},
             },
         });
-        client.setProvider({
+        client.setProvider(await client.prepareProvider({
             providerId: OPENAI_PROVIDER_ID,
             apiType: "openai",
             baseUrl: "https://temporary.example/openai/v1",
-        });
+        }));
 
         client.disableProvider({providerId: OPENAI_PROVIDER_ID});
 
@@ -58,10 +111,10 @@ describe("Configurable LLM providers (providers/*)", () => {
         });
     });
 
-    it("reflects set routing in list without echoing headers", () => {
+    it("reflects set routing in list without echoing headers", async () => {
         const fixture = createCodexMockTestFixture();
         const agent = fixture.getCodexAcpAgent();
-        agent.setProvider({
+        await agent.setProvider({
             providerId: OPENAI_PROVIDER_ID,
             apiType: "openai",
             baseUrl: "https://llm-gateway.corp.example.com/openai/v1",
@@ -107,10 +160,10 @@ describe("Configurable LLM providers (providers/*)", () => {
         }));
     });
 
-    it("restores native OpenAI routing after disable", () => {
+    it("restores native OpenAI routing after disable", async () => {
         const fixture = createCodexMockTestFixture();
         const agent = fixture.getCodexAcpAgent();
-        agent.setProvider({
+        await agent.setProvider({
             providerId: OPENAI_PROVIDER_ID,
             apiType: "openai",
             baseUrl: "https://example.com",
@@ -142,7 +195,7 @@ describe("Configurable LLM providers (providers/*)", () => {
         const threadStartSpy = vi.spyOn(codexAppServerClient, "threadStart")
             .mockRejectedValue(new Error("stop after capturing config"));
 
-        agent.setProvider({
+        await agent.setProvider({
             providerId: OPENAI_PROVIDER_ID,
             apiType: "openai",
             baseUrl: "https://llm-gateway.corp.example.com/openai/v1",
@@ -154,6 +207,7 @@ describe("Configurable LLM providers (providers/*)", () => {
         expect(threadStartSpy).toHaveBeenCalledWith(expect.objectContaining({
             modelProvider: CUSTOM_GATEWAY_PROVIDER_ID,
             config: expect.objectContaining({
+                features: expect.objectContaining({unbounded_connection_retries: false}),
                 model_providers: expect.objectContaining({
                     [CUSTOM_GATEWAY_PROVIDER_ID]: expect.objectContaining({
                         base_url: "https://llm-gateway.corp.example.com/openai/v1",
@@ -166,6 +220,7 @@ describe("Configurable LLM providers (providers/*)", () => {
                 }),
             }),
         }));
+        expect(codexAcpClient.auxiliaryThreadConfig()).toEqual({features: {unbounded_connection_retries: false}});
     });
 
     it("keeps native session creation unchanged when the providers API is unused", async () => {
@@ -191,6 +246,32 @@ describe("Configurable LLM providers (providers/*)", () => {
                 }),
             }),
         }));
+        expect(threadStartSpy.mock.calls[0]![0].config?.["features"])
+            .not.toHaveProperty("unbounded_connection_retries");
+        expect(codexAcpClient.auxiliaryThreadConfig()).toBeNull();
+    });
+
+    it.each([
+        ["a features table", {features: {unbounded_connection_retries: true}}],
+        ["a dotted key", {"features.unbounded_connection_retries": true}],
+    ])("keeps unbounded connection retries that the session config enables with %s", async (_name, sessionConfig) => {
+        const fixture = createCodexMockTestFixture();
+        const codexAppServerClient = fixture.getCodexAppServerClient();
+        const codexAcpClient = new CodexAcpClient(codexAppServerClient, sessionConfig);
+        const threadStartSpy = vi.spyOn(codexAppServerClient, "threadStart")
+            .mockRejectedValue(new Error("stop after capturing config"));
+        codexAcpClient.setProvider(await codexAcpClient.prepareProvider({
+            providerId: OPENAI_PROVIDER_ID,
+            apiType: "openai",
+            baseUrl: "https://llm-gateway.corp.example.com/openai/v1",
+        }));
+
+        await expect(codexAcpClient.newSession({cwd: "/workspace", mcpServers: []})).rejects.toThrow();
+
+        const config = threadStartSpy.mock.calls[0]![0].config!;
+        const features = config["features"] as Record<string, unknown>;
+        expect(features["unbounded_connection_retries"] ?? config["features.unbounded_connection_retries"]).toBe(true);
+        expect(codexAcpClient.auxiliaryThreadConfig()).toBeNull();
     });
 
     it("restarts app-server and resumes all loaded sessions through the full provider lifecycle", async () => {
@@ -198,11 +279,11 @@ describe("Configurable LLM providers (providers/*)", () => {
         const secondGatewayReplacement = createCodexMockTestFixture().getCodexAcpClient();
         const nativeReplacement = createCodexMockTestFixture().getCodexAcpClient();
         vi.spyOn(firstGatewayReplacement, "initialize").mockResolvedValue();
-        const firstGatewayResume = vi.spyOn(firstGatewayReplacement, "resumeSession").mockResolvedValue({} as never);
+        const firstGatewayResume = vi.spyOn(firstGatewayReplacement, "resumeSession").mockResolvedValue({models: []} as never);
         vi.spyOn(secondGatewayReplacement, "initialize").mockResolvedValue();
-        const secondGatewayResume = vi.spyOn(secondGatewayReplacement, "resumeSession").mockResolvedValue({} as never);
+        const secondGatewayResume = vi.spyOn(secondGatewayReplacement, "resumeSession").mockResolvedValue({models: []} as never);
         vi.spyOn(nativeReplacement, "initialize").mockResolvedValue();
-        const nativeResume = vi.spyOn(nativeReplacement, "resumeSession").mockResolvedValue({} as never);
+        const nativeResume = vi.spyOn(nativeReplacement, "resumeSession").mockResolvedValue({models: []} as never);
         const restart = vi.fn()
             .mockResolvedValueOnce(firstGatewayReplacement)
             .mockResolvedValueOnce(secondGatewayReplacement)
@@ -234,8 +315,8 @@ describe("Configurable LLM providers (providers/*)", () => {
         expect(secondSessionPrepare).toHaveBeenCalledOnce();
         expect(firstSessionSetAppServer).toHaveBeenCalledWith(firstGatewayReplacement.appServerClient);
         expect(secondSessionSetAppServer).toHaveBeenCalledWith(firstGatewayReplacement.appServerClient);
-        expect(firstGatewayResume).toHaveBeenCalledWith(expect.objectContaining({sessionId: "thread-1", cwd: "/one"}));
-        expect(firstGatewayResume).toHaveBeenCalledWith(expect.objectContaining({sessionId: "thread-2", cwd: "/two"}));
+        expect(firstGatewayResume).toHaveBeenCalledWith(expect.objectContaining({sessionId: "thread-1", cwd: "/one"}), undefined, undefined);
+        expect(firstGatewayResume).toHaveBeenCalledWith(expect.objectContaining({sessionId: "thread-2", cwd: "/two"}), undefined, undefined);
 
         await agent.setProvider({
             providerId: OPENAI_PROVIDER_ID,
@@ -263,15 +344,72 @@ describe("Configurable LLM providers (providers/*)", () => {
         });
     });
 
+    it("lists the same routing again for a new model list revision, and restarts the app-server only for a new catalog", async () => {
+        // A client that is not AIR: the adapter reads the revision and the model list from every client.
+        const {agent, replacement, restart, fetchMock} = await modelListAgent();
+
+        await agent.setProvider(proxy(1));
+        await agent.setProvider(proxy(1));
+
+        expect(fetchMock).toHaveBeenCalledOnce();
+        expect(restart).toHaveBeenCalledOnce();
+        const catalog = catalogOf(replacement);
+        expect(catalog).toMatch(/[\\/][0-9a-f]{16}\.json"$/);
+
+        await agent.setProvider(proxy(2));
+
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(restart).toHaveBeenCalledOnce();
+        expect(catalogOf(replacement)).toBe(catalog);
+        expect(agent.listProviders({}).providers[0]!.current).toEqual({apiType: "openai", baseUrl: "https://proxy.example/v1"});
+
+        // A negative revision is ignored, as an absent one: the next providers/set without a revision is unchanged.
+        await agent.setProvider(proxy(-1));
+        await agent.setProvider(proxy());
+
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+        expect(restart).toHaveBeenCalledOnce();
+    });
+
+    it("restarts the app-server for the same revision again when the sessions failed to take its models in place", async () => {
+        const {agent, replacement, restart} = await modelListAgent();
+        await agent.setProvider(proxy(1));
+        expect(restart).toHaveBeenCalledOnce();
+        vi.mocked(replacement.fetchAvailableModels).mockRejectedValueOnce(new Error("model/list failed"));
+
+        await expect(agent.setProvider(proxy(2))).rejects.toThrow("model/list failed");
+        expect(restart).toHaveBeenCalledOnce();
+
+        await agent.setProvider(proxy(2));
+
+        expect(restart).toHaveBeenCalledTimes(2);
+        expect(replacement.resumeSession).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+        ["a model_catalog_json of CODEX_CONFIG", {model_catalog_json: "/user/catalog.json"}, false],
+        ["an unreadable bundled catalog", undefined, true],
+    ])("starts the app-server without a model catalog for %s", async (_name, config, unreadable) => {
+        const {agent, replacement, restart} = await modelListAgent();
+        (agent as unknown as {codexProcessState: {config: unknown, codexPath: undefined}}).codexProcessState =
+            {config, codexPath: undefined};
+        if (unreadable) vi.mocked(readBundledModelCatalog).mockRejectedValueOnce(new Error("codex debug models exited with 1"));
+
+        await agent.setProvider(proxy());
+
+        expect(restart).toHaveBeenCalledOnce();
+        expect(catalogOf(replacement)).toBeUndefined();
+    });
+
     it("attempts every session resume and allows a later provider update after one fails", async () => {
         const failedReplacement = createCodexMockTestFixture().getCodexAcpClient();
         const recoveredReplacement = createCodexMockTestFixture().getCodexAcpClient();
         vi.spyOn(failedReplacement, "initialize").mockResolvedValue();
         const failedResume = vi.spyOn(failedReplacement, "resumeSession")
             .mockRejectedValueOnce(new Error("thread-1 failed"))
-            .mockResolvedValue({} as never);
+            .mockResolvedValue({models: []} as never);
         vi.spyOn(recoveredReplacement, "initialize").mockResolvedValue();
-        const recoveredResume = vi.spyOn(recoveredReplacement, "resumeSession").mockResolvedValue({} as never);
+        const recoveredResume = vi.spyOn(recoveredReplacement, "resumeSession").mockResolvedValue({models: []} as never);
         const restart = vi.fn()
             .mockResolvedValueOnce(failedReplacement)
             .mockResolvedValueOnce(recoveredReplacement);

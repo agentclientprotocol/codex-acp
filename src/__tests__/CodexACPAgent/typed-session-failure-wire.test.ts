@@ -1,9 +1,11 @@
 import {describe, expect, it, vi} from "vitest";
-import * as acp from "@agentclientprotocol/sdk";
+import * as acp from "@agentclientprotocol/sdk/unstable";
+import {ResponseError} from "vscode-jsonrpc";
 import {CodexAppServerClient} from "../../CodexAppServerClient";
 import {CodexAcpClient} from "../../CodexAcpClient";
 import {CodexAcpServer} from "../../CodexAcpServer";
 import {createTestSessionState} from "../acp-test-utils";
+import type {HookOutputEntry, HookRunStatus} from "../../app-server/v2";
 import {createMockConnections} from "./test-utils";
 
 const noticeCapabilities: acp.ClientCapabilities = {
@@ -17,7 +19,7 @@ const typedFailureCapabilities: acp.ClientCapabilities = {
 describe("typed session failures over ACP transport", () => {
     it("negotiates native subagents through AIR metadata across the SDK boundary", async () => {
         const fixture = createWireFixture();
-        const response = await fixture.client.initialize({
+        const response = await fixture.client.request(acp.methods.agent.initialize, {
             protocolVersion: acp.PROTOCOL_VERSION,
             clientCapabilities: {
                 _meta: {
@@ -55,7 +57,7 @@ describe("typed session failures over ACP transport", () => {
             new Error("raw transport rejection must not cross ACP"),
         );
 
-        const response = await fixture.client.prompt({
+        const response = await fixture.client.request(acp.methods.agent.session.prompt, {
             sessionId: sessionState.sessionId,
             prompt: [{type: "text", text: "trigger process failure"}],
         });
@@ -81,6 +83,50 @@ describe("typed session failures over ACP transport", () => {
         expect(fixture.updates).toEqual([]);
     });
 
+    const rejectedSettings = "invalid thread settings override: invalid value for `approvals_reviewer`: "
+        + "`AutoReview` is not in the allowed set [User] (set by enterprise-managed requirements)";
+    it.each([
+        {failure: "an app-server rejection", error: new ResponseError(-32600, rejectedSettings), title: rejectedSettings},
+        {failure: "an unexpected adapter error", error: new Error("raw adapter error"), title: "Codex encountered an internal error."},
+    ])("titles the prompt failure of $failure with its readable message", async ({error, title}) => {
+        const fixture = createWireFixture();
+        await fixture.initialize();
+        const sessionState = createTestSessionState({sessionId: "wire-turn-start-failure", account: {type: "apiKey"}});
+        vi.spyOn(fixture.server, "getSessionState").mockReturnValue(sessionState);
+        vi.spyOn(fixture.appServer, "turnStart").mockRejectedValue(error);
+
+        const response = await fixture.client.request(acp.methods.agent.session.prompt, {
+            sessionId: sessionState.sessionId,
+            prompt: [{type: "text", text: "trigger turn/start failure"}],
+        });
+
+        expect(response).toMatchObject({
+            stopReason: "end_turn",
+            _meta: {
+                jetbrains: {
+                    air: {
+                        sessionFailure: {category: "service", severity: "error", title, actions: ["retry", "new_session"]},
+                    },
+                },
+            },
+        });
+        expect(JSON.stringify(response)).not.toContain("raw adapter error");
+    });
+
+    it("rejects the prompt with an ACP request error instead of a record", async () => {
+        const fixture = createWireFixture();
+        await fixture.initialize();
+        const sessionState = createTestSessionState({sessionId: "wire-request-error", account: {type: "apiKey"}});
+        vi.spyOn(fixture.server, "getSessionState").mockReturnValue(sessionState);
+        vi.spyOn(fixture.appServer, "turnStart").mockRejectedValue(acp.RequestError.invalidParams(undefined, "bad prompt"));
+
+        await expect(fixture.client.request(acp.methods.agent.session.prompt, {
+            sessionId: sessionState.sessionId,
+            prompt: [{type: "text", text: "trigger request error"}],
+        })).rejects.toMatchObject({code: -32602});
+        expect(fixture.updates).toEqual([]);
+    });
+
     it("keeps the legacy process-exit rejection when the capability is absent", async () => {
         const fixture = createWireFixture({
             exitCode: 1,
@@ -94,7 +140,7 @@ describe("typed session failures over ACP transport", () => {
         vi.spyOn(fixture.server, "getSessionState").mockReturnValue(sessionState);
         vi.spyOn(fixture.appServer, "turnStart").mockRejectedValue(new Error("transport closed"));
 
-        await expect(fixture.client.prompt({
+        await expect(fixture.client.request(acp.methods.agent.session.prompt, {
             sessionId: sessionState.sessionId,
             prompt: [{type: "text", text: "keep legacy rejection"}],
         })).rejects.toThrow("Codex process has exited with code 1:\nlegacy process stderr");
@@ -117,7 +163,7 @@ describe("typed session failures over ACP transport", () => {
             turn: createTurn("completed"),
         });
 
-        await fixture.client.prompt({
+        await fixture.client.request(acp.methods.agent.session.prompt, {
             sessionId: sessionState.sessionId,
             prompt: [{type: "text", text: "complete before late error"}],
         });
@@ -373,6 +419,26 @@ describe("typed session failures over ACP transport", () => {
         expect(records[2]!.id).not.toBe(records[0]!.id);
     });
 
+    it("gives the advisory of each prompt its own id", async () => {
+        const fixture = await createIdleFixture("wire-hook-blocked");
+        vi.spyOn(fixture.appServer, "awaitTurnCompleted").mockImplementation(async () => {
+            fixture.sendServerNotification(hookCompleted(fixture.sessionId, "blocked", [{kind: "feedback", text: "blocked by policy"}]));
+            await fixture.codexClient.waitForSessionNotifications(fixture.sessionId);
+            return {threadId: fixture.sessionId, turn: createTurn("completed")};
+        });
+
+        for (const text of ["first", "second"]) {
+            await fixture.client.request(acp.methods.agent.session.prompt, {sessionId: fixture.sessionId, prompt: [{type: "text", text}]});
+        }
+
+        const records = fixture.updates.map(update => (update.update._meta as {
+            jetbrains: {air: {sessionFailure: {id: string; revision: number; title: string}}};
+        }).jetbrains.air.sessionFailure);
+        expect(records).toHaveLength(2);
+        expect(records[0]).toMatchObject({revision: 1, title: "UserPromptSubmit hook blocked the prompt — blocked by policy"});
+        expect(records[1]!.id).not.toBe(records[0]!.id);
+    });
+
     it("updates one late retry incident from warning attempts to terminal error", async () => {
         const fixture = await createIdleFixture("wire-late-retry-chain");
         const error = {
@@ -413,6 +479,82 @@ describe("typed session failures over ACP transport", () => {
         }).jetbrains.air.sessionFailure;
         expect(next.id).toBe(records[0]!.id);
         expect(next.revision).toBe(4);
+    });
+
+    it("carries the retry cause of each revision as details and none on the terminal revision", async () => {
+        const fixture = await createIdleFixture("wire-retry-details");
+
+        for (const [willRetry, message, additionalDetails] of [
+            [true, "Reconnecting... 1/5", " idle timeout waiting for websocket "],
+            [true, "Reconnecting... 2/5", "stream disconnected before completion"],
+            [true, "Reconnecting... 3/5", null],
+            [true, "Reconnecting... 4/5", "   "],
+            [false, "Connection to Codex was lost.", "stream disconnected after 5 attempts"],
+        ] as const) {
+            fixture.sendServerNotification({
+                method: "error",
+                params: {
+                    threadId: fixture.sessionId,
+                    turnId: "turn-id",
+                    willRetry,
+                    error: {
+                        message,
+                        codexErrorInfo: {responseStreamDisconnected: {httpStatusCode: null}},
+                        additionalDetails,
+                    },
+                },
+            });
+        }
+        await fixture.codexClient.waitForSessionNotifications(fixture.sessionId);
+        await vi.waitFor(() => expect(fixture.wireUpdates).toHaveLength(5));
+
+        const records = fixture.wireUpdates.map(update => (update.params.update["_meta"] as {
+            jetbrains: {air: {sessionFailure: Record<string, unknown>}};
+        }).jetbrains.air.sessionFailure);
+        expect(records).toStrictEqual([
+            {
+                id: "turn-id:error",
+                revision: 1,
+                category: "connection",
+                severity: "warning",
+                title: "Reconnecting... 1/5",
+                details: "idle timeout waiting for websocket",
+                actions: [],
+            },
+            {
+                id: "turn-id:error",
+                revision: 2,
+                category: "connection",
+                severity: "warning",
+                title: "Reconnecting... 2/5",
+                details: "stream disconnected before completion",
+                actions: [],
+            },
+            {
+                id: "turn-id:error",
+                revision: 3,
+                category: "connection",
+                severity: "warning",
+                title: "Reconnecting... 3/5",
+                actions: [],
+            },
+            {
+                id: "turn-id:error",
+                revision: 4,
+                category: "connection",
+                severity: "warning",
+                title: "Reconnecting... 4/5",
+                actions: [],
+            },
+            {
+                id: "turn-id:error",
+                revision: 5,
+                category: "connection",
+                severity: "error",
+                title: "Connection to Codex was lost.",
+                actions: ["retry", "new_session"],
+            },
+        ]);
     });
 });
 
@@ -534,7 +676,7 @@ describe("standard session notices over ACP transport", () => {
     ])("retains legacy behavior without notice support: $name", async ({capabilities}) => {
         const wireFixture = createWireFixture();
         const initialize = vi.spyOn(wireFixture.server, "initialize");
-        await wireFixture.client.initialize({
+        await wireFixture.client.request(acp.methods.agent.initialize, {
             protocolVersion: acp.PROTOCOL_VERSION,
             // Intentionally send malformed values through the real SDK capability parser.
             ...(capabilities === undefined ? {} : {clientCapabilities: capabilities as acp.ClientCapabilities}),
@@ -579,7 +721,7 @@ describe("standard session notices over ACP transport", () => {
             title: "A warning before the next prompt",
         });
 
-        const response = await fixture.client.prompt({
+        const response = await fixture.client.request(acp.methods.agent.session.prompt, {
             sessionId: fixture.sessionId,
             prompt: [{type: "text", text: "continue after the notice"}],
         });
@@ -620,7 +762,7 @@ async function settleSession(fixture: ReturnType<typeof createWireFixture>, sess
         turn: createTurn("completed"),
     });
 
-    await fixture.client.prompt({
+    await fixture.client.request(acp.methods.agent.session.prompt, {
         sessionId,
         prompt: [{type: "text", text: "settle the session"}],
     });
@@ -658,27 +800,20 @@ function createWireFixture(options: {exitCode?: number | null; stderr?: string} 
     });
     const updates: acp.SessionNotification[] = [];
     let server!: CodexAcpServer;
-    const client = new acp.ClientSideConnection(
-        () => ({
-            requestPermission: () => ({outcome: {outcome: "cancelled" as const}}),
-            sessionUpdate: (params: acp.SessionNotification) => {
-                updates.push(params);
-            },
-        }),
-        acp.ndJsonStream(clientToAgent.writable, agentToClient.readable),
-    );
-    new acp.AgentSideConnection(
-        (connection) => {
-            server = new CodexAcpServer(
-                connection,
-                codexClient,
-                undefined,
-                () => options.exitCode ?? null,
-                () => options.stderr ?? "",
-            );
-            return server;
-        },
-        acp.ndJsonStream(agentToClient.writable, clientToAgent.readable),
+    const client = acp.client()
+        .onRequest(acp.methods.client.session.requestPermission, () => ({outcome: {outcome: "cancelled"}}))
+        .onNotification(acp.methods.client.session.update, ctx => { updates.push(ctx.params); })
+        .connect(acp.ndJsonStream(clientToAgent.writable, agentToClient.readable)).agent;
+    const agentConnection = acp.agent()
+        .onRequest(acp.methods.agent.initialize, ctx => server.initialize(ctx.params))
+        .onRequest(acp.methods.agent.session.prompt, ctx => server.prompt(ctx.params, ctx.signal))
+        .connect(acp.ndJsonStream(agentToClient.writable, clientToAgent.readable));
+    server = new CodexAcpServer(
+        agentConnection.client,
+        codexClient,
+        undefined,
+        () => options.exitCode ?? null,
+        () => options.stderr ?? "",
     );
 
     return {
@@ -691,7 +826,7 @@ function createWireFixture(options: {exitCode?: number | null; stderr?: string} 
             return server;
         },
         async initialize(clientCapabilities: acp.ClientCapabilities = typedFailureCapabilities): Promise<void> {
-            await client.initialize({
+            await client.request(acp.methods.agent.initialize, {
                 protocolVersion: acp.PROTOCOL_VERSION,
                 clientCapabilities,
             });
@@ -704,10 +839,27 @@ function createWireFixture(options: {exitCode?: number | null; stderr?: string} 
     };
 }
 
+function hookCompleted(threadId: string, status: HookRunStatus, entries: HookOutputEntry[]) {
+    return {
+        method: "hook/completed",
+        params: {
+            threadId,
+            turnId: "turn-id",
+            run: {
+                id: "user-prompt-submit:0", eventName: "userPromptSubmit", handlerType: "command", executionMode: "sync",
+                scope: "turn", sourcePath: "/hooks/config.toml", source: "user", displayOrder: 0, status,
+                statusMessage: null, startedAt: 1, completedAt: 1, durationMs: 1, entries,
+            },
+        },
+    };
+}
+
 function createTurn(status: "inProgress" | "completed") {
     return {
         id: "turn-id",
         items: [],
+        clientTurnId: null,
+        rootTurnId: null,
         itemsView: "notLoaded" as const,
         status,
         error: null,

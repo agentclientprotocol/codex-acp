@@ -1,6 +1,7 @@
 [
   {
     "sessionUpdate": {
+      "background": [],
       "state": "requires_action",
       "sessionUpdate": "state_update"
     }
@@ -35,12 +36,6 @@
           "kind": "reject_once"
         }
       ]
-    }
-  },
-  {
-    "sessionUpdate": {
-      "state": "running",
-      "sessionUpdate": "state_update"
     }
   }
 ]

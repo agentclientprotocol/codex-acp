@@ -1,13 +1,14 @@
 import {createHash} from "node:crypto";
-import type * as acp from "@agentclientprotocol/sdk";
-import {RequestError} from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
+import {RequestError} from "@agentclientprotocol/sdk/unstable";
 import type {SessionConfig} from "./CodexAcpClient";
 import type {CodexAppServerClient} from "./CodexAppServerClient";
 import type {ModeKind} from "./app-server/ModeKind";
-import type {ServiceTier} from "./app-server/ServiceTier";
 import type {Model} from "./app-server/v2";
 import type {SessionMetadata} from "./SessionMetadata";
 import type {AcpMcpServer, WithAcpMcpServers} from "./McpServerConfig";
+import type {SessionInstructions} from "./ClientSystemPrompt";
+import {isRewindableThread} from "./SessionRewind";
 
 export type SessionForkDependencies = {
     codexClient: CodexAppServerClient;
@@ -23,28 +24,35 @@ export type SessionForkDependencies = {
     getCollaborationMode(sessionId: string): ModeKind;
     /** Gives back the subscription of a fork that failed after `thread/fork`, unless another open of it began. */
     releaseFailedFork(threadId: string): Promise<void>;
+    /** `thread/fork` answered with the thread of the fork. */
+    forkCreated(threadId: string): void;
+    /** Finds the last turn that a fork at a session cursor keeps. */
+    resolveForkTurn(sessionId: string, cursorId: string): Promise<string>;
 };
 
 export async function forkSession(
     request: WithAcpMcpServers<acp.ForkSessionRequest>,
     additionalDirectories: string[],
     dependencies: SessionForkDependencies,
+    instructions?: SessionInstructions,
 ): Promise<SessionMetadata> {
     await dependencies.refreshSkills(request.cwd, additionalDirectories);
-    const lastTurnId = await resolveForkTurnId(request, dependencies.codexClient);
-    const sessionConfig = await dependencies.createSessionConfig(
+    const lastTurnId = await resolveForkTurnId(request, dependencies);
+    const {config, skippedMcpServers, defaultPermissionProfileId: _defaultPermissionProfileId, ...permissionProfileMetadata} = await dependencies.createSessionConfig(
         request.cwd,
         additionalDirectories,
         request.mcpServers ?? [],
     );
     const response = await dependencies.codexClient.threadFork({
         excludeTurns: true,
-        config: sessionConfig.config,
+        config,
         cwd: request.cwd,
         ...(lastTurnId !== undefined && {lastTurnId}),
         modelProvider: await dependencies.getResumeModelProvider(),
         threadId: request.sessionId,
+        ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
     });
+    dependencies.forkCreated(response.thread.id);
     // `thread/fork` subscribes this connection to the new thread, and only to it: the source thread keeps the
     // subscription it had. The fork stays subscribed, as ACP lets the client prompt it at once. Codex keeps an
     // unsubscribed thread loaded and runs its turns, but sends their notifications to subscribers only.
@@ -62,20 +70,32 @@ export async function forkSession(
         models,
         collaborationMode: dependencies.getCollaborationMode(response.thread.id),
         modelProvider: response.modelProvider,
-        currentServiceTier: response.serviceTier as ServiceTier ?? null,
+        currentServiceTier: response.serviceTier ?? null,
         additionalDirectories,
-        skippedMcpServers: sessionConfig.skippedMcpServers,
+        skippedMcpServers,
+        activePermissionProfileId: response.activePermissionProfile?.id ?? null,
+        rewindable: isRewindableThread(response.thread),
+        rolloutPath: response.thread.path,
+        ...permissionProfileMetadata,
+        ...(instructions ? {instructions} : {}),
     };
 }
 
 async function resolveForkTurnId(
-    request: Pick<acp.ForkSessionRequest, "sessionId" | "_meta">,
-    codexClient: CodexAppServerClient,
+    request: Pick<acp.ForkSessionRequest, "sessionId" | "_meta" | "cursorId">,
+    dependencies: Pick<SessionForkDependencies, "codexClient" | "resolveForkTurn">,
 ): Promise<string | undefined> {
     const forkPoint = readAirForkPoint(request._meta);
+    if (request.cursorId != null) {
+        if (forkPoint) {
+            throw RequestError.invalidParams(undefined, "A fork takes either a cursorId or an AIR fork point, not both");
+        }
+        // `lastTurnId` is the last turn that stays.
+        return await dependencies.resolveForkTurn(request.sessionId, request.cursorId);
+    }
     if (!forkPoint) return undefined;
 
-    const history = await codexClient.threadReadWithHistory(request.sessionId);
+    const history = await dependencies.codexClient.threadReadWithHistory(request.sessionId);
     const candidateIds = airForkMessageIdCandidates(forkPoint.messageId);
     const itemTurnId = candidateIds
         .map(candidateId => history.thread.turns.find(turn => turn.items.some(item => item.id === candidateId))?.id)

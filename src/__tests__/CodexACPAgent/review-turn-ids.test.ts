@@ -1,5 +1,5 @@
 import {describe, expect, it, vi} from "vitest";
-import * as acp from "@agentclientprotocol/sdk";
+import * as acp from "@agentclientprotocol/sdk/unstable";
 import type {ServerNotification} from "../../app-server";
 import type {ErrorNotification, ReviewStartResponse} from "../../app-server/v2";
 import {createCodexMockTestFixture, createTestModel, type CodexMockTestFixture} from "../acp-test-utils";
@@ -70,7 +70,7 @@ describe("/review turn ids", () => {
 
         const failure = await review.prompt.then(() => null, (err: unknown) => err);
         expect(failure).toBeInstanceOf(acp.RequestError);
-        expect(failure).toMatchObject({data: {message: "Usage limits were exceeded", codexErrorInfo: "usageLimitExceeded"}});
+        expect(failure).toMatchObject({code: -32003, message: "Usage limits were exceeded"});
     });
 
     it("returns a typed review failure once, on the prompt response only", async () => {
@@ -342,6 +342,8 @@ async function runNextPrompt(
     const prompt = agent.prompt({sessionId, prompt: [{type: "text", text: "hello"}]});
     await vi.waitFor(() => expect(sessionState.currentTurnId).toBe("next-turn"));
     send({method: "turn/started", params: {threadId: sessionId, turn: turn("next-turn", "inProgress")}});
+    send({method: "item/completed", params: {threadId: sessionId, turnId: "next-turn", completedAtMs: 0,
+        item: {type: "userMessage", id: "next-user", clientId: null, content: [{type: "text", text: "hello", text_elements: []}]}}});
     send({method: "item/agentMessage/delta", params: {threadId: sessionId, turnId: "next-turn", itemId: "next-message", delta: "Hi."}});
     if (ownError) {
         send({method: "error", params: {threadId: sessionId, turnId: "next-turn", willRetry: false, error: ownError}});
@@ -354,7 +356,7 @@ async function runNextPrompt(
 async function createSession(fixture: CodexMockTestFixture): Promise<SessionState> {
     const codexAcpClient = fixture.getCodexAcpClient();
     vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, requiresOpenaiAuth: false});
+    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
     vi.spyOn(codexAcpClient, "newSession").mockResolvedValue({
         sessionId,
         currentModelId: "model-id[medium]",
@@ -376,6 +378,8 @@ function turn(
     return {
         id,
         items: [],
+        clientTurnId: null,
+        rootTurnId: null,
         itemsView: "notLoaded" as const,
         status,
         error: turnError,

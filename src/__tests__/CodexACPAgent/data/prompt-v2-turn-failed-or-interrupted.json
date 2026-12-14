@@ -33,6 +33,13 @@
         "codexResponse": "turn/start"
       },
       {
+        "sessionUpdate": {
+          "background": [],
+          "state": "running",
+          "sessionUpdate": "state_update"
+        }
+      },
+      {
         "codexNotification": "turn/started"
       },
       {
@@ -58,19 +65,26 @@
       },
       {
         "sessionUpdate": {
-          "state": "running",
-          "sessionUpdate": "state_update"
+          "cursorId": "after:turn-1",
+          "capabilities": {
+            "fork": {}
+          },
+          "anchor": {
+            "messageId": "<messageId>",
+            "position": "after",
+            "type": "user_message"
+          },
+          "sessionUpdate": "cursor_update"
         }
       },
       {
         "sessionUpdate": {
-          "title": "Hello",
-          "sessionUpdate": "session_info_update"
-        }
-      },
-      {
-        "sessionUpdate": {
-          "stopReason": "end_turn",
+          "error": {
+            "code": -32603,
+            "message": "Codex turn failed."
+          },
+          "stopReason": "error",
+          "background": [],
           "_meta": {
             "quota": {
               "token_count": null,
@@ -117,6 +131,13 @@
         "codexResponse": "turn/start"
       },
       {
+        "sessionUpdate": {
+          "background": [],
+          "state": "running",
+          "sessionUpdate": "state_update"
+        }
+      },
+      {
         "codexNotification": "turn/started"
       },
       {
@@ -133,6 +154,20 @@
         }
       },
       {
+        "sessionUpdate": {
+          "cursorId": "before:turn-2",
+          "capabilities": {
+            "fork": {}
+          },
+          "anchor": {
+            "messageId": "<messageId>",
+            "position": "before",
+            "type": "user_message"
+          },
+          "sessionUpdate": "cursor_update"
+        }
+      },
+      {
         "promptResponse": {
           "messageId": "<messageId>"
         }
@@ -142,13 +177,22 @@
       },
       {
         "sessionUpdate": {
-          "state": "running",
-          "sessionUpdate": "state_update"
+          "cursorId": "after:turn-2",
+          "capabilities": {
+            "fork": {}
+          },
+          "anchor": {
+            "messageId": "<messageId>",
+            "position": "after",
+            "type": "user_message"
+          },
+          "sessionUpdate": "cursor_update"
         }
       },
       {
         "sessionUpdate": {
           "stopReason": "cancelled",
+          "background": [],
           "_meta": {
             "quota": {
               "token_count": null,

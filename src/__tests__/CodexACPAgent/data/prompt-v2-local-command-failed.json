@@ -16,6 +16,7 @@
   },
   {
     "sessionUpdate": {
+      "background": [],
       "state": "running",
       "sessionUpdate": "state_update"
     }
@@ -32,7 +33,12 @@
   },
   {
     "sessionUpdate": {
-      "stopReason": "end_turn",
+      "error": {
+        "code": -32603,
+        "message": "thread name could not be saved"
+      },
+      "stopReason": "error",
+      "background": [],
       "_meta": {
         "quota": {
           "token_count": null,

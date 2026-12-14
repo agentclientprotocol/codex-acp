@@ -5,6 +5,7 @@ import {
     turnId,
     connectSession,
     createTurn,
+    createThread,
     userMessageItem,
     itemStarted,
     itemCompleted,
@@ -23,6 +24,7 @@ import type {ServerNotification} from '../../app-server';
 import type {CodexErrorInfo, ErrorNotification, ThreadGoal, TurnCompletedNotification} from '../../app-server/v2';
 import {expectConformingV2SessionUpdates} from './v2-session-update-guard';
 import {CodexAcpServer} from '../../CodexAcpServer';
+import {deferred} from '../acp-test-utils';
 
 const typedFailureCapabilities = {_meta: {jetbrains: {air: {version: 1, capabilities: ["sessionFailure"]}}}};
 
@@ -113,12 +115,12 @@ describe('session/prompt over ACP v2', () => {
         const userMessages = client.transcript.flatMap(entry => "sessionUpdate" in entry ? [entry.sessionUpdate] : [])
             .filter(update => update.sessionUpdate === "user_message_chunk");
         expect(userMessages).toEqual([{sessionUpdate: "user_message_chunk", messageId, content: {type: "text", text: "Hello"}}]);
-        // Insertion (response + user message) comes first, then `running`, then exactly one `idle`.
+        // Foreground work starts before insertion; acceptance still waits for the user-message echo.
         expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
         const running = indexOf(client.transcript, isState("running"));
-        expect(indexOf(client.transcript, entry => "promptResponse" in entry)).toBeLessThan(running);
-        expect(indexOf(client.transcript, entry => "sessionUpdate" in entry
-            && entry.sessionUpdate.sessionUpdate === "user_message_chunk")).toBeLessThan(running);
+        expect(running).toBeLessThan(indexOf(client.transcript, entry => "promptResponse" in entry));
+        expect(running).toBeLessThan(indexOf(client.transcript, entry => "sessionUpdate" in entry
+            && entry.sessionUpdate.sessionUpdate === "user_message_chunk"));
         expect(running).toBeLessThan(indexOf(client.transcript, isState("idle")));
         expect(indexOf(client.transcript, isState("idle")))
             .toBeGreaterThan(indexOf(client.transcript, entry => "codexNotification" in entry
@@ -126,7 +128,7 @@ describe('session/prompt over ACP v2', () => {
         await expect(dump(client.transcript, messageId)).toMatchFileSnapshot('data/prompt-v2-inserted.json');
     });
 
-    it('ends a turn that fails or is interrupted after insertion with one idle and the v1 stop reason', async () => {
+    it('distinguishes failed and interrupted work with error and cancelled stop reasons', async () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
 
@@ -145,13 +147,13 @@ describe('session/prompt over ACP v2', () => {
             await settle();
             results.push({status, transcript: JSON.parse(dump(client.transcript.slice(start), clientUserMessageId))});
             expect(stateUpdates(client.transcript.slice(start)))
-                .toEqual([{state: "running"}, {state: "idle", stopReason: status === "failed" ? "end_turn" : "cancelled"}]);
+                .toEqual([{state: "running"}, {state: "idle", stopReason: status === "failed" ? "error" : "cancelled"}]);
         }
 
         await expect(dump(results)).toMatchFileSnapshot('data/prompt-v2-turn-failed-or-interrupted.json');
     });
 
-    it('shows a usage-limit or auth error after insertion as agent text, then one idle/end_turn', async () => {
+    it('reports usage-limit and auth failures on idle/error while retaining their human-readable text', async () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
 
@@ -170,9 +172,8 @@ describe('session/prompt over ACP v2', () => {
             await settle();
 
             const transcript = client.transcript.slice(start);
-            // v1 fails this prompt with a JSON-RPC error; v2 has answered it already, so the
-            // error text the turn sent is all the client gets, and the turn still ends.
-            expect(stateUpdates(transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
+            // The inserted request remains successful; terminal failure belongs to idle/error.
+            expect(stateUpdates(transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "error"}]);
             const agentMessages = sessionUpdates(transcript).filter(update => update.sessionUpdate === "agent_message_chunk");
             expect(agentMessages).toEqual([expect.objectContaining({content: {type: "text", text: expectedText}})]);
             const text = indexOf(transcript, entry => "sessionUpdate" in entry
@@ -183,6 +184,31 @@ describe('session/prompt over ACP v2', () => {
         }
 
         await expect(dump(results)).toMatchFileSnapshot('data/prompt-v2-turn-error-after-insertion.json');
+    });
+
+    it('explains encrypted content from another provider instead of the raw gateway error', async () => {
+        const client = await connectSession();
+        closeClient = () => client.connection.close();
+
+        const start = client.transcript.length;
+        const messageId = await insertPrompt(client, 0);
+        client.emit(turnError("badRequest", JSON.stringify({
+            error: {
+                message: "Provider returned error",
+                code: 400,
+                metadata: {
+                    raw: JSON.stringify({error: {message: "The encrypted content for item rs_1 could not be verified.", code: "invalid_encrypted_content"}}),
+                    provider_name: "Azure",
+                    provider_error_code: "invalid_encrypted_content",
+                },
+            },
+        })));
+        client.emit(turnFinished("failed"));
+        await client.promptRunFinished();
+        await settle();
+
+        await expect(dump(stableTranscript(client.transcript.slice(start), messageId)))
+            .toMatchFileSnapshot('data/prompt-v2-invalid-encrypted-content.json');
     });
 
     it('puts a typed terminal failure on the idle _meta, not in a session update', async () => {
@@ -197,12 +223,11 @@ describe('session/prompt over ACP v2', () => {
         await settle();
 
         const transcript = client.transcript.slice(start);
-        expect(stateUpdates(transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
+        expect(stateUpdates(transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "error"}]);
         // Reported once, as v1 reports it once on the prompt response.
         expect(sessionUpdates(transcript).map(update => update.sessionUpdate))
             .not.toEqual(expect.arrayContaining(["agent_message_chunk"]));
-        expect(sessionUpdates(transcript).map(update => update.sessionUpdate))
-            .not.toEqual(expect.arrayContaining(["session_info_update"]));
+        expect(sessionUpdates(transcript).filter(update => update.sessionUpdate === "session_info_update")).toEqual([]);
         const idle = sessionUpdates(transcript).at(-1) as {_meta?: Record<string, any>};
         expect(idle._meta?.["jetbrains"]?.air?.sessionFailure).toMatchObject({severity: "error"});
         expect(idle._meta?.["quota"]).toBeDefined();
@@ -224,21 +249,18 @@ describe('session/prompt over ACP v2', () => {
                 ...(typed ? {clientCapabilities: typedFailureCapabilities} : {}),
             });
             closeClient = () => client.connection.close();
-            let loseTransport: (error: Error) => void = () => {};
-            vi.spyOn(client.appServer, "awaitTurnCompleted").mockImplementation(() =>
-                new Promise<TurnCompletedNotification>((_, reject) => {
-                    loseTransport = reject;
-                }));
+            const transport = deferred<TurnCompletedNotification>();
+            vi.spyOn(client.appServer, "awaitTurnCompleted").mockReturnValue(transport.promise);
 
             const start = client.transcript.length;
             const messageId = await insertPrompt(client, 0);
             exitCode = 1;
-            loseTransport(new Error("connection closed"));
+            transport.reject(new Error("connection closed"));
             await client.promptRunFinished();
             await settle();
 
             const transcript = client.transcript.slice(start);
-            expect(stateUpdates(transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
+            expect(stateUpdates(transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "error"}]);
             const agentMessages = sessionUpdates(transcript).filter(update => update.sessionUpdate === "agent_message_chunk");
             const idle = sessionUpdates(transcript).at(-1) as {_meta?: Record<string, any>};
             if (typed) {
@@ -247,7 +269,7 @@ describe('session/prompt over ACP v2', () => {
                 expect(idle._meta?.["jetbrains"]?.air?.sessionFailure).toMatchObject({category: "connection"});
             } else {
                 expect(agentMessages).toEqual([expect.objectContaining({
-                    content: {type: "text", text: "Codex process has exited with code 1"},
+                    content: {type: "text", text: "Connection to Codex was lost."},
                 })]);
                 expect(idle._meta?.["jetbrains"]).toBeUndefined();
             }
@@ -271,7 +293,7 @@ describe('session/prompt over ACP v2', () => {
         await client.promptRunFinished();
         await settle();
 
-        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
+        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "error"}]);
         const agentMessages = sessionUpdates(client.transcript).filter(update => update.sessionUpdate === "agent_message_chunk");
         expect(agentMessages).toEqual([expect.objectContaining({
             content: {type: "text", text: "The '/rename' command failed: thread name could not be saved"},
@@ -284,7 +306,7 @@ describe('session/prompt over ACP v2', () => {
         await client.promptRunFinished(1);
     });
 
-    it('carries the v1 usage and quota on the idle that ends a turn', async () => {
+    it('sends usage with both counts and preserves turn totals when the context window is unknown', async () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
 
@@ -297,21 +319,53 @@ describe('session/prompt over ACP v2', () => {
             outputTokens: 200,
             reasoningOutputTokens: 50,
         };
-        client.emit({
-            method: "thread/tokenUsage/updated",
-            params: {threadId: sessionId, turnId, tokenUsage: {total: breakdown, last: breakdown, modelContextWindow: 200000}},
-        });
+        for (const modelContextWindow of [200000, 0, 100000, null]) {
+            client.emit({
+                method: "thread/tokenUsage/updated",
+                params: {threadId: sessionId, turnId, tokenUsage: {total: breakdown, last: breakdown, modelContextWindow}},
+            });
+        }
         client.emit(turnCompleted());
         await client.promptRunFinished();
         await settle();
 
         expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
+        expect(sessionUpdates(client.transcript).filter(update => update.sessionUpdate === "usage_update")).toEqual([
+            {sessionUpdate: "usage_update", used: 1200, size: 200000},
+            {sessionUpdate: "usage_update", used: 1200, size: 100000},
+        ]);
         const idle = sessionUpdates(client.transcript).at(-1);
         await expect(dump(idle)).toMatchFileSnapshot('data/prompt-v2-idle-usage-and-quota.json');
     });
 
-    it('fails the prompt when turn/start is rejected', async () => {
-        const client = await connectSession();
+    it('ends observed foreground work if the runtime dies before acknowledging turn/start', async () => {
+        let exitCode: number | null = null;
+        const client = await connectSession(2, {exitCode: () => exitCode});
+        closeClient = () => client.connection.close();
+        let fail!: (error: Error) => void;
+        client.setTurnStart(() => new Promise((_, reject) => { fail = reject; }));
+        const response = client.sendPrompt([{type: "text", text: "Hello"}]);
+        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
+        client.emit(turnStarted());
+        await settle();
+        exitCode = 1;
+        fail(new Error("transport lost before turn/start response"));
+        await expect(response).rejects.toThrow();
+        await client.promptRunFinished();
+        await settle();
+
+        expect(stateUpdates(client.transcript)).toEqual([
+            {state: "running"}, {state: "idle", stopReason: "error"},
+        ]);
+        expect(sessionUpdates(client.transcript).some(update => update.sessionUpdate === "user_message_chunk")).toBe(false);
+    });
+
+    // A typed-failure client gets the record's text as the error, and the record is not sent.
+    it.each([
+        {typed: false, snapshot: "prompt-v2-turn-start-rejected"},
+        {typed: true, snapshot: "prompt-v2-turn-start-rejected-typed-failure"},
+    ])('fails the prompt when turn/start is rejected, typed failures: $typed', async ({typed, snapshot}) => {
+        const client = await connectSession(2, typed ? {clientCapabilities: typedFailureCapabilities} : {});
         closeClient = () => client.connection.close();
         client.setTurnStart(async () => {
             throw new ResponseError(-32600, "thread not found: thread-1");
@@ -320,7 +374,6 @@ describe('session/prompt over ACP v2', () => {
         const error = await client.sendPrompt([{type: "text", text: "Hello"}]).then(() => null, (err) => err);
         await client.promptRunFinished();
 
-        expect(error).not.toBeNull();
         // Never inserted, so the session never left idle.
         expect(stateUpdates(client.transcript)).toEqual([]);
         // Not inserted: the prompt never happened from the client's view, so no title either.
@@ -328,13 +381,14 @@ describe('session/prompt over ACP v2', () => {
             .not.toEqual(expect.arrayContaining(["session_info_update"]));
         const clientUserMessageId = client.turnStartParams[0]!["clientUserMessageId"] as string;
         await expect(dump(client.transcript, clientUserMessageId))
-            .toMatchFileSnapshot('data/prompt-v2-turn-start-rejected.json');
+            .toMatchFileSnapshot(`data/${snapshot}.json`);
     });
 
     it('fails the prompt when the turn completes without recording the user message', async () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
 
+        const start = vi.spyOn(client.appServer, "threadStart");
         const response = client.sendPrompt([{type: "text", text: "Hello"}]);
         await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
         // E.g. a blocking UserPromptSubmit hook: the turn ends and Codex never records the prompt.
@@ -346,96 +400,13 @@ describe('session/prompt over ACP v2', () => {
         expect(error).not.toBeNull();
         expect(client.transcript.some(entry => "sessionUpdate" in entry
             && entry.sessionUpdate.sessionUpdate === "user_message_chunk")).toBe(false);
-        expect(stateUpdates(client.transcript)).toEqual([]);
+        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
         // Not inserted: the fallback title from the prompt text must not be published either.
         expect(sessionUpdates(client.transcript).map(update => update.sessionUpdate))
             .not.toEqual(expect.arrayContaining(["session_info_update"]));
+        expect(start).not.toHaveBeenCalled();
         const clientUserMessageId = client.turnStartParams[0]!["clientUserMessageId"] as string;
         await expect(dump(client.transcript, clientUserMessageId)).toMatchFileSnapshot('data/prompt-v2-not-inserted.json');
-    });
-
-    it('queues a prompt that overlaps a running one instead of rejecting it', async () => {
-        const client = await connectSession();
-        closeClient = () => client.connection.close();
-
-        const first = client.sendPrompt([{type: "text", text: "Hello"}]);
-        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
-        client.emit(turnStarted());
-        client.emit(itemCompleted(userMessageItem(client.turnStartParams[0]!["clientUserMessageId"] as string)));
-        await first;
-
-        // B overlaps A: it is queued, not rejected. Nothing about it is observable yet.
-        const second = client.sendPrompt([{type: "text", text: "Again"}]);
-        await settle();
-        expect(client.turnStartParams).toHaveLength(1);
-        expect(client.transcript.filter(entry => "promptResponse" in entry || "promptError" in entry)).toHaveLength(1);
-        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}]);
-
-        // A ends: idle(A) goes out, then B's turn starts.
-        client.emit(turnCompleted());
-        await client.promptRunFinished();
-        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(2));
-        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
-
-        const secondClientUserMessageId = client.turnStartParams[1]!["clientUserMessageId"] as string;
-        client.emit(turnStarted("turn-2"));
-        client.emit(itemCompleted(userMessageItem(secondClientUserMessageId, "Again"), "turn-2"));
-        const {messageId} = await second;
-        expect(messageId).toBe(secondClientUserMessageId);
-
-        client.emit(turnCompleted("turn-2"));
-        await client.promptRunFinished(1);
-        await settle();
-
-        expect(stateUpdates(client.transcript)).toEqual([
-            {state: "running"}, {state: "idle", stopReason: "end_turn"},
-            {state: "running"}, {state: "idle", stopReason: "end_turn"},
-        ]);
-    });
-
-    it('queues multiple overlapping prompts and runs them in FIFO order', async () => {
-        const client = await connectSession();
-        closeClient = () => client.connection.close();
-
-        const first = client.sendPrompt([{type: "text", text: "One"}]);
-        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
-        client.emit(turnStarted());
-        client.emit(itemCompleted(userMessageItem(client.turnStartParams[0]!["clientUserMessageId"] as string)));
-        await first;
-
-        const second = client.sendPrompt([{type: "text", text: "Two"}]);
-        const third = client.sendPrompt([{type: "text", text: "Three"}]);
-        await settle();
-        expect(client.turnStartParams).toHaveLength(1);
-
-        client.emit(turnCompleted());
-        await client.promptRunFinished();
-        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(2));
-        // C stays queued behind B; it must not start alongside or ahead of it.
-        await settle();
-        expect(client.turnStartParams).toHaveLength(2);
-
-        const secondClientUserMessageId = client.turnStartParams[1]!["clientUserMessageId"] as string;
-        client.emit(turnStarted("turn-2"));
-        client.emit(itemCompleted(userMessageItem(secondClientUserMessageId, "Two"), "turn-2"));
-        await second;
-        client.emit(turnCompleted("turn-2"));
-        await client.promptRunFinished(1);
-
-        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(3));
-        const thirdClientUserMessageId = client.turnStartParams[2]!["clientUserMessageId"] as string;
-        client.emit(turnStarted("turn-3"));
-        client.emit(itemCompleted(userMessageItem(thirdClientUserMessageId, "Three"), "turn-3"));
-        await third;
-        client.emit(turnCompleted("turn-3"));
-        await client.promptRunFinished(2);
-        await settle();
-
-        expect(stateUpdates(client.transcript)).toEqual([
-            {state: "running"}, {state: "idle", stopReason: "end_turn"},
-            {state: "running"}, {state: "idle", stopReason: "end_turn"},
-            {state: "running"}, {state: "idle", stopReason: "end_turn"},
-        ]);
     });
 
     it('queues a local slash command behind a running prompt', async () => {
@@ -469,68 +440,28 @@ describe('session/prompt over ACP v2', () => {
         ]);
     });
 
-    it('runs a queued prompt after the one ahead of it fails', async () => {
+    it('starts one turn for two prompts sent before either response is awaited', async () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
-
-        await insertPrompt(client, 0);
-        const second = client.sendPrompt([{type: "text", text: "Again"}]);
-        await settle();
-        expect(client.turnStartParams).toHaveLength(1);
-
-        client.emit(turnError("usageLimitExceeded", "You've hit your usage limit."));
-        client.emit(turnFinished("failed"));
-        await client.promptRunFinished();
-        await settle();
-        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
-
-        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(2));
-        const secondClientUserMessageId = client.turnStartParams[1]!["clientUserMessageId"] as string;
-        client.emit(turnStarted("turn-2"));
-        client.emit(itemCompleted(userMessageItem(secondClientUserMessageId, "Again"), "turn-2"));
-        await second;
-        client.emit(turnCompleted("turn-2"));
-        await client.promptRunFinished(1);
-        await settle();
-
-        expect(stateUpdates(client.transcript)).toEqual([
-            {state: "running"}, {state: "idle", stopReason: "end_turn"},
-            {state: "running"}, {state: "idle", stopReason: "end_turn"},
-        ]);
-    });
-
-    it('takes the turn-start reservation synchronously, so two prompts sent back-to-back never race', async () => {
-        const client = await connectSession();
-        closeClient = () => client.connection.close();
-
-        // Neither request is awaited before the next is sent: this exercises the reservation
-        // being taken before either prompt's handler has had a chance to run any async work.
+        const steers: string[] = [];
+        client.setCodexResponse("turn/steer", async params => {
+            steers.push((params as {clientUserMessageId: string}).clientUserMessageId);
+            return {};
+        });
         const first = client.sendPrompt([{type: "text", text: "One"}]);
         const second = client.sendPrompt([{type: "text", text: "Two"}]);
-
         await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
-        await settle();
-        expect(client.turnStartParams).toHaveLength(1);
-
         client.emit(turnStarted());
         client.emit(itemCompleted(userMessageItem(client.turnStartParams[0]!["clientUserMessageId"] as string)));
         await first;
+        await vi.waitFor(() => expect(steers).toHaveLength(1));
+        client.emit(itemCompleted(userMessageItem(steers[0]!, "Two")));
+        expect(await second).toEqual({messageId: steers[0]});
+        expect(client.turnStartParams).toHaveLength(1);
         client.emit(turnCompleted());
         await client.promptRunFinished();
-
-        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(2));
-        const secondClientUserMessageId = client.turnStartParams[1]!["clientUserMessageId"] as string;
-        client.emit(turnStarted("turn-2"));
-        client.emit(itemCompleted(userMessageItem(secondClientUserMessageId, "Two"), "turn-2"));
-        await second;
-        client.emit(turnCompleted("turn-2"));
-        await client.promptRunFinished(1);
         await settle();
-
-        expect(stateUpdates(client.transcript)).toEqual([
-            {state: "running"}, {state: "idle", stopReason: "end_turn"},
-            {state: "running"}, {state: "idle", stopReason: "end_turn"},
-        ]);
+        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
     });
 
     it('keeps the turn going across a rendered tool call', async () => {
@@ -693,7 +624,7 @@ describe('session/prompt over ACP v2', () => {
         await client.promptRunFinished();
         await settle();
 
-        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
+        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "error"}]);
         await expect(dump(client.transcript, messageId)).toMatchFileSnapshot('data/prompt-v2-compact-failed-after-insertion.json');
     });
 
@@ -773,7 +704,7 @@ describe('session/prompt over ACP v2', () => {
         await client.promptRunFinished();
         await settle();
 
-        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
+        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "error"}]);
         await expect(dump(stableTranscript(client.transcript, messageId)))
             .toMatchFileSnapshot('data/prompt-v2-review-unspawned-error.json');
     });
@@ -795,7 +726,7 @@ describe('session/prompt over ACP v2', () => {
         await client.promptRunFinished();
         await settle();
 
-        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
+        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "error"}]);
         await expect(dump(client.transcript, messageId)).toMatchFileSnapshot('data/prompt-v2-review-failed-after-insertion.json');
     });
 
@@ -831,54 +762,83 @@ describe('session/prompt over ACP v2', () => {
         await expect(dump(client.transcript, messageId)).toMatchFileSnapshot('data/prompt-v2-goal-resume-no-continuation.json');
     }, 10000);
 
-    it('shows the plan-implementation follow-up turn as its own live user message, with its own minted id', async () => {
-        const client = await connectSession();
+    it.each([1, 2] as const)('keeps the approved plan command internal in live and restored v%s chats', async (version) => {
+        const client = await connectSession(version);
         closeClient = () => client.connection.close();
         vi.spyOn(CodexAcpServer.prototype as any, "requestPlanImplementationPermission").mockResolvedValue(true);
 
-        // Switch into plan mode first; `/plan` is a local command and starts no turn.
         await client.sendPrompt([{type: "text", text: "/plan"}]);
         await client.promptRunFinished(0);
         await settle();
         expect(client.turnStartParams).toEqual([]);
         const start = client.transcript.length;
 
-        const response = client.sendPrompt([{type: "text", text: "Hello"}]);
+        // A real user can send the same text as the internal command.
+        const text = "Implement the approved plan.";
+        const response = client.sendPrompt([{type: "text", text}]);
         await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
-        const clientUserMessageId = client.turnStartParams[0]!["clientUserMessageId"] as string;
+        const clientUserMessageId = client.turnStartParams[0]!["clientUserMessageId"] as string | undefined;
         client.emit(turnStarted());
-        client.emit(itemCompleted(userMessageItem(clientUserMessageId)));
-        const {messageId} = await response;
+        client.emit(itemCompleted(userMessageItem(clientUserMessageId ?? null, text)));
+        const messageId = version === 2 ? (await response).messageId as string : "<messageId>";
         client.emit(itemCompleted({type: "plan", id: "plan-item", text: "1. Do the change."}));
+        await vi.waitFor(() => expect(sessionUpdates(client.transcript)).toContainEqual(expect.objectContaining(
+            version === 2 ? {sessionUpdate: "plan_update", plan: expect.objectContaining({planId: "plan-item"})}
+                : {sessionUpdate: "agent_message_chunk", messageId: "plan-item"},
+        )));
         client.emit(turnCompleted());
 
-        // Approval is mocked, so codex-acp starts the "Implement the approved plan." turn itself,
-        // still inside this same prompt.
         await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(2));
         const implementationId = client.turnStartParams[1]!["clientUserMessageId"] as string;
         expect(implementationId).toEqual(expect.any(String));
         expect(implementationId).not.toBe(messageId);
         client.emit(turnStarted("turn-2"));
-        client.emit(itemCompleted(userMessageItem(implementationId, "Implement the approved plan."), "turn-2"));
-        await settle();
-        const userMessages = sessionUpdates(client.transcript.slice(start)).filter(update => update.sessionUpdate === "user_message_chunk");
-        expect(userMessages).toEqual([
-            {sessionUpdate: "user_message_chunk", messageId, content: {type: "text", text: "Hello"}},
-            {
-                sessionUpdate: "user_message_chunk",
-                messageId: implementationId,
-                content: {type: "text", text: "Implement the approved plan."},
-            },
-        ]);
-
+        const implementationItem = {...userMessageItem(implementationId, text), id: "implementation-item"};
+        client.emit(itemStarted(implementationItem, "turn-2"));
+        client.emit(itemCompleted(implementationItem, "turn-2"));
         client.emit(turnCompleted("turn-2"));
+        await response;
         await client.promptRunFinished(1);
         await settle();
 
-        // One running…idle pair for the whole exchange, despite the two turns.
-        expect(stateUpdates(client.transcript.slice(start))).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
-        await expect(dump(client.transcript.slice(start), messageId).replaceAll(implementationId, "<implementationId>"))
-            .toMatchFileSnapshot('data/prompt-v2-plan-implementation-turn.json');
+        const userMessages = sessionUpdates(client.transcript.slice(start)).filter(update => update.sessionUpdate === "user_message_chunk");
+        expect(userMessages).toEqual(version === 2
+            ? [{sessionUpdate: "user_message_chunk", messageId, content: {type: "text", text}}]
+            : []);
+        expect(stateUpdates(client.transcript.slice(start))).toEqual(version === 2
+            ? [{state: "running"}, {state: "idle", stopReason: "end_turn"}]
+            : []);
+        const transcript = client.transcript.slice(start);
+        const snapshot = version === 2 ? transcript.filter(entry => !("codexRequest" in entry || "codexResponse" in entry || "codexNotification" in entry)) : transcript;
+        await expect(dump(snapshot, messageId).replaceAll(implementationId, "<implementationId>"))
+            .toMatchFileSnapshot(`data/prompt-v${version}-plan-implementation-turn.json`);
+        client.connection.close();
+
+        // A fresh adapter must use the recorded identity, without a live insertion cache.
+        const restored = await connectSession(version);
+        closeClient = () => restored.connection.close();
+        const thread = {...createThread(), turns: [{
+            ...createTurn("completed"), itemsView: "full" as const, items: [
+                userMessageItem(clientUserMessageId ?? null, text),
+                implementationItem,
+                {...userMessageItem(null, text), id: "external-user"},
+                {type: "agentMessage" as const, id: "result", text: "Done.", phase: "final_answer" as const,
+                    memoryCitation: null, delivery: null, questions: null},
+            ],
+        }]};
+        restored.setCodexResponse("thread/resume", async () => ({thread, model: "gpt-5", modelProvider: "openai",
+            reasoningEffort: "medium", serviceTier: null, turnsBackwardsCursor: null}));
+        restored.setCodexResponse("thread/read", async () => ({thread}));
+        if (version === 2) {
+            await restored.request("session/resume", {sessionId, cwd: "/workspace", replayFrom: {type: "start"}});
+        } else {
+            await restored.request("session/load", {sessionId, cwd: "/workspace", mcpServers: []});
+        }
+        await settle();
+        const messages = sessionUpdates(restored.transcript).filter(update => update.sessionUpdate === "user_message_chunk"
+            || update.sessionUpdate === "agent_message_chunk");
+        await expect(dump(messages, messageId)).toMatchFileSnapshot(`data/prompt-v${version}-plan-implementation-history.json`);
+        expect(messages.filter(update => update.sessionUpdate === "user_message_chunk")).toHaveLength(2);
     });
 
     it('leaves v1 session/prompt unchanged: no clientUserMessageId, answered at turn end', async () => {

@@ -30,6 +30,13 @@
     "codexResponse": "turn/start"
   },
   {
+    "sessionUpdate": {
+      "background": [],
+      "state": "running",
+      "sessionUpdate": "state_update"
+    }
+  },
+  {
     "codexNotification": "turn/started"
   },
   {
@@ -58,13 +65,26 @@
   },
   {
     "sessionUpdate": {
-      "state": "running",
-      "sessionUpdate": "state_update"
+      "cursorId": "after:turn-1",
+      "capabilities": {
+        "fork": {}
+      },
+      "anchor": {
+        "messageId": "<messageId>",
+        "position": "after",
+        "type": "user_message"
+      },
+      "sessionUpdate": "cursor_update"
     }
   },
   {
     "sessionUpdate": {
-      "stopReason": "end_turn",
+      "error": {
+        "code": -32003,
+        "message": "You've hit your usage limit."
+      },
+      "stopReason": "error",
+      "background": [],
       "_meta": {
         "quota": {
           "token_count": null,

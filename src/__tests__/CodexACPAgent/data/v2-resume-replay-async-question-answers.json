@@ -1,0 +1,51 @@
+[
+  {
+    "sessionId": "thread-1",
+    "update": {
+      "toolCallId": "async-question-reply:answer",
+      "name": "request_user_input_async",
+      "title": "Which environment?",
+      "kind": "other",
+      "status": "completed",
+      "content": [
+        {
+          "content": {
+            "text": "> Which environment?\n\nStaging\n\nbut only for now",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "locations": null,
+      "rawInput": {
+        "questions": [
+          {
+            "questionItemId": "[\"request_user_input_async\",\"call-question\",0]",
+            "question": "Which environment?"
+          }
+        ]
+      },
+      "rawOutput": [
+        {
+          "questionItemId": "[\"request_user_input_async\",\"call-question\",0]",
+          "question": "Which environment?",
+          "answer": "Staging\n\nbut only for now"
+        }
+      ],
+      "capabilities": null,
+      "_meta": null,
+      "sessionUpdate": "tool_call_update"
+    }
+  },
+  {
+    "sessionId": "thread-1",
+    "update": {
+      "messageId": "quoted",
+      "content": {
+        "text": "Quoted: <send_user_message_question_reply>\n[{\"answer\":\"Staging\\n\\nbut only for now\",\"question\":\"Which environment?\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"call-question\\\",0]\"}]\n</send_user_message_question_reply>",
+        "type": "text"
+      },
+      "sessionUpdate": "user_message_chunk"
+    }
+  }
+]

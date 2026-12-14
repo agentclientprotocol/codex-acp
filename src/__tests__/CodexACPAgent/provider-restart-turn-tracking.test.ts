@@ -1,6 +1,6 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import * as acp from '@agentclientprotocol/sdk';
-import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2';
+import * as acp from '@agentclientprotocol/sdk/unstable';
+import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import {OPENAI_PROVIDER_ID} from '../../CodexAcpClient';
 import {
     sessionId,
@@ -22,6 +22,7 @@ import {
     type TranscriptEntry,
 } from './v2-prompt-harness';
 import {expectConformingV2SessionUpdates} from './v2-session-update-guard';
+import {stubGatewayModelListing} from '../acp-test-utils';
 
 function toolCallUpdates(transcript: TranscriptEntry[]) {
     return transcript.flatMap(entry => "sessionUpdate" in entry ? [entry.sessionUpdate] : [])
@@ -60,6 +61,8 @@ async function runPromptToCompletion(client: PromptSession) {
  * running on the old client with a v2-only `idle`/`cancelled` (fix 2), since the old app-server process's EOF drops the notification and
  * no `turn/completed` for it ever arrives.
  */
+stubGatewayModelListing(["gpt-5"]);
+
 describe('provider restart reinstalls the baseline turn tracker', () => {
     let closeClient: (() => void) | null = null;
 
@@ -381,7 +384,10 @@ describe('provider restart fails outstanding tool calls left open by the cut-off
         client.emit(turnStarted("turn-a"));
         client.emit(itemStarted(commandExecutionItem("exec-1"), "turn-a"));
         client.emit(turnCompleted("turn-a"));
-        await settle();
+        await client.waitForNotifications();
+        await client.request("session/list", {});
+        const firstTurn = client.transcript.length;
+        expect(toolCallUpdates(client.transcript)).toContainEqual(expect.objectContaining({toolCallId: "exec-1", status: "failed"}));
 
         // A later turn (turn-b) is running when the restart happens; exec-1 belongs to the
         // already-finished turn-a and must not be failed as if it were cut off by this restart.
@@ -393,9 +399,6 @@ describe('provider restart fails outstanding tool calls left open by the cut-off
         await client.request(acpV2.methods.agent.providers.set, setProviderParams());
         await settle();
 
-        expect(toolCallUpdates(client.transcript).some(update =>
-            (update as {toolCallId: string, status?: string}).toolCallId === "exec-1"
-            && (update as {status?: string}).status === "failed",
-        )).toBe(false);
+        expect(toolCallUpdates(client.transcript.slice(firstTurn))).not.toContainEqual(expect.objectContaining({toolCallId: "exec-1"}));
     });
 });

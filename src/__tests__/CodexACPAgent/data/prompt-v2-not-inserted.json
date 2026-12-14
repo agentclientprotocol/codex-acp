@@ -30,10 +30,31 @@
     "codexResponse": "turn/start"
   },
   {
+    "sessionUpdate": {
+      "background": [],
+      "state": "running",
+      "sessionUpdate": "state_update"
+    }
+  },
+  {
     "codexNotification": "turn/started"
   },
   {
     "codexNotification": "turn/completed"
+  },
+  {
+    "sessionUpdate": {
+      "stopReason": "end_turn",
+      "background": [],
+      "_meta": {
+        "quota": {
+          "token_count": null,
+          "model_usage": []
+        }
+      },
+      "state": "idle",
+      "sessionUpdate": "state_update"
+    }
   },
   {
     "promptError": {

@@ -1,6 +1,6 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import * as acp from '@agentclientprotocol/sdk';
-import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2';
+import * as acp from '@agentclientprotocol/sdk/unstable';
+import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import {createAcpAgentRouter} from '../../AcpAgentRouter';
 import {CodexAcpServer} from '../../CodexAcpServer';
 import {CodexAcpClient} from '../../CodexAcpClient';
@@ -188,6 +188,13 @@ describe('Auth over ACP v2', () => {
 
         expect(authRequired?.code).toBe(-32000);
         await expect(dump({logout, codexRequests})).toMatchFileSnapshot('data/auth-v2-logout.json');
+    });
+
+    it('returns the same empty result for repeated logout without authenticated state', async () => {
+        const {connection} = await connectV2Client();
+        closeClient = () => connection.close();
+        expect(await connection.agent.request(acpV2.methods.agent.auth.logout, {})).toEqual({});
+        expect(await connection.agent.request(acpV2.methods.agent.auth.logout, {})).toEqual({});
     });
 
     it('does not answer the v1 auth method names', async () => {

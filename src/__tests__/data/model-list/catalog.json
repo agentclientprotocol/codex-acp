@@ -1,0 +1,203 @@
+{
+  "models": [
+    {
+      "slug": "gpt-5.5",
+      "display_name": "GPT-5.5",
+      "visibility": "list",
+      "priority": 2,
+      "base_instructions": "gpt-5.5 instructions",
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "low effort"
+        },
+        {
+          "effort": "high",
+          "description": "high effort"
+        }
+      ],
+      "default_reasoning_level": "high"
+    },
+    {
+      "slug": "gpt-5.4",
+      "display_name": "GPT-5.4",
+      "visibility": "list",
+      "priority": 1,
+      "base_instructions": "gpt-5.4 instructions",
+      "context_window": 272000,
+      "max_context_window": 272000,
+      "supported_reasoning_levels": [
+        {
+          "effort": "medium",
+          "description": "medium effort"
+        }
+      ],
+      "default_reasoning_level": "medium"
+    },
+    {
+      "slug": "gpt-5.4-mini",
+      "display_name": "Mini",
+      "visibility": "list",
+      "priority": 3,
+      "base_instructions": "mini instructions",
+      "context_window": 128000,
+      "max_context_window": 128000,
+      "supported_reasoning_levels": [
+        {
+          "effort": "medium",
+          "description": "medium effort"
+        }
+      ],
+      "default_reasoning_level": "medium"
+    },
+    {
+      "slug": "anthropic/claude-opus-5-5",
+      "display_name": "GPT-5.5",
+      "visibility": "none",
+      "priority": 2,
+      "base_instructions": "gpt-5.5 instructions",
+      "context_window": 200000,
+      "max_context_window": 200000,
+      "supported_reasoning_levels": [
+        {
+          "effort": "high",
+          "description": "high effort"
+        }
+      ],
+      "default_reasoning_level": "high"
+    },
+    {
+      "slug": "google/gemini-3.8-flash",
+      "display_name": "google/gemini-3.8-flash",
+      "description": null,
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "low effort"
+        },
+        {
+          "effort": "high",
+          "description": "high effort"
+        }
+      ],
+      "shell_type": "unified_exec",
+      "visibility": "none",
+      "supported_in_api": true,
+      "priority": 99,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "base_instructions": "gpt-5.4 instructions",
+      "model_messages": null,
+      "include_skills_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "include_apps_usage_instructions": false,
+      "default_reasoning_summary": "auto",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "web_search_tool_type": "text",
+      "truncation_policy": {
+        "mode": "bytes",
+        "limit": 10000
+      },
+      "supports_image_detail_original": false,
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "comp_hash": null,
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_search_tool": false,
+      "supports_experimental_context": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": true,
+      "node_repl_auto_review_required": false,
+      "node_repl_disabled": false
+    },
+    {
+      "slug": "mistral/devstral-3",
+      "display_name": "mistral/devstral-3",
+      "description": null,
+      "default_reasoning_level": null,
+      "supported_reasoning_levels": [],
+      "shell_type": "unified_exec",
+      "visibility": "none",
+      "supported_in_api": true,
+      "priority": 99,
+      "additional_speed_tiers": [],
+      "service_tiers": [],
+      "availability_nux": null,
+      "upgrade": null,
+      "base_instructions": "gpt-5.4 instructions",
+      "model_messages": null,
+      "include_skills_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "include_apps_usage_instructions": false,
+      "default_reasoning_summary": "auto",
+      "support_verbosity": false,
+      "default_verbosity": null,
+      "apply_patch_tool_type": null,
+      "web_search_tool_type": "text",
+      "truncation_policy": {
+        "mode": "bytes",
+        "limit": 10000
+      },
+      "supports_image_detail_original": false,
+      "context_window": 272000,
+      "max_context_window": 272000,
+      "comp_hash": null,
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_search_tool": false,
+      "supports_experimental_context": false,
+      "use_responses_lite": false,
+      "supports_reasoning_effort_updates": false,
+      "node_repl_auto_review_required": false,
+      "node_repl_disabled": false
+    },
+    {
+      "slug": "openai/gpt-5.4",
+      "display_name": "GPT-5.4",
+      "visibility": "none",
+      "priority": 1,
+      "base_instructions": "gpt-5.4 instructions",
+      "context_window": 272000,
+      "max_context_window": 272000,
+      "supported_reasoning_levels": [
+        {
+          "effort": "medium",
+          "description": "medium effort"
+        }
+      ],
+      "default_reasoning_level": "medium"
+    },
+    {
+      "slug": "openai/gpt-5.4-mini",
+      "display_name": "Mini",
+      "visibility": "none",
+      "priority": 3,
+      "base_instructions": "mini instructions",
+      "context_window": 128000,
+      "max_context_window": 128000,
+      "supported_reasoning_levels": [
+        {
+          "effort": "medium",
+          "description": "medium effort"
+        }
+      ],
+      "default_reasoning_level": "medium"
+    }
+  ]
+}

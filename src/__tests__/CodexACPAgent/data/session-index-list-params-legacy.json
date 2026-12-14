@@ -1,11 +1,11 @@
 {
   "airWithoutSessionIndex": {
     "cursor": "cursor-1",
+    "sortKey": "recency_at",
     "modelProviders": [],
     "sourceKinds": [
       "cli",
       "vscode",
-      "exec",
       "appServer",
       "unknown"
     ],
@@ -13,11 +13,11 @@
   },
   "plain": {
     "cursor": "cursor-1",
+    "sortKey": "recency_at",
     "modelProviders": [],
     "sourceKinds": [
       "cli",
       "vscode",
-      "exec",
       "appServer",
       "unknown"
     ],

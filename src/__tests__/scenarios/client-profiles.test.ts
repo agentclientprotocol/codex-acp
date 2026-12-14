@@ -1,4 +1,4 @@
-import type * as acp from "@agentclientprotocol/sdk";
+import type * as acp from "@agentclientprotocol/sdk/unstable";
 import fs from "node:fs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
@@ -149,9 +149,10 @@ describe("session start messages", () => {
         it(`${profile}: records the auth status after initialize and the available commands of every scenario`, () => {
             for (const each of SCENARIOS) {
                 const messages = recording(profile, each.name);
-                expect(messages.slice(0, 2).map(message => `${message.direction} ${message.method}`), each.name)
-                    .toEqual(["response initialize", "notify _auth/status_update"]);
+                expect(messages.slice(0, 3).map(message => `${message.direction} ${message.method}`), each.name)
+                    .toEqual(["response initialize", "notify _auth/status_update", "notify auth/status_update"]);
                 expect(messages[1]!.params, each.name).toEqual({authStatus: {kind: "none", label: "Not logged in"}});
+                expect(messages[2]!.params, each.name).toEqual({state: "not_required"});
                 expect(updates(profile, each.name).filter(update => update["sessionUpdate"] === "available_commands_update"),
                     each.name).toHaveLength(1);
             }
@@ -292,13 +293,13 @@ describe("clients that are not AIR", () => {
                 }]);
         });
 
-        it(`${profile}: gets the pre-contract permission request of a started command`, () => {
+        it(`${profile}: keeps the command visible when requesting permission for a started command`, () => {
             expect(permissionRequests(profile, "command-approval")[0]).toEqual(expect.objectContaining({
                 toolCall: {
                     toolCallId: "cmd-a",
                     kind: "execute",
                     status: "pending",
-                    title: "Run command",
+                    title: "npm install",
                     rawInput: {command: "npm install", cwd: "/workspace"},
                 },
             }));
@@ -475,7 +476,7 @@ describe("subagents", () => {
         it(`air: gets a replayed ${tool} as the tool call that the live session reports`, async () => {
             const endState = tool === "closeAgent" ? "completed" : "running";
             const spawn = collab("spawn-1", "spawnAgent", "completed", "running");
-            const activity = {type: "subAgentActivity", id: "act-1", kind: "started", agentThreadId: CHILD_THREAD_ID, agentPath: "/root/weather"};
+            const activity = {type: "subAgentActivity", model: null, reasoningEffort: null, id: "act-1", kind: "started", agentThreadId: CHILD_THREAD_ID, agentPath: "/root/weather"};
             const control = (status: "inProgress" | "completed", state: "running" | "completed") =>
                 collab("control-1", tool, status, state, SESSION_ID, CHILD_THREAD_ID, "Use Celsius.");
             const reported = async (each: Scenario) => normalize(await runScenario(each, "air"))
@@ -766,7 +767,8 @@ describe("AIR", () => {
             ]);
         const newSession = response("air", "command-output-stdin", "session/new");
         expect(air(newSession["modes"]["availableModes"][0]["_meta"])).toEqual({version: 1, kind: "standard"});
-        expect(air(newSession["configOptions"][0]["options"][0]["_meta"])).toEqual({version: 1, kind: "standard"});
+        const mode = newSession["configOptions"].find((option: acp.SessionConfigOption) => option.id === "mode");
+        expect(air(mode["options"][0]["_meta"])).toEqual({version: 1, kind: "standard"});
         const commands = updates("air", "history-replay")
             .find(update => update["sessionUpdate"] === "available_commands_update")!["availableCommands"];
         expect(air(commands[0]["_meta"])).toEqual({
@@ -792,6 +794,19 @@ describe("AIR", () => {
         const text = JSON.stringify(recording("air", "mcp-tool"));
         expect(text).not.toContain("mcp_output_delta");
         expect(text).not.toContain("fetching page");
+    });
+
+    it("identifies MCP tools first seen at completion", async () => {
+        const mcp = scenario("mcp-tool");
+        const steps = mcp.steps!.filter(step => "notify" in step && step.notify["method"] === "item/completed");
+        const messages = await runScenario({...mcp, steps}, "air");
+        const completions = messages.filter(message => message.method === "session/update")
+            .map(message => (message.params as acp.SessionNotification).update)
+            .filter(update => update.sessionUpdate === "tool_call_update");
+        expect(completions.map(({title, _meta}) => [title, _meta])).toEqual([
+            ["docs: search", {is_mcp_tool_call: true}],
+            ["docs: fail", {is_mcp_tool_call: true}],
+        ]);
     });
 
     it("gets the MCP result and error in rawOutput = {result, error}, and no copy in content", () => {

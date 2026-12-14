@@ -1,13 +1,15 @@
 import type {
     ClientCapabilities,
     SessionCapabilities,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import {
     AIR_NATIVE_SUBAGENT_SESSIONS_KEY,
     clientSupportsAirCapability,
+    isAirClient,
 } from "../AirExtension";
+import type * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 
-/** Temporary typed surface for agentclientprotocol/agent-client-protocol#1992. */
+/** AIR's private contract, retained independently of standard subagent sessions. */
 export type SubagentSessionCapabilities = {
     cancel?: boolean;
     close?: boolean;
@@ -36,15 +38,23 @@ export type SubagentAwareSessionCapabilities = SessionCapabilities & {
     subagents?: Record<string, never>;
 };
 
-export function clientSupportsSubagents(
-    capabilities?: ClientCapabilities | null,
-): boolean {
-    const subagents = (
-        capabilities as (ClientCapabilities & { subagents?: unknown }) | null | undefined
-    )?.subagents;
-    if (typeof subagents === "object" && subagents !== null && !Array.isArray(subagents)) {
-        return true;
-    }
+export type StandardSubagentUpdate = Omit<acpV2.SubagentUpdate, "capabilities"> & {
+    sessionUpdate: "subagent_update";
+    capabilities?: Pick<acpV2.SubagentSessionCapabilities, "cancel">;
+};
 
-    return clientSupportsAirCapability(capabilities, AIR_NATIVE_SUBAGENT_SESSIONS_KEY);
+export type SubagentProtocol = "hidden" | "air" | "standard";
+
+export function subagentProtocol(
+    capabilities?: ClientCapabilities | null,
+    version: 1 | 2 = 1,
+): SubagentProtocol {
+    if (version === 2) return "standard";
+    const subagents = capabilities?.subagents;
+    const standard = typeof subagents === "object" && subagents !== null && !Array.isArray(subagents);
+    const air = isAirClient(capabilities);
+    if (clientSupportsAirCapability(capabilities, AIR_NATIVE_SUBAGENT_SESSIONS_KEY)
+        || (version === 1 && air && standard)) return "air";
+    if (air) return "hidden";
+    return standard ? "standard" : "hidden";
 }
