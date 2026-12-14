@@ -2855,7 +2855,7 @@ export class CodexAcpServer {
         return previous && (this.recovery === null || this.recovery.sessionIsLive(previous)) ? {
             collaborationMode: previous.collaborationMode,
             currentServiceTier: previous.speedTier,
-            activePermissionProfileId: previous.agentMode.permissionProfileId,
+            activePermissionProfileId: previous.agentMode.codexProfileId,
             ...(previous.restoredPermissions && {restoredPermissions: previous.restoredPermissions}),
         } : undefined;
     }

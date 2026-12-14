@@ -67,6 +67,12 @@ export async function forkSession(
     // A fork that fails from here on has no session, so it gives the subscription back.
     let models: Model[];
     try {
+        // Codex can replace a disallowed profile with the destination workspace's default.
+        const resolved = response.activePermissionProfile?.id;
+        if (sourceMode && (resolved ? resolved !== sourceMode.codexProfileId
+            : sourceMode === AgentMode.ReadOnly && response.sandbox?.type !== "readOnly")) {
+            throw RequestError.invalidRequest(undefined, "Codex could not keep the source session's permissions on the fork.");
+        }
         models = await dependencies.fetchAvailableModels();
     } catch (err) {
         await dependencies.releaseFailedFork(response.thread.id);

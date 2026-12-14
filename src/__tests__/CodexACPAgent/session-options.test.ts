@@ -118,6 +118,18 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         expect(h.backend).toHaveBeenCalledWith("thread/unsubscribe", {threadId: sessionId});
     });
 
+    it("releases the fork if Codex substitutes a writable profile for Read-only", async () => {
+        await connect();
+        await h.request("session/new", {cwd, mcpServers: [], configOptions: [idValue("mode", "read-only")]});
+        h.setCodexResponse("thread/fork", async () => ({
+            ...codexResponse("thread/start") as object, thread: {...createThread(), id: "fork-id"},
+            activePermissionProfile: {id: ":workspace"}, sandbox: {type: "workspaceWrite"},
+            approvalPolicy: "on-request", approvalsReviewer: "user",
+        }));
+        await expect(h.request("session/fork", {sessionId, cwd, mcpServers: []})).rejects.toMatchObject({code: -32600});
+        expect(h.backend).toHaveBeenCalledWith("thread/unsubscribe", {threadId: "fork-id"});
+    });
+
     it("applies an explicit mode instead of keeping the thread's permissions", async () => {
         await connect();
         h.setCodexResponse("thread/resume", async () => ({
@@ -150,6 +162,9 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         });
         expect(fork.mock.calls[0]![0]).not.toHaveProperty("config.sandbox_workspace_write");
         expect(result.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: mode}));
+        h.setCodexResponse("thread/read", async () => ({thread: {...createThread(), id: result.sessionId}}));
+        const preview = await h.request("session/options", {cwd, sessionId: result.sessionId, additionalDirectories: directories});
+        expect(preview.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: mode}));
         const turn = await prompt(result.sessionId);
         expect(turn).not.toHaveProperty("sandboxPolicy");
         expect(turn).not.toHaveProperty("permissions");

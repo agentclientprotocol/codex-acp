@@ -88,7 +88,9 @@ async function readCheckpoints(rollout: CodexRollout, threadId: string): Promise
     });
     for await (const chunk of readRollout(rollout)) lines.push(chunk);
     lines.end();
-    const profile = ownedProfile ?? (lastProfile?.permissionProfileId || lastProfile?.restoredPermissions ? lastProfile : undefined);
+    // Codex only reuses unnamed grants from an owned checkpoint. Older history can still restore Read-only.
+    const profile = ownedProfile ?? (lastProfile?.permissionProfileId || lastProfile?.restoredPermissions?.sandbox === "readOnly"
+        ? lastProfile : undefined);
     const collaborationMode = ownedMode ?? contextMode;
     if (collaborationMode === null && profile === undefined && tier === undefined) return null;
     return {
