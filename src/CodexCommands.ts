@@ -588,7 +588,7 @@ export class CodexCommands {
         const lines = [
             `**Model:** ${sessionState.currentModelId}`,
             `**Directory:** ${sessionState.cwd}`,
-            `**Approval:** ${agentMode.approvalPolicy}`,
+            `**Approval:** ${sessionState.restoredPermissions?.approvalPolicy ?? agentMode.approvalPolicy}`,
             permissionLine,
             `**Account:** ${accountText}`,
             `**Session:** \`${sessionState.sessionId}\``,

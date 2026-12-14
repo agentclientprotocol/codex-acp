@@ -25,7 +25,7 @@ The adapter reads workspace configuration, the model catalog, and available thre
 
 The preview and setup use the same project settings. For a working directory or additional directory with no recorded trust decision, the adapter trusts that directory for the session, including in read-only mode. This default does not write to the user's Codex configuration. Codex honors existing decisions, including trust inherited from the project root or the main Git checkout. A project marked `untrusted` contributes no project-local settings.
 
-Codex exposes collaboration mode, permission profile, and service tier on live threads. For a detached thread, its read-only API omits those fields, so the adapter reads them from the local rollout and reuses the result while the file is unchanged. Codex resolves the model and reasoning effort again for the requested workspace on a cold resume.
+Codex exposes collaboration mode, permissions, and service tier on live threads. For a detached thread, its read-only API omits those fields, so the adapter reads them from the local rollout and reuses the result while the file is unchanged. The preview uses the same [mode selection](permission-profiles.md#initial-and-restored-modes) as setup; the rollout is never used to grant permissions. Codex resolves the model and reasoning effort again for the requested workspace on a cold resume.
 
 A session whose reasoning effort its model does not offer takes the default effort of the model. This covers a restored thread whose saved effort the model lacks, and a session whose model offers other efforts after a `providers/set`, for example for a new [model list](model-list.md) revision.
 

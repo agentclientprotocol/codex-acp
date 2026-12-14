@@ -1,7 +1,10 @@
+import {mkdtemp, rm, writeFile} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import {afterEach, describe, expect, it, onTestFinished, vi} from "vitest";
 import {OPENAI_PROVIDER_ID} from "../../CodexAcpClient";
 import {createTestModel} from "../acp-test-utils";
-import {codexResponse, connectSession, createThread, cwd, sessionId, type PromptSession} from "./v2-prompt-harness";
+import {codexResponse, connectSession, createThread, createTurn, cwd, sessionId, userMessageItem, type PromptSession} from "./v2-prompt-harness";
 
 vi.mock("../../ModelCatalog", async (importOriginal) => ({
     ...await importOriginal<typeof import("../../ModelCatalog")>(),
@@ -50,6 +53,117 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
     }
 
     afterEach(() => h?.connection.close());
+
+    const readOnly = {
+        ...codexResponse("thread/resume") as object, sandbox: {type: "readOnly", networkAccess: false},
+        approvalPolicy: "on-request", approvalsReviewer: "user", activePermissionProfile: null,
+    };
+
+    async function prompt(threadId: string) {
+        h.setTurnStart(async params => {
+            const turn = createTurn("inProgress");
+            setImmediate(() => {
+                h.emit({method: "turn/started", params: {threadId, turn}});
+                const item = userMessageItem(typeof params["clientUserMessageId"] === "string" ? params["clientUserMessageId"] : null);
+                h.emit({method: "item/completed", params: {threadId, turnId: turn.id, item, completedAtMs: 0}});
+                h.emit({method: "turn/completed", params: {threadId, turn: {...turn, status: "completed"}}});
+            });
+            return {turn};
+        });
+        await h.request("session/prompt", {sessionId: threadId, prompt: [{type: "text", text: "hello"}]});
+        return h.turnStartParams.at(-1)!;
+    }
+
+    it("keeps a cold read-only thread read-only from preview through the first turn", async () => {
+        await connect();
+        const dir = await mkdtemp(join(tmpdir(), "stored-mode-"));
+        onTestFinished(() => rm(dir, {recursive: true, force: true}));
+        const path = join(dir, "rollout.jsonl");
+        await writeFile(path, JSON.stringify({type: "turn_context", payload: {
+            permission_profile: {type: "managed", file_system: {type: "restricted", entries: [{access: "read"}]}},
+        }}));
+        const thread = {...createThread(), path, status: {type: "notLoaded"}};
+        h.setCodexResponse("thread/read", async () => ({thread}));
+        const resume = vi.fn().mockResolvedValue({...readOnly, thread});
+        h.setCodexResponse("thread/resume", resume);
+        const params = {cwd, sessionId, additionalDirectories: ["/extra"]};
+        const preview = await h.request("session/options", params);
+        const restored = await h.request(version === 1 ? "session/load" : "session/resume", {...params, mcpServers: []});
+        for (const result of [preview, restored]) {
+            expect(result.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: "read-only"}));
+            if (version === 1) expect(result.modes.currentModeId).toBe("read-only");
+        }
+        const [request] = resume.mock.calls[0]!;
+        expect(request).toMatchObject({runtimeWorkspaceRoots: [cwd, "/extra"]});
+        expect(request).not.toHaveProperty("config.sandbox_workspace_write");
+        const turn = await prompt(sessionId);
+        for (const key of ["sandboxPolicy", "permissions", "approvalsReviewer", "approvalPolicy"]) {
+            expect(turn).not.toHaveProperty(key);
+        }
+    });
+
+    it("does not substitute a writable mode when requirements exclude the saved read-only mode", async () => {
+        await connect();
+        h.setCodexResponse("configRequirements/read", async () => ({requirements: {allowedSandboxModes: ["workspace-write"]}}));
+        h.setCodexResponse("thread/resume", async () => readOnly);
+        await expect(h.request("session/resume", {sessionId, cwd, mcpServers: []})).rejects.toMatchObject({code: -32600});
+        expect(h.backend).toHaveBeenCalledWith("thread/unsubscribe", {threadId: sessionId});
+    });
+
+    it("releases the fork if Codex substitutes a writable profile for Read-only", async () => {
+        await connect();
+        await h.request("session/new", {cwd, mcpServers: [], configOptions: [idValue("mode", "read-only")]});
+        h.setCodexResponse("thread/fork", async () => ({
+            ...codexResponse("thread/start") as object, thread: {...createThread(), id: "fork-id"},
+            activePermissionProfile: {id: ":workspace"}, sandbox: {type: "workspaceWrite"},
+            approvalPolicy: "on-request", approvalsReviewer: "user",
+        }));
+        await expect(h.request("session/fork", {sessionId, cwd, mcpServers: []})).rejects.toMatchObject({code: -32600});
+        expect(h.backend).toHaveBeenCalledWith("thread/unsubscribe", {threadId: "fork-id"});
+    });
+
+    it("applies an explicit mode instead of keeping the thread's permissions", async () => {
+        await connect();
+        h.setCodexResponse("thread/resume", async () => ({
+            ...codexResponse("thread/resume") as object, activePermissionProfile: {id: ":workspace"},
+            approvalPolicy: "on-request", approvalsReviewer: "auto_review",
+        }));
+        await h.request("session/resume", {sessionId, cwd, mcpServers: [], configOptions: [idValue("mode", "read-only")]});
+        expect(await prompt(sessionId)).toMatchObject({
+            approvalPolicy: "on-request", approvalsReviewer: "user", sandboxPolicy: {type: "readOnly"},
+        });
+    });
+
+    it.each([
+        {mode: "read-only", permissions: ":read-only", reviewer: "user", directories: ["/extra"]},
+        {mode: "workspace-write", permissions: ":workspace", reviewer: "user", directories: []},
+        {mode: "agent", permissions: ":workspace", reviewer: "auto_review", directories: []},
+    ])("forks the source's $mode selection and keeps the resolved profile on the first turn", async ({mode, permissions, reviewer, directories}) => {
+        await connect();
+        await h.request("session/new", {cwd, mcpServers: []});
+        await h.request("session/set_config_option", {sessionId, ...idValue("mode", mode)});
+        const thread = {...createThread(), id: "fork-id"};
+        const fork = vi.fn().mockResolvedValue({
+            ...codexResponse("thread/start") as object, thread, activePermissionProfile: {id: permissions},
+            approvalPolicy: "on-request", approvalsReviewer: reviewer,
+        });
+        h.setCodexResponse("thread/fork", fork);
+        h.setCodexResponse("thread/read", async () => ({thread}));
+        const result = await h.request("session/fork", {cwd, sessionId, additionalDirectories: directories, mcpServers: []});
+        const [request] = fork.mock.calls[0]!;
+        expect(request).toMatchObject({
+            threadId: sessionId, cwd, permissions, approvalPolicy: "on-request", approvalsReviewer: reviewer,
+            runtimeWorkspaceRoots: [cwd, ...directories],
+        });
+        expect(request).not.toHaveProperty("config.sandbox_workspace_write");
+        const preview = await h.request("session/options", {cwd, sessionId: result.sessionId, additionalDirectories: directories});
+        const expected = expect.objectContaining({[idKey]: "mode", currentValue: mode});
+        expect(result.configOptions).toContainEqual(expected);
+        expect(preview.configOptions).toContainEqual(expected);
+        const turn = await prompt(result.sessionId);
+        expect(turn).not.toHaveProperty("sandboxPolicy");
+        expect(turn).not.toHaveProperty("permissions");
+    });
 
     it("previews new and stored options without opening a thread or sending session updates", async () => {
         const {start, resume} = await connect();

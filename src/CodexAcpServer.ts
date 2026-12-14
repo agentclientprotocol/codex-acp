@@ -101,7 +101,7 @@ import type {
 import type {RateLimitsMap} from "./RateLimitsMap";
 import {ModelId} from "./ModelId";
 import {normalizeSessionTitle} from "./SessionTitle";
-import {AgentMode, MODE_CONFIG_ID} from "./AgentMode";
+import {AgentMode, MODE_CONFIG_ID, type RestoredPermissions} from "./AgentMode";
 import {
     COLLABORATION_MODE_CONFIG_ID,
     createCollaborationModeConfigOption,
@@ -315,6 +315,8 @@ interface SessionOptionState {
     supportedReasoningEfforts: Array<ReasoningEffortOption>,
     supportedInputModalities: Array<InputModality>,
     agentMode: AgentMode,
+    /** Keep Codex's resolved permissions until the client selects a preset. */
+    restoredPermissions?: RestoredPermissions,
     availableAgentModes: AgentMode[],
     collaborationMode: ModeKind,
     speedTier: SpeedTier | null;
@@ -1540,6 +1542,7 @@ export class CodexAcpServer {
             }
         } else if (operation === "fork") {
             const forkRequest = request as WithAcpMcpServers<acp.ForkSessionRequest>;
+            const source = this.sessions.get(forkRequest.sessionId);
             logger.log(`Fork existing session: ${forkRequest.sessionId}...`);
             sessionMetadata = await this.runWithProcessCheck(() => {
                 openGeneration = this.recovery?.generation ?? 0;
@@ -1553,6 +1556,7 @@ export class CodexAcpServer {
                     (sessionId, cursorId) => resolveForkTurn(
                         cursorId, sessionId, this.codexAcpClient.appServerClient, this.turnStartUpdates,
                     ),
+                    source?.restoredPermissions ? undefined : source?.agentMode,
                 );
             });
         } else {
@@ -1568,8 +1572,10 @@ export class CodexAcpServer {
         const {sessionId} = sessionMetadata;
         const authProvider = sessionMetadata.modelProvider ?? this.codexAcpClient.getModelProvider();
         let authState: ActiveAuthState;
+        let optionState: SessionOptionState;
         try {
             authState = await this.getAuthStateForProvider(authProvider, knownAccount);
+            optionState = this.createSessionOptionState(sessionMetadata, operation === "resume" ? this.sessions.get(sessionId) : undefined);
         } catch (err) {
             settleTrackerReady?.(null);
             if (resumeSubscribed && requestedSessionGeneration !== null) {
@@ -1590,7 +1596,7 @@ export class CodexAcpServer {
         if (this.initializeResponseDelivery !== "direct" && operation !== "resume") this.clientDelivery.beginSessionSetup(sessionId);
         const sessionState: SessionState = {
             sessionId: sessionId,
-            ...this.createSessionOptionState(sessionMetadata, operation === "resume" ? this.sessions.get(sessionId) : undefined),
+            ...optionState,
             currentTurnId: null,
             interruptTurnId: null,
             codexReportedRunningTurnId: null,
@@ -2849,7 +2855,8 @@ export class CodexAcpServer {
         return previous && (this.recovery === null || this.recovery.sessionIsLive(previous)) ? {
             collaborationMode: previous.collaborationMode,
             currentServiceTier: previous.speedTier,
-            activePermissionProfileId: previous.agentMode.permissionProfileId,
+            activePermissionProfileId: previous.agentMode.codexProfileId,
+            ...(previous.restoredPermissions && {restoredPermissions: previous.restoredPermissions}),
         } : undefined;
     }
 
@@ -3745,6 +3752,7 @@ export class CodexAcpServer {
             throw RequestError.invalidParams();
         }
         sessionState.agentMode = newMode;
+        delete sessionState.restoredPermissions;
     }
 
     private async applyCollaborationModeChange(sessionState: SessionState, value: string): Promise<void> {
@@ -4237,7 +4245,7 @@ export class CodexAcpServer {
             availableModels: metadata.models,
             supportedReasoningEfforts: model?.supportedReasoningEfforts ?? [],
             supportedInputModalities: model?.inputModalities ?? ["text", "image"],
-            agentMode: AgentMode.getInitialAgentMode(availableAgentModes, metadata.activePermissionProfileId),
+            ...AgentMode.initialSelection(availableAgentModes, metadata.activePermissionProfileId, metadata.restoredPermissions),
             availableAgentModes,
             collaborationMode: metadata.collaborationMode,
             speedTier: speedTierFromServiceTier(metadata.currentServiceTier),
@@ -4566,8 +4574,10 @@ export class CodexAcpServer {
         const {sessionId, thread} = sessionMetadata;
         const authProvider = sessionMetadata.modelProvider ?? this.codexAcpClient.getModelProvider();
         let authState: ActiveAuthState;
+        let optionState: SessionOptionState;
         try {
             authState = await this.getAuthStateForProvider(authProvider, knownAccount === "pending" ? "unavailable" : knownAccount);
+            optionState = this.createSessionOptionState(sessionMetadata, this.sessions.get(sessionId));
         } catch (err) {
             settleTrackerReady(null);
             if (subscribed) {
@@ -4584,7 +4594,7 @@ export class CodexAcpServer {
         const savedTitle = normalizeSessionTitle(thread.name);
         const sessionState: SessionState = {
             sessionId: sessionId,
-            ...this.createSessionOptionState(sessionMetadata, this.sessions.get(sessionId)),
+            ...optionState,
             currentTurnId: null,
             interruptTurnId: null,
             codexReportedRunningTurnId: null,
@@ -6347,7 +6357,7 @@ export class CodexAcpServer {
             if (!sessionState.supportedInputModalities.includes("image") && params.prompt.some(b => b.type === "image")) {
                 throw RequestError.invalidRequest("The current model does not support image input");
             }
-            const agentMode = sessionState.agentMode;
+            const agentMode = sessionState.restoredPermissions ? null : sessionState.agentMode;
             const serviceTier = resolveServiceTier(sessionState.speedTier, sessionState.currentModelSpeedTiers);
             this.beginPromptTokenUsage(sessionState);
             ensurePendingTurnStart();

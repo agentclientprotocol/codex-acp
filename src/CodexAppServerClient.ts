@@ -712,11 +712,11 @@ export class CodexAppServerClient {
         return await this.sendRequest({ method: "thread/name/set", params });
     }
 
-    async threadResume(params: ThreadResumeParams): Promise<ExperimentalThreadResumeResponse> {
+    async threadResume(params: ExperimentalThreadResumeParams): Promise<ExperimentalThreadResumeResponse> {
         return await this.sendRequest({ method: "thread/resume", params: params });
     }
 
-    async threadFork(params: ThreadForkParams): Promise<ExperimentalThreadForkResponse> {
+    async threadFork(params: ThreadForkParams & ExperimentalPermissionParams): Promise<ExperimentalThreadForkResponse> {
         return await this.sendRequest({ method: "thread/fork", params: params });
     }
 
@@ -1496,10 +1496,13 @@ export type ExperimentalConfigRequirementsReadResponse = Omit<ConfigRequirements
     requirements: ExperimentalConfigRequirements | null;
 };
 
-export type ExperimentalTurnStartParams = TurnStartParams & {
+type ExperimentalPermissionParams = {
     permissions?: string | null;
     runtimeWorkspaceRoots?: string[] | null;
 };
+
+export type ExperimentalThreadResumeParams = ThreadResumeParams & ExperimentalPermissionParams;
+export type ExperimentalTurnStartParams = TurnStartParams & ExperimentalPermissionParams;
 
 // `thread/sample` is an experimental app-server method missing from the stable generated schema.
 export type ThreadSampleParams = {
