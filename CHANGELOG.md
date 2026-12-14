@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.15.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.14.1...v2.15.0) (2026-12-14)
+
+
+### Features
+
+* label quota meters by window duration ([#885](https://github.com/agentclientprotocol/codex-acp/issues/885)) ([accc676](https://github.com/agentclientprotocol/codex-acp/commit/accc6769351a4c65517be354c8a53a75167cefc8))
+
+
+### Bug Fixes
+
+* release the title-generation thread after the title turn ([#629](https://github.com/agentclientprotocol/codex-acp/issues/629)) ([b88711f](https://github.com/agentclientprotocol/codex-acp/commit/b88711fca78e804915a3427443b63d51302041fb))
+* restore startup on Node.js versions without zstd support ([#884](https://github.com/agentclientprotocol/codex-acp/issues/884)) ([8a8c66d](https://github.com/agentclientprotocol/codex-acp/commit/8a8c66d2613663fa5390d45e9d931b4103b4b54f))
+* start the title thread with the configured MCP servers disabled ([#661](https://github.com/agentclientprotocol/codex-acp/issues/661)) ([f0a796a](https://github.com/agentclientprotocol/codex-acp/commit/f0a796aeb6a49bbe5e3e508fb149127946391784))
+* update codex to 0.177.4 ([#887](https://github.com/agentclientprotocol/codex-acp/issues/887)) ([4a93ccc](https://github.com/agentclientprotocol/codex-acp/commit/4a93ccc2684345cb4b71fe34ad43531057dccaea))
+
 ## [2.14.1](https://github.com/agentclientprotocol/codex-acp/compare/v2.14.0...v2.14.1) (2026-12-12)
 
 
