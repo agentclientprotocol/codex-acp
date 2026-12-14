@@ -6,6 +6,7 @@ import {deferred} from "./acp-test-utils";
 
 function setup(config: ThreadStartParams["config"] = null) {
     const client = {
+        configRead: vi.fn().mockResolvedValue({config: {}, origins: {}, layers: null}),
         threadStart: vi.fn().mockResolvedValue({thread: {id: "ephemeral"}}),
         runTurn: vi.fn().mockResolvedValue({turn: {status: "completed", items: [{type: "agentMessage", text: '{"title":"A short title"}'}]}}),
         threadUnsubscribe: vi.fn().mockResolvedValue({status: "unsubscribed"}),
@@ -57,13 +58,14 @@ describe("TitleGenerator.waitForIdle", () => {
 });
 
 describe("TitleGenerator fallback", () => {
-    it("publishes the fallback once when the title thread cannot start", async () => {
+    it.each(["configRead", "threadStart"] as const)("publishes the fallback once when %s fails", async method => {
         const {generator, client, fallback} = setup();
-        client.threadStart.mockRejectedValue(new Error("no ephemeral threads"));
+        client[method].mockRejectedValue(new Error(`${method} failed`));
         generator.onUserMessage("hello");
         await generator.waitForIdle(1_000);
         generator.onUserMessage("second prompt");
         expect(fallback).toHaveBeenCalledExactlyOnceWith("hello");
+        if (method === "configRead") expect(client.threadStart).not.toHaveBeenCalled();
         expect(client.threadUnsubscribe).not.toHaveBeenCalled();
     });
 
@@ -125,14 +127,22 @@ describe("TitleGenerator ephemeral thread", () => {
 });
 
 describe("TitleGenerator thread config", () => {
-    it.each([
-        ["the config it is given", {features: {unbounded_connection_retries: false}}, {config: {features: {unbounded_connection_retries: false}}}],
-        ["no config without one", null, {}],
-    ])("starts the title thread with %s", async (_name, config, expected) => {
-        const {generator, client} = setup(config);
+    it("disables hooks and configured servers without dropping gateway retries", async () => {
+        const {generator, client} = setup({features: {unbounded_connection_retries: false}});
+        client.configRead.mockResolvedValue({
+            config: {mcp_servers: {docs: {command: "docs-mcp"}, "project.search": {url: "http://127.0.0.1:1/mcp"}}},
+            origins: {}, layers: null,
+        });
         generator.onUserMessage("hello");
         await generator.waitForIdle(1_000);
 
-        expect(client.threadStart).toHaveBeenCalledWith({cwd: "/test/cwd", ephemeral: true, ...expected});
+        expect(client.configRead).toHaveBeenCalledWith({cwd: "/test/cwd", includeLayers: false});
+        expect(client.threadStart).toHaveBeenCalledWith({
+            cwd: "/test/cwd", ephemeral: true, sandbox: "read-only",
+            config: {
+                features: {hooks: false, unbounded_connection_retries: false},
+                mcp_servers: {docs: {enabled: false}, "project.search": {enabled: false}},
+            },
+        });
     });
 });

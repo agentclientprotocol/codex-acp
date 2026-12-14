@@ -302,9 +302,11 @@ export function createCodexMockTestFixture(
     };
 
     const mockCodexConnection = {
-        sendRequest: (method: string) => Promise.resolve(
-            method === "thread/backgroundTerminals/list" ? {data: [], nextCursor: null} : undefined,
-        ),
+        sendRequest: async (method: string) => {
+            if (method === "thread/backgroundTerminals/list") return {data: [], nextCursor: null};
+            if (method === "config/read") return {config: {}, origins: {}, layers: null};
+            return undefined;
+        },
         onUnhandledNotification: (handler: (notification: any) => void) => {
             unhandledNotificationHandler = handler;
         },
