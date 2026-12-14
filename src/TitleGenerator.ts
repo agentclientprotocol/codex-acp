@@ -122,7 +122,7 @@ export class TitleGenerator {
     }
 
     private async generateAndPersist(userPromptText: string): Promise<void> {
-        // Read the config and start the thread on the same connection.
+        // The subscription belongs to this connection, even if the app-server restarts.
         const client = this.client;
         const base = this.getThreadConfig();
         const {config} = await client.configRead({cwd: this.cwd, includeLayers: false});
@@ -140,7 +140,7 @@ export class TitleGenerator {
             },
         });
 
-        const turnResult = await client.runTurn({
+        const {turn} = await client.runTurn({
             threadId: thread.id,
             input: [{
                 type: "text",
@@ -149,9 +149,9 @@ export class TitleGenerator {
             }],
             outputSchema: TITLE_OUTPUT_SCHEMA,
             model: TITLE_MODEL,
-        });
+        }).finally(() => client.threadUnsubscribe({threadId: thread.id}).catch(() => {}));
 
-        const title = turnResult.turn.status === "completed" ? extractTitle(turnResult.turn) : null;
+        const title = turn.status === "completed" ? extractTitle(turn) : null;
         if (title === null) throw new Error("Codex returned no usable session title");
 
         if (this.deferToExplicitTitle()) return;

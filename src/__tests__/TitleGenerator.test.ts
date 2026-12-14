@@ -9,6 +9,7 @@ function setup(config: ThreadStartParams["config"] = null) {
         configRead: vi.fn().mockResolvedValue({config: {}, origins: {}, layers: null}),
         threadStart: vi.fn().mockResolvedValue({thread: {id: "ephemeral"}}),
         runTurn: vi.fn().mockResolvedValue({turn: {status: "completed", items: [{type: "agentMessage", text: '{"title":"A short title"}'}]}}),
+        threadUnsubscribe: vi.fn().mockResolvedValue({status: "unsubscribed"}),
         threadSetName: vi.fn(),
     };
     const fallback = vi.fn().mockResolvedValue(undefined);
@@ -65,6 +66,7 @@ describe("TitleGenerator fallback", () => {
         generator.onUserMessage("second prompt");
         expect(fallback).toHaveBeenCalledExactlyOnceWith("hello");
         if (method === "configRead") expect(client.threadStart).not.toHaveBeenCalled();
+        expect(client.threadUnsubscribe).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -94,6 +96,33 @@ describe("TitleGenerator prompt", () => {
 
         const text: string = client.runTurn.mock.calls[0]![0].input[0].text;
         expect(text.endsWith(`User's first message:\n${"a".repeat(3_999)}`)).toBe(true);
+    });
+});
+
+describe("TitleGenerator ephemeral thread", () => {
+    it("releases the thread before renaming and still writes the title if release fails", async () => {
+        const {generator, client} = setup();
+        client.threadUnsubscribe.mockRejectedValue(new Error("not loaded"));
+        generator.onUserMessage("hello");
+        await generator.waitForIdle(1_000);
+
+        expect(client.threadUnsubscribe).toHaveBeenCalledExactlyOnceWith({threadId: "ephemeral"});
+        expect(client.threadUnsubscribe).toHaveBeenCalledBefore(client.threadSetName);
+        expect(client.threadSetName).toHaveBeenCalledWith({threadId: "thread-id", name: "A short title"});
+    });
+
+    it("unsubscribes on the original connection when the title turn fails during a restart", async () => {
+        const {generator, client} = setup();
+        const replacement = vi.fn();
+        client.runTurn.mockImplementation(async () => {
+            generator.rebindAppServer({threadUnsubscribe: replacement} as unknown as CodexAppServerClient);
+            throw new Error("app-server exited");
+        });
+        generator.onUserMessage("hello");
+        await generator.waitForIdle(1_000);
+
+        expect(client.threadUnsubscribe).toHaveBeenCalledWith({threadId: "ephemeral"});
+        expect(replacement).not.toHaveBeenCalled();
     });
 });
 
