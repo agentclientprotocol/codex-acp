@@ -2,14 +2,16 @@
 // Read-only mode makes Codex ask for permission before writing.
 import fs from "node:fs";
 import path from "node:path";
+import type {ForkSessionResponse, NewSessionResponse, ResumeSessionResponse, SessionOptionsResponse} from "@agentclientprotocol/sdk/unstable";
 import {afterEach, beforeEach, expect, it} from "vitest";
 import {ApprovalOptionId} from "../../permissions/option-ids";
-import type {SpawnedAgentFixture} from "../CodexACPAgent/e2e/spawned-agent-fixture";
+import {createSpawnedAgentFixture, type SpawnedAgentFixture} from "../CodexACPAgent/e2e/spawned-agent-fixture";
 import {
     answerPermissions,
     connectAndLogin,
     describeIntegration,
     expectNoUnscriptedModelRequests,
+    INTEGRATION_MODEL_ID,
     modelRequestInput,
     openSession,
     sendPrompt,
@@ -100,5 +102,47 @@ describeIntegration("integration: file edit approval", () => {
         expect(readWorkspaceFile("hello.txt")).toBe("edit-ok\n");
         expectPatchResultSentToModel();
         expectNoUnscriptedModelRequests(mock);
+    });
+});
+
+describeIntegration("integration: restored permissions", () => {
+    it.each(["resume", "fork"] as const)("still asks before editing on the first turn after %s", async operation => {
+        const mock = await startMockResponsesServer();
+        let agent: SpawnedAgentFixture | undefined;
+        try {
+            // An INITIAL_AGENT_MODE override would hide a failed restore.
+            agent = await createSpawnedAgentFixture(async () => {}, {INITIAL_AGENT_MODE: undefined});
+            await connectAndLogin(agent, mock.baseUrl);
+            const cwd = agent.workspaceDir;
+            const extra = path.join(cwd, "..", "extra");
+            fs.mkdirSync(extra);
+            const workspace = {cwd, additionalDirectories: [extra], mcpServers: []};
+            const model = {configId: "model", value: INTEGRATION_MODEL_ID.model};
+            const {sessionId} = await agent.connection.request<NewSessionResponse>("session/new", {
+                ...workspace, configOptions: [model, {configId: "mode", value: "read-only"}],
+            });
+            mock.enqueue(textResponse("OK"));
+            await sendPrompt(agent, sessionId, "Reply OK");
+            if (operation === "resume") {
+                agent = await agent.restart();
+                await connectAndLogin(agent, mock.baseUrl);
+            }
+            const mode = expect.objectContaining({id: "mode", currentValue: "read-only"});
+            const preview = await agent.connection.request<SessionOptionsResponse>("session/options", {cwd, sessionId, additionalDirectories: [extra]});
+            expect(preview.configOptions).toContainEqual(mode);
+            const params = {...workspace, sessionId, configOptions: [model]};
+            const restored = operation === "fork"
+                ? await agent.connection.request<ForkSessionResponse>("session/fork", params)
+                : {sessionId, ...await agent.connection.request<ResumeSessionResponse>("session/resume", params)};
+            expect(restored.configOptions).toContainEqual(mode);
+            mock.enqueue(applyPatchResponse(CALL_ID, ADD_HELLO_PATCH));
+            answerPermissions(agent, "edit", ApprovalOptionId.Cancel);
+            await sendPrompt(agent, restored.sessionId, "patch file");
+            expect(agent.readPermissionRequests(restored.sessionId, "edit")).toHaveLength(1);
+            expect(fs.existsSync(path.join(cwd, "hello.txt"))).toBe(false);
+            expectNoUnscriptedModelRequests(mock);
+        } finally {
+            await stopAll(agent, mock);
+        }
     });
 });

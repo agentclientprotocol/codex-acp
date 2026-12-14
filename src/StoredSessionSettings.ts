@@ -1,4 +1,5 @@
 import {openRollout, readRollout, type CodexRollout} from "./CodexRollout";
+import type {RestoredPermissions} from "./AgentMode";
 import {parseCollaborationMode} from "./CollaborationModeConfig";
 import type {ModeKind} from "./app-server/ModeKind";
 import type {Thread} from "./app-server/v2";
@@ -9,6 +10,7 @@ type StoredSettings = {
     collaborationMode: ModeKind | null;
     /** Null means an owned, unnamed profile. Absent means use the workspace default. */
     permissionProfileId?: string | null;
+    restoredPermissions?: RestoredPermissions;
     serviceTier?: string | null;
 };
 
@@ -50,8 +52,8 @@ async function readCheckpoints(rollout: CodexRollout, threadId: string): Promise
     let contextMode: ModeKind | null = null;
     let ownedTier: string | null | undefined;
     let tier: string | null | undefined;
-    let ownedProfile: string | null | undefined;
-    let lastProfile: string | null = null;
+    let ownedProfile: ReturnType<typeof permissions> | undefined;
+    let lastProfile: ReturnType<typeof permissions> | undefined;
     let belongsToThread = false;
     const lines = new LineSplitter(line => {
         if (!line.includes('"thread_settings_applied"') && !line.includes('"turn_context"')) return;
@@ -62,7 +64,7 @@ async function readCheckpoints(rollout: CodexRollout, threadId: string): Promise
         if (!payload) return;
         if (record?.["type"] === "turn_context") {
             contextMode = parseCollaborationMode(recordOrNull(payload["collaboration_mode"])?.["mode"]);
-            lastProfile = profileId(payload);
+            lastProfile = permissions(payload);
         } else if (record?.["type"] === "event_msg" && payload["type"] === "thread_settings_applied") {
             const settings = recordOrNull(payload["thread_settings"]);
             if (!settings) return;
@@ -71,7 +73,7 @@ async function readCheckpoints(rollout: CodexRollout, threadId: string): Promise
             // Only a recognized snapshot can use an omitted tier or profile to clear a setting.
             if (mode === null || !recordOrNull(settings["permission_profile"])
                 || (savedTier != null && typeof savedTier !== "string")) return;
-            lastProfile = profileId(settings);
+            lastProfile = permissions(settings);
             const owner = payload["thread_id"];
             if (owner != null) belongsToThread = owner === threadId;
             // Fork history may contain a different thread's settings. Older checkpoints omit the owner.
@@ -86,17 +88,35 @@ async function readCheckpoints(rollout: CodexRollout, threadId: string): Promise
     });
     for await (const chunk of readRollout(rollout)) lines.push(chunk);
     lines.end();
-    const profile = ownedProfile === undefined ? lastProfile ?? undefined : ownedProfile;
+    const profile = ownedProfile ?? (lastProfile?.permissionProfileId || lastProfile?.restoredPermissions ? lastProfile : undefined);
     const collaborationMode = ownedMode ?? contextMode;
     if (collaborationMode === null && profile === undefined && tier === undefined) return null;
     return {
         collaborationMode,
-        ...(profile !== undefined && {permissionProfileId: profile}),
+        ...profile,
         ...(tier !== undefined && {serviceTier: tier}),
     };
 }
 
-function profileId(settings: Record<string, unknown>): string | null {
+function permissions(settings: Record<string, unknown>) {
     const id = recordOrNull(settings["active_permission_profile"])?.["id"];
-    return typeof id === "string" ? id : null;
+    const permissionProfileId = typeof id === "string" ? id : null;
+    const reviewer = settings["requested_approvals_reviewer"] ?? settings["approvals_reviewer"];
+    const profile = recordOrNull(settings["permission_profile"]);
+    const fs = recordOrNull(profile?.["file_system"]);
+    const legacy = recordOrNull(settings["sandbox_policy"])?.["type"];
+    let sandbox: RestoredPermissions["sandbox"] = null;
+    if (legacy === "read-only") sandbox = "readOnly";
+    if (legacy === "workspace-write") sandbox = "workspaceWrite";
+    if (legacy === "danger-full-access" || (profile?.["type"] === "disabled" && settings["approval_policy"] === "never")) {
+        sandbox = "dangerFullAccess";
+    }
+    if (fs?.["type"] === "restricted" && Array.isArray(fs["entries"])) {
+        sandbox = fs["entries"].some(entry => recordOrNull(entry)?.["access"] === "write") ? "workspaceWrite" : "readOnly";
+    }
+    const restoredPermissions: RestoredPermissions = {
+        sandbox,
+        approvalsReviewer: reviewer === "user" || reviewer === "auto_review" || reviewer === "guardian_subagent" ? reviewer : null,
+    };
+    return {permissionProfileId, ...((sandbox || permissionProfileId?.startsWith(":")) && {restoredPermissions})};
 }

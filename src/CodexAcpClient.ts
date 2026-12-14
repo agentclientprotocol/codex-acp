@@ -14,6 +14,7 @@ import type {
     ApprovalHandler,
     CodexAppServerClient,
     ElicitationHandler,
+    ExperimentalThreadResumeParams,
     ExperimentalTurnStartParams,
 } from "./CodexAppServerClient";
 import type {McpServerStartupWaitOptions, McpStartupResult} from "./mcp/McpStartupTracker";
@@ -55,7 +56,6 @@ import type {
     Thread,
     ThreadGoal,
     ThreadGoalStatus,
-    ThreadResumeParams,
     ThreadSourceKind,
     ThreadItem,
     ThreadItemEntry,
@@ -113,7 +113,8 @@ export type {SessionMetadata, SessionMetadataWithThread} from "./SessionMetadata
 /** A null turn marks unavailable outcome metadata, not a failed turn. */
 export type RecordedSubagentEntry = {item: ThreadItem; completed: boolean; turnId?: string} | {turn: Turn | null};
 
-type LiveSessionOptions = Required<Pick<SessionOptionMetadata, "collaborationMode" | "currentServiceTier" | "activePermissionProfileId">>;
+type LiveSessionOptions = Required<Pick<SessionOptionMetadata, "collaborationMode" | "currentServiceTier" | "activePermissionProfileId">>
+    & Pick<SessionOptionMetadata, "restoredPermissions">;
 
 /**
  * The slice of `thread/resume` the session layer consumes, plus whether Codex
@@ -730,7 +731,7 @@ export class CodexAcpClient {
      * on the current model provider, fails with a clear ACP error instead of
      * the raw Codex message.
      */
-    private async resumeThread(params: ThreadResumeParams): Promise<ResumedThread> {
+    private async resumeThread(params: ExperimentalThreadResumeParams): Promise<ResumedThread> {
         try {
             const response = await this.codexClient.threadResume(params);
             return {
@@ -742,7 +743,7 @@ export class CodexAcpClient {
                     settings: {
                         collaborationMode: response.collaborationMode?.mode ?? this.getCollaborationMode(response.thread.id),
                         currentServiceTier: response.serviceTier ?? null,
-                        activePermissionProfileId: response.activePermissionProfile?.id ?? null,
+                        ...AgentMode.threadPermissions(response, response.sandbox),
                     },
                     itemsBackwardsCursor: response.itemsBackwardsCursor ?? null,
                 },
@@ -787,6 +788,7 @@ export class CodexAcpClient {
             excludeTurns: true,
             config,
             cwd: request.cwd,
+            runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],
             modelProvider: await this.getResumeModelProvider(),
             threadId: request.sessionId,
             ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
@@ -819,6 +821,7 @@ export class CodexAcpClient {
         forkCreated: (threadId: string) => void = () => {},
         previousInstructions?: SessionInstructions,
         resolveForkTurn?: SessionForkDependencies["resolveForkTurn"],
+        sourceMode?: AgentMode,
     ): Promise<SessionMetadata> {
         const instructions = await this.resolveSessionInstructions(request, previousInstructions);
         const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
@@ -837,7 +840,7 @@ export class CodexAcpClient {
             resolveForkTurn: resolveForkTurn ?? (async () => {
                 throw new Error("Forking at a session cursor needs a cursor resolver");
             }),
-        }, instructions);
+        }, instructions, sourceMode);
     }
 
     async loadSession(
@@ -856,6 +859,7 @@ export class CodexAcpClient {
             excludeTurns: true,
             config,
             cwd: request.cwd,
+            runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],
             modelProvider: await this.getResumeModelProvider(),
             threadId: request.sessionId,
             ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
@@ -1009,7 +1013,7 @@ export class CodexAcpClient {
         return settings ? {
             collaborationMode: settings.collaborationMode.mode,
             currentServiceTier: settings.serviceTier,
-            activePermissionProfileId: settings.activePermissionProfile?.id ?? null,
+            ...AgentMode.threadPermissions(settings, settings.sandboxPolicy),
         } : fallback;
     }
 
@@ -1059,10 +1063,10 @@ export class CodexAcpClient {
         const restored = running && this.liveThreadOptions(running.id, live);
         const saved = thread && !restored ? await this.storedSessionSettings.read(thread) : null;
         const savedProfile = saved?.permissionProfileId;
-        // Extra writable roots override unnamed permissions; named profiles are resolved by ID in the new workspace.
+        // Only explicit legacy config overrides unnamed permissions. Additional directories are runtime roots.
         const useSavedProfile = savedProfile !== undefined && !("sandbox_mode" in this.config || "default_permissions" in this.config)
             && (savedProfile === null
-                ? additionalDirectories.length === 0 && !Object.keys(this.config).some(key =>
+                ? !Object.keys(this.config).some(key =>
                     key === "sandbox_workspace_write" || key.startsWith("sandbox_workspace_write."))
                 : savedProfile.startsWith(":") || permissions.permissionProfiles.some(profile => profile.id === savedProfile && profile.allowed));
         const tier = saved?.serviceTier !== undefined && !("service_tier" in this.config)
@@ -1076,6 +1080,7 @@ export class CodexAcpClient {
                 // Codex gates Ultrafast and the other speeds with separate features.
                 currentServiceTier: feature(tier === "ultrafast" ? "ultrafast_mode" : "fast_mode") === false ? null : tier,
                 activePermissionProfileId: useSavedProfile ? savedProfile : defaultPermissionProfileId,
+                ...(useSavedProfile && saved?.restoredPermissions && {restoredPermissions: saved.restoredPermissions}),
             }),
         };
     }
@@ -1089,7 +1094,7 @@ export class CodexAcpClient {
         const {config, skippedMcpServers, defaultPermissionProfileId: _defaultPermissionProfileId, ...permissionProfileMetadata} =
             await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
         const response = await this.codexClient.threadStart({
-            config,
+            config: mergeSandboxWorkspaceWriteRoots(config, additionalDirectories),
             modelProvider: this.getModelProvider(),
             cwd: request.cwd,
             ...(developerInstructions !== undefined && {developerInstructions}),
@@ -1146,7 +1151,7 @@ export class CodexAcpClient {
     }
 
     private async resumeThreadWithInstructions(
-        params: ThreadResumeParams,
+        params: ExperimentalThreadResumeParams,
         request: {sessionId: string; systemPrompt?: unknown; _meta?: unknown},
         previous?: SessionInstructions,
     ): Promise<ResumedThread> {
@@ -1383,12 +1388,9 @@ export class CodexAcpClient {
         const overrides = mcpServers.length ? expandConfigTables(this.config, "mcp_servers", "features") : this.config;
         const mergedConfig = disableUnsupportedSkills(forceGitRootTurnDiffPaths(mergeGatewayConfig(overrides, this.gatewayConfig)));
         const {effectiveConfig, projects, permissionProfileMetadata} = await this.readWorkspaceConfig(projectPath, additionalDirectories);
-        const configWithWorkspaceRoots = mergeSandboxWorkspaceWriteRoots(
-            projects ? {...mergedConfig, projects} : mergedConfig,
-            additionalDirectories,
-        );
+        const config = projects ? {...mergedConfig, projects} : mergedConfig;
         if (mcpServers.length === 0) {
-            return {config: configWithWorkspaceRoots, skippedMcpServers: [], ...permissionProfileMetadata};
+            return {config, skippedMcpServers: [], ...permissionProfileMetadata};
         }
 
         // config/read sees Codex's layers, but not the per-thread overrides from CODEX_CONFIG.
@@ -1410,16 +1412,16 @@ export class CodexAcpClient {
             });
         }
         if (serversToConfigure.length === 0) {
-            return {config: configWithWorkspaceRoots, skippedMcpServers, ...permissionProfileMetadata};
+            return {config, skippedMcpServers, ...permissionProfileMetadata};
         }
 
         const prepared = await Promise.all(serversToConfigure.map(prepareMcpServer));
         const configured = prepared.filter(server => "config" in server);
         const failures = prepared.flatMap(server => "failure" in server ? [server.failure] : []);
-        const features = configWithWorkspaceRoots["features"];
+        const features = config["features"];
         return {
             config: {
-                ...configWithWorkspaceRoots,
+                ...config,
                 // Without modern discovery Codex sends `initialize`, which the ACP bridge does not accept.
                 ...(configured.some(server => server.bridged) && {
                     features: {...(isJsonObject(features) ? features : {}), [STATELESS_MCP_FEATURE]: true},
@@ -1675,7 +1677,7 @@ export class CodexAcpClient {
 
     async sendPrompt(
         request: acp.PromptRequest,
-        agentMode: AgentMode,
+        agentMode: AgentMode | null,
         modelId: ModelId,
         serviceTier: SpeedTier | null,
         disableSummary: boolean,
@@ -1692,18 +1694,15 @@ export class CodexAcpClient {
         if (shouldCancel?.() || stopSignal?.aborted) {
             return null;
         }
-        const permissionProfileId = agentMode.permissionProfileId;
         return await this.runPromptTurn({
             threadId: request.sessionId,
             input: input,
-            approvalPolicy: agentMode.approvalPolicy,
-            approvalsReviewer: agentMode.approvalsReviewer,
-            ...(permissionProfileId
-                ? {
-                    permissions: permissionProfileId,
-                    runtimeWorkspaceRoots: [cwd, ...additionalDirectories],
-                }
-                : {sandboxPolicy: addAdditionalDirectoriesToSandboxPolicy(agentMode.sandboxPolicy!, additionalDirectories)}),
+            // A sandboxPolicy override would clear the restored profile, including its managed restrictions.
+            ...(agentMode && {approvalPolicy: agentMode.approvalPolicy, approvalsReviewer: agentMode.approvalsReviewer}),
+            ...(agentMode?.sandboxPolicy
+                ? {sandboxPolicy: addAdditionalDirectoriesToSandboxPolicy(agentMode.sandboxPolicy, additionalDirectories)}
+                : {runtimeWorkspaceRoots: [cwd, ...additionalDirectories]}),
+            ...(agentMode?.permissionProfileId && {permissions: agentMode.permissionProfileId}),
             summary: disableSummary ? "none" : "auto",
             effort: effort,
             model: modelId.model,

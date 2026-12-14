@@ -38,11 +38,11 @@ describe("ACP session fork", () => {
             },
             {method: "notify", args: ["auth/status_update", {state: "not_required"}]},
         ]);
-        expect(forkSpy).toHaveBeenCalledWith({
+        expect(forkSpy.mock.calls[0]![0]).toEqual({
             sessionId: "source-id",
             cwd: "/workspace",
             mcpServers: [],
-        }, expect.any(Function), expect.any(Function), undefined, expect.any(Function));
+        });
         // Regression pin: v1 must keep sending `modes` (v2 drops it via `forkSessionV2`).
         expect(response.modes).toBeDefined();
     });

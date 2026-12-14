@@ -1,6 +1,7 @@
 import {createHash} from "node:crypto";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
+import {AgentMode} from "./AgentMode";
 import type {SessionConfig} from "./CodexAcpClient";
 import type {CodexAppServerClient} from "./CodexAppServerClient";
 import type {ModeKind} from "./app-server/ModeKind";
@@ -35,6 +36,7 @@ export async function forkSession(
     additionalDirectories: string[],
     dependencies: SessionForkDependencies,
     instructions?: SessionInstructions,
+    sourceMode?: AgentMode,
 ): Promise<SessionMetadata> {
     await dependencies.refreshSkills(request.cwd, additionalDirectories);
     const lastTurnId = await resolveForkTurnId(request, dependencies);
@@ -47,6 +49,12 @@ export async function forkSession(
         excludeTurns: true,
         config,
         cwd: request.cwd,
+        runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],
+        ...(sourceMode && {
+            permissions: sourceMode.codexProfileId,
+            approvalPolicy: sourceMode.approvalPolicy,
+            approvalsReviewer: sourceMode.approvalsReviewer,
+        }),
         ...(lastTurnId !== undefined && {lastTurnId}),
         modelProvider: await dependencies.getResumeModelProvider(),
         threadId: request.sessionId,
@@ -73,7 +81,7 @@ export async function forkSession(
         currentServiceTier: response.serviceTier ?? null,
         additionalDirectories,
         skippedMcpServers,
-        activePermissionProfileId: response.activePermissionProfile?.id ?? null,
+        ...AgentMode.threadPermissions(response, response.sandbox),
         rewindable: isRewindableThread(response.thread),
         rolloutPath: response.thread.path,
         ...permissionProfileMetadata,
