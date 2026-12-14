@@ -5,7 +5,6 @@ import type {CodexErrorInfo} from "../../app-server/v2";
 import {
     commandExecutionItem,
     connectSession,
-    createTurn,
     cwd,
     dump,
     itemCompleted,
@@ -88,7 +87,7 @@ describe("ACP v1 without sessionFailure", () => {
         {info: null, expected: {}},
     ])("rejects a failed completion without an error notification ($info)", async ({info, expected}) => {
         const error = info === null ? null : errorNotification("Private provider error", info).params.error;
-        client.emit({method: "turn/completed", params: {threadId: sessionId, turn: {...createTurn("failed"), error}}});
+        client.emit(turnFinished("failed", turnId, error));
         await expect(response).rejects.toHaveProperty("data", {message: "Codex turn failed.", ...expected});
         expect(updates(client)).toEqual([]);
     });
@@ -100,7 +99,7 @@ describe("ACP v1 without sessionFailure", () => {
     ])("preserves $code across $notification and $completion", async ({notification, completion, code}) => {
         client.emit(errorNotification("Notification", notification));
         const error = errorNotification("Completion", completion).params.error;
-        client.emit({method: "turn/completed", params: {threadId: sessionId, turn: {...createTurn("failed"), error}}});
+        client.emit(turnFinished("failed", turnId, error));
         await expect(response).rejects.toMatchObject({code});
     });
 

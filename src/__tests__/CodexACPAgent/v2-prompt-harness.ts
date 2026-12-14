@@ -52,7 +52,7 @@ export function createThread(): Thread {
     };
 }
 
-export function createTurn(status: TurnStatus, id = turnId): Turn {
+export function createTurn(status: TurnStatus, id = turnId, error: Turn["error"] = null): Turn {
     return {
         id,
         items: [],
@@ -60,7 +60,7 @@ export function createTurn(status: TurnStatus, id = turnId): Turn {
         rootTurnId: null,
         itemsView: "notLoaded",
         status,
-        error: null,
+        error,
         startedAt: null,
         completedAt: null,
         durationMs: null,
@@ -546,8 +546,8 @@ export const isState = (state: string) => (entry: TranscriptEntry) =>
     "sessionUpdate" in entry && entry.sessionUpdate.sessionUpdate === "state_update"
     && (entry.sessionUpdate as {state: string}).state === state;
 
-export function turnFinished(status: TurnStatus, id = turnId): ServerNotification {
-    return {method: "turn/completed", params: {threadId: sessionId, turn: createTurn(status, id)}};
+export function turnFinished(status: TurnStatus, id = turnId, error: Turn["error"] = null): ServerNotification {
+    return {method: "turn/completed", params: {threadId: sessionId, turn: createTurn(status, id, error)}};
 }
 
 export function dump(value: unknown, messageId?: string): string {
