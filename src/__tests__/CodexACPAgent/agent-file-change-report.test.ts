@@ -10,6 +10,7 @@ import {ACPSessionConnection} from "../../ACPSessionConnection";
 import {CodexSubagentEventRouter} from "../../subagents/CodexSubagentEventRouter";
 import type {ServerNotification} from "../../app-server";
 import {CodexCommands} from "../../CodexCommands";
+import {CodexEventHandler} from "../../CodexEventHandler";
 import {logger} from "../../Logger";
 import type {Turn, TurnCompletedNotification} from "../../app-server/v2";
 import {AGENT_FILE_CHANGE_REPORT_MAX_DIFF_BYTES} from "../../AgentFileChangeReport";
@@ -20,6 +21,8 @@ function createTurn(id: string, status: Turn["status"]): Turn {
     return {
         id,
         items: [],
+        clientTurnId: null,
+        rootTurnId: null,
         itemsView: "notLoaded",
         status,
         error: null,
@@ -105,6 +108,8 @@ function spawnChild(rootSessionId: string): ServerNotification[] {
                 startedAtMs: 0,
                 item: {
                     type: "subAgentActivity",
+                    model: null,
+                    reasoningEffort: null,
                     id: "activity-child",
                     kind: "started",
                     agentThreadId: CHILD_THREAD_ID,
@@ -164,6 +169,7 @@ async function setupNativeSubagentPrompt(): Promise<{
         true,
         new ACPSessionConnection(fixture.getAcpConnection(), sessionState.sessionId),
         () => {},
+        () => ({currentModel: null, availableModels: []}),
     );
     vi.spyOn(fixture.getCodexAcpAgent(), "getSessionState").mockReturnValue(sessionState);
     vi.spyOn(fixture.getCodexAppServerClient(), "turnStart")
@@ -352,9 +358,7 @@ describe("agent file-change report lifecycle", () => {
     it("publishes cancelled when cancellation arrives after the provider turn completes", async () => {
         const {fixture, sessionState} = await setupMainPrompt();
         const cancellation = new AbortController();
-        sessionState.titleGen = {
-            onTurnCompleted: () => cancellation.abort(),
-        } as unknown as NonNullable<SessionState["titleGen"]>;
+        vi.spyOn(CodexEventHandler.prototype, "completeSuccessfulTurn").mockImplementationOnce(async () => cancellation.abort());
 
         await expect(fixture.getCodexAcpAgent().prompt(
             promptWithFileChangeReport(sessionState.sessionId, "request-late-cancel"),

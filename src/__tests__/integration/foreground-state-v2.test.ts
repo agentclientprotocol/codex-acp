@@ -77,7 +77,7 @@ describeIntegration("integration: ACP v2 foreground state", () => {
             updates.splice(0);
 
             const {sessionId} = await connection.agent.request(acpV2.methods.agent.session.new, {cwd});
-            mock.enqueue(textResponse("v2-", "foreground-ok"), textResponse("V2 foreground test"));
+            mock.enqueue(textResponse("v2-", "foreground-ok"));
             const {messageId} = await connection.agent.request(acpV2.methods.agent.session.prompt, {
                 sessionId,
                 prompt: [{type: "text", text: "Reply with v2-foreground-ok"}],
@@ -102,19 +102,48 @@ describeIntegration("integration: ACP v2 foreground state", () => {
                 });
                 expect(resumed.availableCommands).toEqual(failedSession.availableCommands);
                 expect(updates.some(({update}) => update.sessionUpdate === "available_commands_update")).toBe(false);
-                expect(updates.filter(({update}) => update.sessionUpdate === "state_update").map(({update}) => update))
-                    .toEqual([{sessionUpdate: "state_update", state: "idle"}]);
+                await vi.waitFor(() => {
+                    expect(updates.filter(({update}) => update.sessionUpdate === "state_update").map(({update}) => update))
+                        .toEqual([{sessionUpdate: "state_update", state: "idle", background: []}]);
+                });
                 const replayedMessages = updates.some(({update}) => update.sessionUpdate === "user_message"
                     || update.sessionUpdate === "user_message_chunk");
                 expect(replayedMessages).toBe(replayFrom != null);
+                const info = updates.filter(({update}) => update.sessionUpdate === "session_info_update" && "title" in update).at(-1);
+                expect(info?.update).toHaveProperty("title");
+                const lastMessage = updates.map(({update}) => update.sessionUpdate).lastIndexOf("agent_message_chunk");
+                expect(updates.indexOf(info!)).toBeGreaterThan(lastMessage);
+                for (const {update} of updates) {
+                    if (update.sessionUpdate === "user_message" || update.sessionUpdate === "agent_message"
+                        || update.sessionUpdate === "agent_thought") {
+                        expect(update._meta).toBeNull();
+                    }
+                }
             }
             updates.splice(0);
             const fork = await connection.agent.request(acpV2.methods.agent.session.fork, {sessionId, cwd});
             expect(fork.availableCommands).toEqual(failedSession.availableCommands);
             expect(updates.some(({update}) => update.sessionUpdate === "available_commands_update")).toBe(false);
             await connection.agent.request(acpV2.methods.agent.session.close, {sessionId: fork.sessionId});
-            expect(mock.unexpectedRequests).toBe(0);
             await connection.agent.request(acpV2.methods.agent.session.close, {sessionId});
+            const secondRoot = join(root, "second-worktree");
+            mkdirSync(secondRoot);
+            updates.splice(0);
+            await connection.agent.request(acpV2.methods.agent.session.resume, {
+                sessionId, cwd, additionalDirectories: [secondRoot],
+            });
+            expect(updates.filter(({update}) => update.sessionUpdate === "state_update").at(-1)?.update)
+                .toMatchObject({state: "idle"});
+            updates.splice(0);
+            mock.enqueue(textResponse("second-worktree-ok"));
+            await connection.agent.request(acpV2.methods.agent.session.prompt, {
+                sessionId, prompt: [{type: "text", text: "Continue with the second worktree"}],
+            });
+            await vi.waitFor(() => {
+                expect(updates.some(({sessionId: id, update}) => id === sessionId && acpV2.SessionUpdate.isStateUpdate(update)
+                    && update.state === "idle" && update.stopReason === "end_turn")).toBe(true);
+            }, {timeout: 10_000});
+            expect(mock.unexpectedRequests).toBe(0);
         } finally {
             connection.close();
             if (!processHandle.stdin.destroyed && !processHandle.stdin.writableEnded) processHandle.stdin.end();

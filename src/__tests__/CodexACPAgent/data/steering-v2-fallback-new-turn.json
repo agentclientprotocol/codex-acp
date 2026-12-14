@@ -34,6 +34,7 @@
   },
   {
     "sessionUpdate": {
+      "background": [],
       "state": "running",
       "sessionUpdate": "state_update"
     }
@@ -56,15 +57,24 @@
   },
   {
     "sessionUpdate": {
-      "stopReason": "end_turn",
-      "state": "idle",
-      "sessionUpdate": "state_update"
+      "cursorId": "after:turn-1",
+      "capabilities": {
+        "fork": {}
+      },
+      "anchor": {
+        "messageId": "<messageId>",
+        "position": "after",
+        "type": "user_message"
+      },
+      "sessionUpdate": "cursor_update"
     }
   },
   {
     "sessionUpdate": {
-      "title": "start fresh",
-      "sessionUpdate": "session_info_update"
+      "stopReason": "end_turn",
+      "background": [],
+      "state": "idle",
+      "sessionUpdate": "state_update"
     }
   }
 ]

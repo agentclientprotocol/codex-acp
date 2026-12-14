@@ -31,6 +31,7 @@
   },
   {
     "sessionUpdate": {
+      "background": [],
       "state": "running",
       "sessionUpdate": "state_update"
     }
@@ -67,13 +68,22 @@
   },
   {
     "sessionUpdate": {
-      "title": "Hello",
-      "sessionUpdate": "session_info_update"
+      "cursorId": "after:turn-1",
+      "capabilities": {
+        "fork": {}
+      },
+      "anchor": {
+        "messageId": "<messageId>",
+        "position": "after",
+        "type": "user_message"
+      },
+      "sessionUpdate": "cursor_update"
     }
   },
   {
     "sessionUpdate": {
       "stopReason": "end_turn",
+      "background": [],
       "_meta": {
         "quota": {
           "token_count": null,

@@ -1,9 +1,10 @@
 import type { CodexAppServerClient } from "./CodexAppServerClient";
-import type { Turn } from "./app-server/v2";
-import type { JsonValue } from "./app-server/serde_json/JsonValue";
+import type { ThreadStartParams, Turn } from "./app-server/v2";
+import {recordOrNull} from "./permissions/json";
+import {settledWithin} from "./StdUtils";
 
 // Use cheap model to generate a title
-const TITLE_MODEL = "gpt-5.6-luna";
+export const TITLE_MODEL = "gpt-5.6-luna";
 
 // thread/name/set acks once Codex accepts the rename, but the thread/name/updated
 // notification that echoes it back to the client can lag behind that ack. Cap how
@@ -47,7 +48,9 @@ export class TitleGenerator {
         private readonly mainThreadId: string,
         private readonly cwd: string,
         private readonly getSessionTitleSource: () => string,
+        private readonly publishFallback: (promptText: string) => Promise<void>,
         private readonly serializeTitleWrite: SerializeTitleWrite = runTitleWriteNow,
+        private readonly getThreadConfig: () => ThreadStartParams["config"] = () => null,
     ) {}
 
     /**
@@ -61,7 +64,7 @@ export class TitleGenerator {
 
     /**
      * Call when an explicit rename failed. A title that this generator dropped for that rename is generated
-     * again after the next turn, as if the rename had never come.
+     * again on the next recorded prompt.
      */
     retryAfterFailedRename(): void {
         if (!this.droppedForExplicitTitle) return;
@@ -80,21 +83,22 @@ export class TitleGenerator {
         this.renameEchoResolve = null;
     }
 
-    /**
-     * Fire-and-forget hook — call after each turn completes.
-     * Only acts on the first call for new sessions without an existing title.
-     *
-     * @param userPromptText  The text of the user's first message (from params.prompt,
-     *                        not turn.items — turn.items contains only agent output).
-     */
-    onTurnCompleted(userPromptText: string): void {
-        if (this.generated) return;
+    get isGenerating(): boolean {
+        return this.inFlight !== null;
+    }
+
+    /** Start generating in the background when Codex records the first prompt with text. */
+    onUserMessage(userPromptText: string): void {
+        if (this.generated || !userPromptText.trim()) return;
         const src = this.getSessionTitleSource();
         // "explicit": user renamed or session loaded with a name — skip
         // "unknown": resumed session with indeterminate history — skip
         if (src === "explicit" || src === "unknown") return;
         this.generated = true;
         const run = this.generateAndPersist(userPromptText)
+            .catch(async () => {
+                if (!this.deferToExplicitTitle()) await this.publishFallback(userPromptText);
+            })
             .catch(() => {
                 // title generation is best-effort; never surface errors to the user
             })
@@ -106,7 +110,7 @@ export class TitleGenerator {
 
     /**
      * Resolves once the fire-and-forget generation started by
-     * {@link onTurnCompleted} has finished, or after `timeoutMs`.
+     * {@link onUserMessage} has finished, or after `timeoutMs`.
      *
      * Generation renames the thread, which Codex echoes back as a
      * `session_info_update`. `session/load` has to finish replaying a session
@@ -114,35 +118,30 @@ export class TitleGenerator {
      * from an earlier turn surface after the load response.
      */
     async waitForIdle(timeoutMs: number): Promise<void> {
-        const pending = this.inFlight;
-        if (pending === null) return;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-            await Promise.race([
-                pending,
-                new Promise<void>(resolve => {
-                    timer = setTimeout(resolve, timeoutMs);
-                }),
-            ]);
-        } finally {
-            if (timer !== undefined) clearTimeout(timer);
-        }
+        if (this.inFlight) await settledWithin(this.inFlight, timeoutMs);
     }
 
     private async generateAndPersist(userPromptText: string): Promise<void> {
-        if (!userPromptText.trim()) return;
-
-        // Ephemeral thread: not persisted to disk, not visible in thread list,
-        // but goes through the same auth layer as the main session.
-        const config = await this.mcpServersDisabledConfig();
-        const { thread: epThread } = await this.client.threadStart({
+        // Read the config and start the thread on the same connection.
+        const client = this.client;
+        const base = this.getThreadConfig();
+        const {config} = await client.configRead({cwd: this.cwd, includeLayers: false});
+        // Codex merges servers by name, so an empty table would leave configured servers enabled.
+        const servers = Object.keys(config["mcp_servers"] ?? {});
+        const {thread} = await client.threadStart({
             cwd: this.cwd,
             ephemeral: true,
-            ...(config !== null && {config}),
+            // A writable thread can enable project settings that config/read did not see.
+            sandbox: "read-only",
+            config: {
+                ...base,
+                features: {...recordOrNull(base?.["features"]), hooks: false},
+                mcp_servers: Object.fromEntries(servers.map(name => [name, {enabled: false}])),
+            },
         });
 
-        const turnResult = await this.client.runTurn({
-            threadId: epThread.id,
+        const turnResult = await client.runTurn({
+            threadId: thread.id,
             input: [{
                 type: "text",
                 text: `${SYSTEM_PROMPT}\n\nUser's first message:\n${titleSource(userPromptText)}`,
@@ -152,61 +151,31 @@ export class TitleGenerator {
             model: TITLE_MODEL,
         });
 
-        const title = extractTitle(turnResult.turn);
-        if (!title) return;
+        const title = turnResult.turn.status === "completed" ? extractTitle(turnResult.turn) : null;
+        if (title === null) throw new Error("Codex returned no usable session title");
 
-        // Guard: user may have renamed the session while generation was running.
-        // CodexEventHandler sets sessionTitleSource = "explicit" on thread/name/updated.
-        if (this.getSessionTitleSource() === "explicit") {
-            this.droppedForExplicitTitle = true;
-            return;
-        }
+        if (this.deferToExplicitTitle()) return;
 
-        const written = await this.serializeTitleWrite(title, async () => {
-            // An explicit rename that came while this write waited for its turn wins.
-            if (this.getSessionTitleSource() === "explicit") return false;
-            await this.client.threadSetName({
-                threadId: this.mainThreadId,
-                name: title,
-            });
-            return true;
-        });
-        if (!written) {
-            this.droppedForExplicitTitle = true;
-            return;
-        }
-        await this.waitForRenameEcho(RENAME_ECHO_TIMEOUT_MS);
-    }
-
-    /**
-     * A thread config that turns off every MCP server the Codex config defines for this cwd.
-     *
-     * The title turn uses no tools, but a thread starts all configured MCP servers.
-     * An empty `mcp_servers` table changes nothing, because Codex merges the thread config
-     * onto the loaded config, so each server is disabled by name. Only names the config defines
-     * can be disabled: an unknown name makes `thread/start` fail. `null` when no server is
-     * configured or the config cannot be read.
-     */
-    private async mcpServersDisabledConfig(): Promise<{ [key: string]: JsonValue } | null> {
-        let servers: JsonValue | undefined;
+        let echo: Promise<void> | null = null;
         try {
-            const response = await this.client.configRead({includeLayers: false, cwd: this.cwd});
-            servers = response?.config?.["mcp_servers"];
-        } catch {
-            return null;
+            const written = await this.serializeTitleWrite(title, async () => {
+                if (this.getSessionTitleSource() === "explicit") return false;
+                // Codex can echo the rename before acknowledging the write.
+                echo = new Promise<void>(resolve => { this.renameEchoResolve = resolve; });
+                await this.client.threadSetName({threadId: this.mainThreadId, name: title});
+                return true;
+            });
+            if (!written) this.droppedForExplicitTitle = true;
+            if (echo !== null) await settledWithin(echo, RENAME_ECHO_TIMEOUT_MS);
+        } finally {
+            this.renameEchoResolve = null;
         }
-        if (!isJsonObject(servers)) return null;
-        const names = Object.keys(servers);
-        if (names.length === 0) return null;
-        return {"mcp_servers": Object.fromEntries(names.map(name => [name, {enabled: false}]))};
     }
 
-    private async waitForRenameEcho(timeoutMs: number): Promise<void> {
-        await new Promise<void>(resolve => {
-            this.renameEchoResolve = resolve;
-            setTimeout(resolve, timeoutMs);
-        });
-        this.renameEchoResolve = null;
+    private deferToExplicitTitle(): boolean {
+        if (this.getSessionTitleSource() !== "explicit") return false;
+        this.droppedForExplicitTitle = true;
+        return true;
     }
 
     /** The app-server restarted: later writes go to `client`. A generation in flight ends with the old one. */
@@ -215,17 +184,13 @@ export class TitleGenerator {
     }
 }
 
-function isJsonObject(value: JsonValue | undefined): value is { [key: string]: JsonValue } {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function extractTitle(turn: Turn): string | null {
     for (const item of turn.items) {
         if (item.type !== "agentMessage") continue;
         try {
-            // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
-            const t = String((JSON.parse(item.text) as any)["title"]).trim();
-            if (t && t !== "undefined") return t;
+            const parsed = JSON.parse(item.text) as {title?: unknown} | null;
+            const title = typeof parsed?.title === "string" ? parsed.title.trim() : "";
+            if (title && title !== "undefined") return title;
         } catch {
             // malformed JSON or missing title — skip
         }

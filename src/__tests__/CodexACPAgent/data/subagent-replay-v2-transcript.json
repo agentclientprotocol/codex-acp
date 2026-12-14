@@ -1,0 +1,35 @@
+[
+  {
+    "sessionId": "thread-1:subagent:worker",
+    "update": {
+      "messageId": "saved",
+      "content": [],
+      "_meta": null,
+      "sessionUpdate": "agent_message"
+    }
+  },
+  {
+    "sessionId": "thread-1:subagent:worker",
+    "update": {
+      "messageId": "saved",
+      "content": {
+        "text": "Saved child answer",
+        "type": "text"
+      },
+      "sessionUpdate": "agent_message_chunk"
+    }
+  },
+  {
+    "sessionId": "thread-1:subagent:worker",
+    "update": {
+      "sessionUpdate": "replay_complete"
+    }
+  },
+  {
+    "sessionId": "thread-1:subagent:worker",
+    "update": {
+      "title": "Saved investigation",
+      "sessionUpdate": "session_info_update"
+    }
+  }
+]

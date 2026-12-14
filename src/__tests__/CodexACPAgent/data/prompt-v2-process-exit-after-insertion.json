@@ -34,6 +34,7 @@
       },
       {
         "sessionUpdate": {
+          "background": [],
           "state": "running",
           "sessionUpdate": "state_update"
         }
@@ -61,6 +62,12 @@
       },
       {
         "sessionUpdate": {
+          "title": "Hello",
+          "sessionUpdate": "session_info_update"
+        }
+      },
+      {
+        "sessionUpdate": {
           "messageId": "<agentMessageId>",
           "content": {
             "text": "Connection to Codex was lost.",
@@ -76,6 +83,7 @@
             "message": "Connection to Codex was lost."
           },
           "stopReason": "error",
+          "background": [],
           "_meta": {
             "quota": {
               "token_count": null,
@@ -123,6 +131,7 @@
       },
       {
         "sessionUpdate": {
+          "background": [],
           "state": "running",
           "sessionUpdate": "state_update"
         }
@@ -150,11 +159,18 @@
       },
       {
         "sessionUpdate": {
+          "title": "Hello",
+          "sessionUpdate": "session_info_update"
+        }
+      },
+      {
+        "sessionUpdate": {
           "error": {
             "code": 1001,
             "message": "Connection to Codex was lost."
           },
           "stopReason": "error",
+          "background": [],
           "_meta": {
             "quota": {
               "token_count": null,

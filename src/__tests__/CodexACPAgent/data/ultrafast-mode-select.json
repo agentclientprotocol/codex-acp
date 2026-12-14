@@ -1,0 +1,42 @@
+[
+  {
+    "id": "fast-mode",
+    "name": "Fast mode",
+    "description": "1.5x speed, increased usage",
+    "category": "speed",
+    "type": "select",
+    "currentValue": "off",
+    "options": [
+      {
+        "value": "off",
+        "name": "Off",
+        "description": "Default speed, normal usage"
+      },
+      {
+        "value": "on",
+        "name": "On",
+        "description": "1.5x speed, increased usage"
+      }
+    ]
+  },
+  {
+    "id": "ultrafast-mode",
+    "name": "Ultrafast mode",
+    "description": "The fastest available responses for latency-sensitive work.",
+    "category": "speed",
+    "type": "select",
+    "currentValue": "on",
+    "options": [
+      {
+        "value": "off",
+        "name": "Off",
+        "description": "Default speed, normal usage"
+      },
+      {
+        "value": "on",
+        "name": "On",
+        "description": "The fastest available responses for latency-sensitive work."
+      }
+    ]
+  }
+]

@@ -1,12 +1,12 @@
 import {afterEach, describe, expect, it, vi} from "vitest";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {createCodexMockTestFixture, createTestModel} from "../acp-test-utils";
-import {AgentMode, MODE_CONFIG_ID} from "../../AgentMode";
+import {AgentMode, MODE_CONFIG_ID, type ModeRequirements} from "../../AgentMode";
 import {
     MODEL_CONFIG_ID,
     REASONING_EFFORT_CONFIG_ID,
 } from "../../ModelConfigOption";
-import type {Model, ReasoningEffortOption, Turn} from "../../app-server/v2";
+import type {Model, PermissionProfileSummary, ReasoningEffortOption, Turn} from "../../app-server/v2";
 import {LEGACY_SET_SESSION_MODEL_METHOD} from "../../AcpExtensions";
 import {
     COLLABORATION_MODE_CONFIG_ID,
@@ -40,21 +40,42 @@ function buildModels(): {fast: Model; slow: Model} {
 async function createSession(
     currentModelId: string,
     availableModels: Array<Model>,
-    clientCapabilities?: acp.ClientCapabilities,
-    additionalDirectories: string[] = [],
+    options: {
+        clientCapabilities?: acp.ClientCapabilities;
+        additionalDirectories?: string[];
+        permissionProfiles?: PermissionProfileSummary[];
+        activePermissionProfileId?: string | null;
+        approvalPolicy?: "on-request" | "never";
+        approvalsReviewer?: "user" | "auto_review";
+        modeRequirements?: ModeRequirements | null;
+    } = {},
 ) {
+    const {
+        clientCapabilities,
+        additionalDirectories = [],
+        permissionProfiles = [],
+        activePermissionProfileId = null,
+        approvalPolicy = "on-request",
+        approvalsReviewer = "user",
+        modeRequirements = null,
+    } = options;
     const fixture = createCodexMockTestFixture();
     const codexAcpAgent = fixture.getCodexAcpAgent();
     const codexAcpClient = fixture.getCodexAcpClient();
 
     vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, requiresOpenaiAuth: false});
+    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
     vi.spyOn(codexAcpClient, "newSession").mockResolvedValue({
         sessionId: "session-id",
         currentModelId,
         models: availableModels,
         collaborationMode: "default",
         additionalDirectories,
+        activePermissionProfileId,
+        approvalPolicy,
+        approvalsReviewer,
+        permissionProfiles,
+        modeRequirements,
     });
 
     if (clientCapabilities) {
@@ -74,12 +95,14 @@ describe("Session config options", () => {
         vi.unstubAllEnvs();
     });
 
-    it("exposes mode, model, reasoning_effort and fast-mode in the new session response", async () => {
+    it("exposes config options in order in the new session response", async () => {
         const {fast, slow} = buildModels();
         const {response} = await createSession("fast-model[medium]", [fast, slow]);
 
         const ids = response.configOptions?.map(o => o.id);
-        expect(ids).toEqual([MODE_CONFIG_ID, COLLABORATION_MODE_CONFIG_ID, MODEL_CONFIG_ID, REASONING_EFFORT_CONFIG_ID, "fast-mode"]);
+        expect(ids).toEqual([
+            MODEL_CONFIG_ID, REASONING_EFFORT_CONFIG_ID, "fast-mode", MODE_CONFIG_ID, COLLABORATION_MODE_CONFIG_ID,
+        ]);
 
         const modelOption = response.configOptions?.find(o => o.id === MODEL_CONFIG_ID);
         expect(modelOption).toMatchObject({
@@ -147,7 +170,7 @@ describe("Session config options", () => {
         const {codexAcpAgent, response} = await createSession("custom-model[high]", [fast, slow]);
 
         const ids = response.configOptions?.map(o => o.id);
-        expect(ids).toEqual([MODE_CONFIG_ID, COLLABORATION_MODE_CONFIG_ID, MODEL_CONFIG_ID]);
+        expect(ids).toEqual([MODEL_CONFIG_ID, MODE_CONFIG_ID, COLLABORATION_MODE_CONFIG_ID]);
 
         const modelOption = response.configOptions?.find(o => o.id === MODEL_CONFIG_ID);
         expect(modelOption).toMatchObject({
@@ -174,7 +197,9 @@ describe("Session config options", () => {
     it("advertises the default model and its effort as recommended values after negotiation", async () => {
         const {fast, slow} = buildModels();
         const {response} = await createSession("slow-model[medium]", [fast, slow], {
-            _meta: {jetbrains: {air: {version: 1, capabilities: ["recommendedValue"]}}},
+            clientCapabilities: {
+                _meta: {jetbrains: {air: {version: 1, capabilities: ["recommendedValue"]}}},
+            },
         });
 
         expect(response.configOptions?.find(option => option.id === MODEL_CONFIG_ID)).toMatchObject({
@@ -190,7 +215,9 @@ describe("Session config options", () => {
     it("updates the recommended effort when the selected model changes", async () => {
         const {fast, slow} = buildModels();
         const {codexAcpAgent} = await createSession("fast-model[medium]", [fast, slow], {
-            _meta: {jetbrains: {air: {version: 1, capabilities: ["recommendedValue"]}}},
+            clientCapabilities: {
+                _meta: {jetbrains: {air: {version: 1, capabilities: ["recommendedValue"]}}},
+            },
         });
 
         const response = await codexAcpAgent.setSessionConfigOption({
@@ -213,7 +240,9 @@ describe("Session config options", () => {
         const {fast, slow} = buildModels();
         fast.isDefault = false;
         const {response} = await createSession("slow-model[medium]", [fast, slow], {
-            _meta: {jetbrains: {air: {version: 1, capabilities: ["recommendedValue"]}}},
+            clientCapabilities: {
+                _meta: {jetbrains: {air: {version: 1, capabilities: ["recommendedValue"]}}},
+            },
         });
 
         expect(response.configOptions?.find(option => option.id === MODEL_CONFIG_ID)?._meta).toBeUndefined();
@@ -221,6 +250,111 @@ describe("Session config options", () => {
             "_meta.jetbrains.air.recommendedValue",
             "low",
         );
+    });
+
+    it("exposes allowed custom permission profiles as modes and selects the active profile", async () => {
+        const {fast} = buildModels();
+        const permissionProfiles: PermissionProfileSummary[] = [
+            {id: ":workspace", description: "Built-in workspace", allowed: true},
+            {id: "blocked", description: "Blocked by requirements", allowed: false},
+            {id: "team-default", description: "Team default permissions", allowed: true},
+            {id: "team-fallback", description: null, allowed: true},
+        ];
+        const {codexAcpAgent, response} = await createSession(
+            "fast-model[medium]",
+            [fast],
+            {
+                permissionProfiles,
+                activePermissionProfileId: "team-default",
+                approvalPolicy: "never",
+            },
+        );
+
+        const expectedModeId = "permission-profile:team-default";
+        const modeOption = response.configOptions?.find(option => option.id === MODE_CONFIG_ID);
+        await expect(JSON.stringify({modes: response.modes, modeOption}, null, 2))
+            .toMatchFileSnapshot("data/session-config-options-permission-profile.json");
+        expect(codexAcpAgent.getSessionState("session-id").agentMode.id).toBe(expectedModeId);
+        expect(codexAcpAgent.getSessionState("session-id").agentMode.approvalPolicy).toBe("never");
+        expect(codexAcpAgent.getSessionState("session-id").agentMode.approvalsReviewer).toBe("user");
+
+        await codexAcpAgent.setSessionMode({sessionId: "session-id", modeId: "permission-profile:team-fallback"});
+        expect(codexAcpAgent.getSessionState("session-id").agentMode.permissionProfileId).toBe("team-fallback");
+    });
+
+    it.each([null, ":read-only", ":workspace", ":danger-full-access", "missing", "blocked"])(
+        "keeps the default mode when the active profile is unavailable or built-in: %s",
+        async activePermissionProfileId => {
+            vi.stubEnv("INITIAL_AGENT_MODE", undefined);
+            const {fast} = buildModels();
+            const {response} = await createSession("fast-model[medium]", [fast], {
+                activePermissionProfileId,
+                permissionProfiles: [
+                    {id: ":read-only", description: null, allowed: true},
+                    {id: ":workspace", description: null, allowed: true},
+                    {id: ":danger-full-access", description: null, allowed: true},
+                    {id: "blocked", description: null, allowed: false},
+                ],
+            });
+
+            expect(response.modes?.currentModeId).toBe(AgentMode.DEFAULT_AGENT_MODE.id);
+            expect(response.configOptions?.find(option => option.id === MODE_CONFIG_ID)?.currentValue)
+                .toBe(AgentMode.DEFAULT_AGENT_MODE.id);
+        },
+    );
+
+    it.each([
+        {initialMode: "permission-profile:team-default", expectedMode: "permission-profile:team-default"},
+        {initialMode: "permission-profile:blocked", expectedMode: AgentMode.DEFAULT_AGENT_MODE.id},
+        {initialMode: "permission-profile:missing", expectedMode: AgentMode.DEFAULT_AGENT_MODE.id},
+    ])("honors INITIAL_AGENT_MODE=$initialMode before the active profile", async ({initialMode, expectedMode}) => {
+        vi.stubEnv("INITIAL_AGENT_MODE", initialMode);
+        const {fast} = buildModels();
+        const {response} = await createSession("fast-model[medium]", [fast], {
+            activePermissionProfileId: "other",
+            permissionProfiles: [
+                {id: "team-default", description: null, allowed: true},
+                {id: "other", description: null, allowed: true},
+                {id: "blocked", description: null, allowed: false},
+            ],
+        });
+
+        expect(response.modes?.currentModeId).toBe(expectedMode);
+    });
+
+    it.each([
+        {name: "auto-review-disallowed", modeRequirements: {allowedApprovalsReviewers: ["user"]}},
+        {name: "never-disallowed", modeRequirements: {allowedApprovalPolicies: ["on-request"]}},
+        {name: "read-only-sandbox", modeRequirements: {allowedSandboxModes: ["read-only"]}},
+        {name: "nothing-allowed", modeRequirements: {allowedApprovalPolicies: ["untrusted"]}},
+    ] satisfies Array<{name: string, modeRequirements: ModeRequirements}>)(
+        "offers only the modes that managed requirements allow: $name",
+        async ({name, modeRequirements}) => {
+            vi.stubEnv("INITIAL_AGENT_MODE", undefined);
+            const {fast} = buildModels();
+            const {response} = await createSession("fast-model[medium]", [fast], {
+                modeRequirements,
+                permissionProfiles: [{id: "team-default", description: null, allowed: true}],
+                approvalPolicy: "never",
+            });
+
+            const modeOption = response.configOptions?.find(option => option.id === MODE_CONFIG_ID);
+            await expect(JSON.stringify({modes: response.modes, modeOption}, null, 2))
+                .toMatchFileSnapshot(`data/session-config-options-mode-requirements-${name}.json`);
+        },
+    );
+
+    it("rejects an initial or selected mode that managed requirements disallow", async () => {
+        vi.stubEnv("INITIAL_AGENT_MODE", AgentMode.Agent.id);
+        const {fast} = buildModels();
+        const {codexAcpAgent, response} = await createSession("fast-model[medium]", [fast], {
+            modeRequirements: {allowedApprovalsReviewers: ["user"]},
+        });
+
+        expect(response.modes?.currentModeId).toBe(AgentMode.WorkspaceWrite.id);
+        await expect(codexAcpAgent.setSessionMode({sessionId: "session-id", modeId: AgentMode.Agent.id}))
+            .rejects.toMatchObject({code: -32602});
+        expect(codexAcpAgent.getSessionState("session-id").agentMode).toBe(AgentMode.WorkspaceWrite);
     });
 
     it("keeps the legacy models list as combined model/effort entries", async () => {
@@ -267,9 +401,12 @@ describe("Session config options", () => {
         vi.stubEnv("INITIAL_AGENT_MODE", initialMode);
         const {fast} = buildModels();
         const {fixture, codexAcpAgent, response} = await createSession("fast-model[medium]", [fast], {
-            fs: {readTextFile: false, writeTextFile: false},
-            terminal: false,
-        }, ["/test/extra"]);
+            clientCapabilities: {
+                fs: {readTextFile: false, writeTextFile: false},
+                terminal: false,
+            },
+            additionalDirectories: ["/test/extra"],
+        });
         expect(response.modes?.currentModeId).toBe(initialMode);
 
         if (selection === "session/set_mode") {
@@ -286,7 +423,7 @@ describe("Session config options", () => {
         const appServer = fixture.getCodexAppServerClient();
         vi.spyOn(appServer, "listSkills").mockResolvedValue({data: []});
         const turn: Turn = {
-            id: "turn-id", items: [], itemsView: "notLoaded", status: "inProgress", error: null,
+            id: "turn-id", clientTurnId: null, rootTurnId: null, items: [], itemsView: "notLoaded", status: "inProgress", error: null,
             startedAt: null, completedAt: null, durationMs: null,
         };
         const turnStart = vi.spyOn(appServer, "turnStart").mockResolvedValue({turn});
@@ -306,6 +443,28 @@ describe("Session config options", () => {
             approvalPolicy, approvalsReviewer, sandboxPolicy,
         }));
         await expect(JSON.stringify(policies, null, 2) + "\n").toMatchFileSnapshot(`data/${modeId}-mode-policy.json`);
+    });
+
+    it("changes to a custom permission profile via setSessionConfigOption", async () => {
+        const {fast} = buildModels();
+        const {codexAcpAgent} = await createSession("fast-model[medium]", [fast], {
+            permissionProfiles: [{
+                id: "team-default",
+                description: "Team default permissions",
+                allowed: true,
+            }],
+        });
+
+        const result = await codexAcpAgent.setSessionConfigOption({
+            sessionId: "session-id",
+            configId: MODE_CONFIG_ID,
+            value: "permission-profile:team-default",
+        });
+
+        expect(codexAcpAgent.getSessionState("session-id").agentMode.permissionProfileId).toBe("team-default");
+        expect(result.configOptions?.find(option => option.id === MODE_CONFIG_ID)).toMatchObject({
+            currentValue: "permission-profile:team-default",
+        });
     });
 
     it("changes collaboration mode without starting a model turn", async () => {
@@ -428,7 +587,7 @@ describe("Session config options", () => {
         const {fast} = buildModels();
 
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, requiresOpenaiAuth: false});
+        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
         vi.spyOn(codexAcpClient, "newSession").mockResolvedValue({
             sessionId: "session-id",
             currentModelId: "fast-model[medium]",

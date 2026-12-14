@@ -11,6 +11,7 @@ describe("CodexACPAgent - loadSession", () => {
             {input: {type: "image", fileId: "saved-image"}, content: {type: "text", text: "image:saved-image"}},
             {input: {type: "localImage", path: "/workspace/image #1.png"}, content: {type: "resource_link", name: "image #1.png", uri: "file:///workspace/image%20%231.png"}},
             {input: {type: "audio", url: "https://example.com/audio.wav"}, content: {type: "text", text: "[@audio](https://example.com/audio.wav)"}},
+            {input: {type: "audio", fileId: "saved-audio"}, content: {type: "text", text: "audio:saved-audio"}},
             {input: {type: "localAudio", path: "/workspace/audio.wav"}, content: {type: "resource_link", name: "audio.wav", uri: "file:///workspace/audio.wav"}},
             {input: {type: "mention", name: "Document", path: "/workspace/document.pdf"}, content: {type: "resource_link", name: "Document", uri: "file:///workspace/document.pdf"}},
             {input: {type: "mention", name: "", path: "/workspace/document.pdf"}, content: {type: "resource_link", name: "document.pdf", uri: "file:///workspace/document.pdf"}},
@@ -150,6 +151,8 @@ describe("CodexACPAgent - loadSession", () => {
             name: null,
             turns: [{
                 id: `turn-${id}`,
+                clientTurnId: null,
+                rootTurnId: null,
                 itemsView: "full",
                 status: "completed",
                 error: null,
@@ -162,6 +165,8 @@ describe("CodexACPAgent - loadSession", () => {
         const root = makeThread("root-history", [
             {
                 type: "subAgentActivity",
+                model: null,
+                reasoningEffort: null,
                 id: "activity-child-1",
                 kind: "started",
                 agentThreadId: "child-history",
@@ -169,6 +174,8 @@ describe("CodexACPAgent - loadSession", () => {
             },
             {
                 type: "subAgentActivity",
+                model: null,
+                reasoningEffort: null,
                 id: "activity-child-1-terminal",
                 kind: "interrupted",
                 agentThreadId: "child-history",
@@ -176,6 +183,8 @@ describe("CodexACPAgent - loadSession", () => {
             },
             {
                 type: "subAgentActivity",
+                model: null,
+                reasoningEffort: null,
                 id: "activity-child-2",
                 kind: "started",
                 agentThreadId: "child-history",
@@ -183,6 +192,8 @@ describe("CodexACPAgent - loadSession", () => {
             },
             {
                 type: "subAgentActivity",
+                model: null,
+                reasoningEffort: null,
                 id: "activity-child-2-terminal",
                 kind: "interrupted",
                 agentThreadId: "child-history",
@@ -190,6 +201,8 @@ describe("CodexACPAgent - loadSession", () => {
             },
             {
                 type: "subAgentActivity",
+                model: null,
+                reasoningEffort: null,
                 id: "activity-orphan",
                 kind: "started",
                 agentThreadId: "orphan-history",
@@ -217,6 +230,7 @@ describe("CodexACPAgent - loadSession", () => {
                 id: "child-history-message-1",
                 text: "Persisted first-generation output",
                 phase: null,
+                moderation: null,
                 memoryCitation: null,
                 delivery: null,
                 questions: null,
@@ -225,6 +239,8 @@ describe("CodexACPAgent - loadSession", () => {
         const firstChildTurn = child.turns[0]!;
         child.turns.push({
             id: "turn-child-history-2",
+            clientTurnId: null,
+            rootTurnId: firstChildTurn.rootTurnId,
             itemsView: firstChildTurn.itemsView,
             status: firstChildTurn.status,
             error: firstChildTurn.error,
@@ -236,6 +252,7 @@ describe("CodexACPAgent - loadSession", () => {
                 id: "child-history-message-2",
                 text: "Persisted second-generation output",
                 phase: null,
+                moderation: null,
                 memoryCitation: null,
                 delivery: null,
                 questions: null,
@@ -308,6 +325,8 @@ describe("CodexACPAgent - loadSession", () => {
         appServer.listModels = vi.fn().mockResolvedValue({data: [model], nextCursor: null});
         const turn = (id: string, items: Thread["turns"][number]["items"]): Thread["turns"][number] => ({
             id,
+            clientTurnId: null,
+            rootTurnId: null,
             itemsView: "full",
             status: "completed",
             error: null,
@@ -348,6 +367,8 @@ describe("CodexACPAgent - loadSession", () => {
         });
         const activity = (id: string, kind: "started" | "interacted" | "completed") => ({
             type: "subAgentActivity" as const,
+            model: null,
+            reasoningEffort: null,
             id,
             kind,
             agentThreadId: "child-history",
@@ -358,6 +379,7 @@ describe("CodexACPAgent - loadSession", () => {
             id,
             text: id,
             phase: null,
+            moderation: null,
             memoryCitation: null,
             delivery: null,
             questions: null,
@@ -440,6 +462,137 @@ describe("CodexACPAgent - loadSession", () => {
         ]);
     });
 
+    it("replays the model of a child only when its activity names it", async () => {
+        const fixture = createCodexMockTestFixture();
+        const agent = fixture.getCodexAcpAgent();
+        const client = fixture.getCodexAcpClient();
+        const appServer = fixture.getCodexAppServerClient();
+        client.readAuthRequirement = vi.fn().mockResolvedValue({required: false, account: null});
+        client.getAccount = vi.fn().mockResolvedValue({account: null, requiresOpenaiAuth: false});
+        client.listSkills = vi.fn().mockResolvedValue({data: []});
+        const model = createTestModel();
+        appServer.listModels = vi.fn().mockResolvedValue({data: [model], nextCursor: null});
+        const turn = (id: string, items: Thread["turns"][number]["items"]): Thread["turns"][number] => ({
+            id,
+            clientTurnId: null,
+            rootTurnId: null,
+            itemsView: "full",
+            status: "completed",
+            error: null,
+            startedAt: null,
+            completedAt: null,
+            durationMs: null,
+            items,
+        });
+        const makeThread = (id: string, turns: Thread["turns"]): Thread => ({
+            id,
+            sessionId: "root-history",
+            parentThreadId: id === "root-history" ? null : "root-history",
+            threadSource: null,
+            originator: null,
+            forkedFromId: null,
+            preview: id,
+            ephemeral: false,
+            modelProvider: "openai",
+            model: null,
+            reasoningEffort: null,
+            createdAt: 1,
+            updatedAt: 2,
+            recencyAt: null,
+            status: {type: "idle"},
+            path: null,
+            cwd: "/workspace",
+            cliVersion: "0",
+            section: null,
+            sectionEnteredAt: null,
+            projectId: null,
+            historyMode: "legacy",
+            source: "cli",
+            agentNickname: null,
+            agentRole: null,
+            gitInfo: null,
+            name: null,
+            turns,
+        });
+        const spawn = (childThreadId: string, requestedModel: string | null) => ({
+            type: "collabAgentToolCall" as const,
+            id: `spawn-${childThreadId}`,
+            tool: "spawnAgent" as const,
+            status: "completed" as const,
+            senderThreadId: "root-history",
+            receiverThreadIds: [childThreadId],
+            prompt: "Review the diff",
+            model: requestedModel,
+            reasoningEffort: null,
+            agentsStates: {},
+        });
+        const started = (
+            childThreadId: string,
+            resolvedModel: string | null,
+            kind: "started" | "interacted" | "completed" = "started",
+        ) => ({
+            type: "subAgentActivity" as const,
+            model: resolvedModel,
+            reasoningEffort: null,
+            id: `${kind}-${childThreadId}`,
+            kind,
+            agentThreadId: childThreadId,
+            agentPath: `/root/${childThreadId}`,
+        });
+        const root = makeThread("root-history", [
+            turn("root-turn-1", [
+                spawn("resolved", null),
+                started("resolved", model.id),
+                started("unknown", "custom-model"),
+                // A spawn request does not name the model: a role config can override it.
+                spawn("requested", model.id),
+                started("requested", null),
+                started("resolved", null, "completed"),
+            ]),
+            // Codex names the model only at the creation, so the follow-up generation reuses it.
+            turn("root-turn-2", [started("resolved", null, "interacted")]),
+        ]);
+        appServer.threadResume = vi.fn().mockResolvedValue({
+            thread: root,
+            model: model.id,
+            modelProvider: "openai",
+            cwd: "/workspace",
+            approvalPolicy: "never",
+            sandbox: {type: "dangerFullAccess"},
+            reasoningEffort: model.defaultReasoningEffort,
+        });
+        appServer.threadReadWithHistory = vi.fn().mockResolvedValue({thread: root});
+        appServer.threadRead = vi.fn().mockImplementation(({threadId}: {threadId: string}) =>
+            Promise.resolve({thread: makeThread(threadId, [turn(`${threadId}-turn-1`, []), turn(`${threadId}-turn-2`, [])])}));
+
+        await agent.initialize({
+            protocolVersion: 1,
+            clientCapabilities: {
+                _meta: {jetbrains: {air: {version: 1, capabilities: ["nativeSubagentSessions"]}}},
+            },
+        });
+        await agent.loadSession({sessionId: root.id, cwd: "/workspace", mcpServers: []});
+
+        const updates = fixture.getAcpConnectionEvents([])
+            .filter(event => event.method === "sessionUpdate")
+            .map(event => event.args[0])
+            .filter(({update}) => update.sessionUpdate === "subagent_spawned"
+                || (update.sessionUpdate === "config_option_update" && update.configOptions[0]?.category === "model"
+                    && update.configOptions.length === 1))
+            .map(({sessionId, update}) => update.sessionUpdate === "subagent_spawned"
+                ? `${sessionId} subagent_spawned ${update.subagentSessionId}`
+                : `${sessionId} model ${update.configOptions[0].currentValue} "${update.configOptions[0].options[0].name}"`);
+        expect(updates).toEqual([
+            "root-history subagent_spawned resolved",
+            `resolved model ${model.id} "${model.id}"`,
+            "root-history subagent_spawned unknown",
+            `unknown model custom-model "custom-model"`,
+            "root-history subagent_spawned requested",
+            "root-history subagent_spawned resolved:generation:2",
+            `resolved:generation:2 model ${model.id} "${model.id}"`,
+        ]);
+    });
+
     it("should replay history during loadSession", async () => {
         const fixture = createCodexMockTestFixture();
         const codexAcpAgent = fixture.getCodexAcpAgent();
@@ -513,6 +666,8 @@ describe("CodexACPAgent - loadSession", () => {
             turns: [
                 {
                     id: "turn-1",
+                    clientTurnId: null,
+                    rootTurnId: null,
                     itemsView: "full",
                     status: "completed",
                     error: null,
@@ -535,6 +690,7 @@ describe("CodexACPAgent - loadSession", () => {
                             id: "item-agent-1",
                             text: "Hello!",
                             phase: null,
+                            moderation: null,
                             memoryCitation: null,
                             delivery: null,
                             questions: null,
@@ -574,6 +730,7 @@ describe("CodexACPAgent - loadSession", () => {
                         },
                         {
                             type: "mcpToolCall",
+                            environmentId: null,
                             id: "item-mcp-1",
                             server: "github",
                             tool: "search",
@@ -604,7 +761,7 @@ describe("CodexACPAgent - loadSession", () => {
                             path: "/test/project/input.png",
                         },
                         {
-                            type: "imageGeneration",
+                            type: "imageGeneration", generationId: null,
                             id: "item-image-generation-1",
                             status: "completed",
                             revisedPrompt: "A tiny blue square",
@@ -618,6 +775,8 @@ describe("CodexACPAgent - loadSession", () => {
                         },
                         {
                             type: "subAgentActivity",
+                            model: null,
+                            reasoningEffort: null,
                             id: "item-subagent-1",
                             kind: "started",
                             agentThreadId: "thread-child-1",

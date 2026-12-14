@@ -29,7 +29,7 @@ function createSessionState() {
         currentModelId: "fast-model[medium]",
         availableModels: [fast, slow],
         supportedReasoningEfforts: [lowEffort, mediumEffort],
-        currentModelSupportsFast: true,
+        currentModelSpeedTiers: {fast: true, ultrafast: null},
     });
 }
 
@@ -45,7 +45,7 @@ async function connectV2Client() {
         agentConnection = connection;
         const codexAcpClient = new CodexAcpClient(new CodexAppServerClient(mocks.mockCodexConnection as any));
         vi.spyOn(codexAcpClient, "getAgentConfiguredModelProvider").mockResolvedValue("openai");
-        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, requiresOpenaiAuth: true});
+        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: true});
         agent = new CodexAcpServer(connection, codexAcpClient);
         return agent;
     });
@@ -147,30 +147,52 @@ describe('Session config options over ACP v2', () => {
             value: AgentMode.ReadOnly.id,
         });
 
-        expect(sessionState.fastModeEnabled).toBe(true);
+        expect(sessionState.speedTier).toBe("fast");
         expect(sessionState.agentMode).toBe(AgentMode.ReadOnly);
         await expect(dump({fastModeResponse, modeResponse}))
             .toMatchFileSnapshot('data/session-config-options-v2-set.json');
     });
 
-    it('rejects a set_config_option value that does not match its type', async () => {
+    it('lists and selects allowed custom permission profiles over v2', async () => {
+        const {connection, sessionState} = await connectV2Client();
+        closeClient = () => connection.close();
+        sessionState.availableAgentModes = AgentMode.all([
+            {id: ":workspace", description: "Built-in workspace", allowed: true},
+            {id: "blocked", description: "Blocked by requirements", allowed: false},
+            {id: "team-default", description: "Team default permissions", allowed: true},
+        ], "never", "user");
+
+        const response = await connection.agent.request(acpV2.methods.agent.session.setConfigOption, {
+            sessionId: sessionState.sessionId,
+            configId: MODE_CONFIG_ID,
+            type: "id",
+            value: "permission-profile:team-default",
+        });
+
+        expect(sessionState.agentMode).toMatchObject({
+            permissionProfileId: "team-default",
+            approvalPolicy: "never",
+            approvalsReviewer: "user",
+        });
+        await expect(dump(response.configOptions.find(option => option.configId === MODE_CONFIG_ID)))
+            .toMatchFileSnapshot('data/session-config-options-v2-permission-profile.json');
+    });
+
+    it.each([
+        {configId: MODE_CONFIG_ID, type: "boolean", value: true},
+        {configId: FAST_MODE_CONFIG_ID, type: "_custom", value: true},
+        {configId: FAST_MODE_CONFIG_ID, type: "id", value: "on"},
+        {configId: "missing", type: "id", value: "anything"},
+    ] as const)('rejects a value type that does not match the advertised option: $configId/$type', async params => {
         const {connection, sessionState} = await connectV2Client();
         closeClient = () => connection.close();
 
         await expect(connection.agent.request(acpV2.methods.agent.session.setConfigOption, {
             sessionId: sessionState.sessionId,
-            configId: MODE_CONFIG_ID,
-            type: "boolean",
-            value: true,
-        })).rejects.toMatchObject({code: -32602});
-        await expect(connection.agent.request(acpV2.methods.agent.session.setConfigOption, {
-            sessionId: sessionState.sessionId,
-            configId: FAST_MODE_CONFIG_ID,
-            type: "_custom",
-            value: true,
+            ...params,
         })).rejects.toMatchObject({code: -32602});
         expect(sessionState.agentMode).toBe(AgentMode.DEFAULT_AGENT_MODE);
-        expect(sessionState.fastModeEnabled).toBe(false);
+        expect(sessionState.speedTier).toBeNull();
     });
 
     it('does not register session/set_mode on v2', async () => {

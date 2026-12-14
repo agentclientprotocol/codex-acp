@@ -1,13 +1,15 @@
-import {expect, vi} from 'vitest';
+import {expect, onTestFinished, vi} from 'vitest';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import {createAcpAgentRouter} from '../../AcpAgentRouter';
 import {CodexAcpServer} from '../../CodexAcpServer';
-import {CodexAcpClient} from '../../CodexAcpClient';
+import {CodexAcpClient, type JsonObject} from '../../CodexAcpClient';
 import {CodexAppServerClient} from '../../CodexAppServerClient';
+import {ZERO_TOKEN_COUNT} from '../../TokenCount';
 import type {ServerNotification} from '../../app-server';
 import type {Thread, ThreadItem, Turn, TurnStatus} from '../../app-server/v2';
 import type {McpStartupResult} from '../../mcp/McpStartupTracker';
+import type {McpOverAcpToHttp} from '../../McpServerConfig';
 import {createTestModel} from '../acp-test-utils';
 import {createMockConnections} from './test-utils';
 import {checkV2SessionUpdate} from './v2-session-update-guard';
@@ -54,6 +56,8 @@ export function createTurn(status: TurnStatus, id = turnId): Turn {
     return {
         id,
         items: [],
+        clientTurnId: null,
+        rootTurnId: null,
         itemsView: "notLoaded",
         status,
         error: null,
@@ -61,6 +65,16 @@ export function createTurn(status: TurnStatus, id = turnId): Turn {
         completedAt: null,
         durationMs: null,
     };
+}
+
+function titleGenerationResponse(method: string, params?: {ephemeral?: boolean; threadId?: string}) {
+    if (method === "thread/start" && params?.ephemeral) {
+        return {thread: {...createThread(), id: titleThreadId, ephemeral: true}};
+    }
+    if (method === "turn/start" && params?.threadId === titleThreadId) {
+        return {turn: createTurn("inProgress", "title-turn")};
+    }
+    return null;
 }
 
 /** Canned Codex app-server responses, keyed by method. */
@@ -84,6 +98,11 @@ export function codexResponse(method: string): unknown {
             return {config: {}, origins: {}, layers: []};
         case "thread/goal/get":
             return {goal: null};
+        case "thread/list":
+        case "thread/backgroundTerminals/list":
+            return {data: [], nextCursor: null};
+        case "thread/read":
+            return {thread: createThread()};
         default:
             return {};
     }
@@ -102,6 +121,8 @@ export type TranscriptEntry =
     | {elicitationComplete: acpV2.CompleteElicitationNotification};
 
 export type PromptSession = {
+    wireMessages: acpV2.AnyMessage[];
+    scopedUpdates: Array<{sessionId: string; update: acpV2.SessionUpdate | acp.SessionUpdate}>;
     connection: {close(): void};
     transcript: TranscriptEntry[];
     /** Updates published while the session was being set up, before `transcript` starts recording. */
@@ -117,7 +138,7 @@ export type PromptSession = {
     /** Sends any other agent-bound request (e.g. `session/set_config_option`) on the same connection. */
     request(method: string, params: unknown, signal?: AbortSignal): Promise<any>;
     /** Sends `session/cancel` (a notification, not a request) for this session. */
-    cancel(): Promise<void>;
+    cancel(targetSessionId?: string): Promise<void>;
     /** Resolves when the n-th internal prompt run (including its background turn) has finished. */
     promptRunFinished(index?: number): Promise<void>;
     /**
@@ -130,14 +151,23 @@ export type PromptSession = {
     turnInterruptCalls(): Array<{threadId: string, turnId: string}>;
     /** The agent instance behind the connection, for spying on private methods (e.g. `restartCodexClient`). */
     agent: CodexAcpServer;
+    waitForNotifications(): Promise<void>;
+    /** The `initialize` response the client got. */
+    initialize: any;
+    /** The raw app-server request mock. Its calls are cleared once setup ends. */
+    backend: any;
 };
 
 /** Connects a client (v2 by default) to the agent through the router, over a mocked Codex app-server, and opens a session. */
 export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
+    openSession?: boolean,
     mcpServers?: acpV2.McpServer[],
     mcpStartup?: McpStartupResult,
+    mcpBridge?: McpOverAcpToHttp,
+    codexConfig?: JsonObject,
     /** Sent on `initialize` (v2 only). */
     clientCapabilities?: acpV2.ClientCapabilities,
+    v1ClientCapabilities?: acp.ClientCapabilities,
     /** The Codex process exit code the agent sees (`null` = still running). */
     exitCode?: () => number | null,
     /** Answers `session/request_permission` (v2 only). Required by tests that trigger one. */
@@ -150,9 +180,15 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
      * (e.g. MCP OAuth re-auth) sends before the caller gets a chance to call `setCodexResponse`.
      */
     codexResponses?: Record<string, (params: unknown) => Promise<unknown>>,
+    beforeInitializeResponseWrite?: () => Promise<void>,
+    beforeSetupResponseWrite?: () => Promise<void>,
+    newSessionMeta?: {mcpStartupAwaitTimeoutMs: number},
+    onAgent?: (agent: CodexAcpServer) => void,
 } = {}): Promise<PromptSession> {
     const mocks = createMockConnections();
     const transcript: TranscriptEntry[] = [];
+    const wireMessages: acpV2.AnyMessage[] = [];
+    const scopedUpdates: PromptSession["scopedUpdates"] = [];
     const turnStartParams: Array<Record<string, unknown>> = [];
     const codexResponseOverrides = new Map<string, (params: unknown) => Promise<unknown>>(
         Object.entries(options.codexResponses ?? {}),
@@ -161,13 +197,8 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
         turn: createTurn("inProgress", `turn-${turnStartParams.length}`),
     });
     mocks.mockCodexConnection.sendRequest.mockImplementation(async (method: string, params?: any) => {
-        // The session title is generated on a separate ephemeral thread; keep it out of the way.
-        if (method === "thread/start" && params?.ephemeral) {
-            return {thread: {...createThread(), id: titleThreadId, ephemeral: true}};
-        }
-        if (method === "turn/start" && params?.threadId === titleThreadId) {
-            return {turn: createTurn("inProgress", "title-turn")};
-        }
+        const titleResponse = titleGenerationResponse(method, params);
+        if (titleResponse) return titleResponse;
         if (method !== "turn/start") {
             const override = codexResponseOverrides.get(method);
             return override ? await override(params) : codexResponse(method);
@@ -179,39 +210,68 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
         return response;
     });
     const appServer = new CodexAppServerClient(mocks.mockCodexConnection as any);
-    const codexAcpClient = new CodexAcpClient(appServer);
+    const codexAcpClient = new CodexAcpClient(appServer, options.codexConfig, undefined, options.mcpBridge);
+    if (options.mcpBridge) vi.spyOn(appServer, "hasExperimentalFeature").mockResolvedValue(true);
     vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
     vi.spyOn(codexAcpClient, "getAgentConfiguredModelProvider").mockResolvedValue("openai");
-    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, requiresOpenaiAuth: false});
+    if (!codexResponseOverrides.has("account/read")) {
+        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
+    }
     vi.spyOn(codexAcpClient, "awaitMcpServerStartup").mockResolvedValue(options.mcpStartup ?? {ready: [], failed: [], cancelled: []});
     let agent: CodexAcpServer | null = null;
     const router = createAcpAgentRouter((connection) => {
         agent = new CodexAcpServer(connection, codexAcpClient, undefined, options.exitCode);
+        options.onAgent?.(agent);
         return agent;
     });
     const clientToAgent = new TransformStream<Uint8Array, Uint8Array>();
     const agentToClient = new TransformStream<Uint8Array, Uint8Array>();
-    router.connect(acp.ndJsonStream(agentToClient.writable, clientToAgent.readable));
+    const disconnected = new AbortController();
+    const rawServerStream = acp.ndJsonStream(agentToClient.writable, clientToAgent.readable);
+    const serverStream = {
+        ...rawServerStream,
+        readable: rawServerStream.readable.pipeThrough(new TransformStream<acp.AnyMessage, acp.AnyMessage>(), {signal: disconnected.signal}),
+    };
+    router.connect(options.beforeSetupResponseWrite || options.beforeInitializeResponseWrite ? {
+        readable: serverStream.readable,
+        writable: new WritableStream<acpV2.AnyMessage>({
+            async write(message) {
+                if ("result" in message && message.result !== null && typeof message.result === "object"
+                    && "protocolVersion" in message.result) await options.beforeInitializeResponseWrite?.();
+                if ("result" in message && message.result !== null && typeof message.result === "object"
+                    && "sessionId" in message.result) await options.beforeSetupResponseWrite?.();
+                const writer = serverStream.writable.getWriter();
+                try { await writer.write(message); }
+                finally { writer.releaseLock(); }
+            },
+        }),
+    } : serverStream);
 
     let recordUpdates = false;
     const setupUpdates: acpV2.SessionUpdate[] = [];
-    const onUpdate = (update: acpV2.SessionUpdate | acp.SessionUpdate) => {
+    const onUpdate = (update: acpV2.SessionUpdate | acp.SessionUpdate, scope: string) => {
         if (protocolVersion === 2) {
             checkV2SessionUpdate(update as acpV2.SessionUpdate);
         }
         if (recordUpdates) {
+            scopedUpdates.push({sessionId: scope, update});
             transcript.push({sessionUpdate: update as acpV2.SessionUpdate});
         } else {
             setupUpdates.push(update as acpV2.SessionUpdate);
         }
     };
-    const clientStream = acp.ndJsonStream(clientToAgent.writable, agentToClient.readable);
+    const stream = acpV2.ndJsonStream(clientToAgent.writable, agentToClient.readable);
+    const clientStream = {writable: stream.writable,
+        readable: stream.readable.pipeThrough(new TransformStream<acpV2.AnyMessage, acpV2.AnyMessage>({
+            transform(message, controller) { wireMessages.push(message); controller.enqueue(message); },
+        }))};
     let connection: {close(): void};
     let request: (method: string, params: unknown, signal?: AbortSignal) => Promise<any>;
-    let notifyCancel: () => Promise<void>;
+    let notifyCancel: (targetSessionId: string) => Promise<void>;
+    let initialize: any;
     if (protocolVersion === 2) {
         const v2Connection = acpV2.client({name: "test-client"})
-            .onNotification(acpV2.methods.client.session.update, (ctx) => onUpdate(ctx.params.update))
+            .onNotification(acpV2.methods.client.session.update, (ctx) => onUpdate(ctx.params.update, ctx.params.sessionId))
             .onRequest(acpV2.methods.client.session.requestPermission, async (ctx) => {
                 transcript.push({permissionRequest: ctx.params});
                 if (!options.onRequestPermission) {
@@ -230,43 +290,72 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
                 transcript.push({elicitationComplete: ctx.params});
             })
             .connect(clientStream);
-        await v2Connection.agent.request(acpV2.methods.agent.initialize, {
+        initialize = await v2Connection.agent.request(acpV2.methods.agent.initialize, {
             protocolVersion: 2,
             info: {name: "test-client", version: "1.0.0"},
             ...(options.clientCapabilities ? {capabilities: options.clientCapabilities} : {}),
         });
-        await v2Connection.agent.request(acpV2.methods.agent.session.new, {cwd, ...(options.mcpServers ? {mcpServers: options.mcpServers} : {})});
+        if (options.openSession !== false) {
+            await v2Connection.agent.request(acpV2.methods.agent.session.new, {
+                cwd, ...(options.mcpServers ? {mcpServers: options.mcpServers} : {}),
+                ...(options.newSessionMeta ? {_meta: options.newSessionMeta} : {}),
+            });
+        }
         connection = v2Connection;
         request = (method, params, signal) => v2Connection.agent.request(
             method as typeof acpV2.methods.agent.session.prompt,
             params as acpV2.PromptRequest,
             signal ? {cancellationSignal: signal} : undefined,
         );
-        notifyCancel = () => v2Connection.agent.notify(acpV2.methods.agent.session.cancel, {sessionId});
+        notifyCancel = targetSessionId => v2Connection.agent.notify(acpV2.methods.agent.session.cancel, {sessionId: targetSessionId});
     } else {
         const v1Connection = acp.client({name: "test-client"})
-            .onNotification(acp.methods.client.session.update, (ctx) => onUpdate(ctx.params.update))
-            .connect(clientStream);
-        await v1Connection.agent.request(acp.methods.agent.initialize, {protocolVersion: acp.PROTOCOL_VERSION});
-        await v1Connection.agent.request(acp.methods.agent.session.new, {cwd, mcpServers: []});
+            .onNotification(acp.methods.client.session.update, (ctx) => onUpdate(ctx.params.update, ctx.params.sessionId))
+            .onRequest(acp.methods.client.session.requestPermission, async ctx => {
+                const request = ctx.params as unknown as acpV2.RequestPermissionRequest;
+                transcript.push({permissionRequest: request});
+                if (!options.onRequestPermission) throw new Error("No permission handler configured");
+                return await options.onRequestPermission(request, ctx.signal) as acp.RequestPermissionResponse;
+            })
+            .onRequest(acp.methods.client.elicitation.create, async ctx => {
+                const request = ctx.params as unknown as acpV2.CreateElicitationRequest;
+                transcript.push({elicitationRequest: request});
+                if (!options.onElicitation) throw new Error("No elicitation handler configured");
+                return await options.onElicitation(request, ctx.signal) as acp.CreateElicitationResponse;
+            })
+            .onNotification(acp.methods.client.elicitation.complete, ctx => { transcript.push({elicitationComplete: ctx.params}); })
+            .connect({...clientStream, readable: clientStream.readable as ReadableStream<acp.AnyMessage>});
+        initialize = await v1Connection.agent.request(acp.methods.agent.initialize, {
+            protocolVersion: acp.PROTOCOL_VERSION,
+            ...(options.v1ClientCapabilities ? {clientCapabilities: options.v1ClientCapabilities} : {}),
+        });
+        if (options.openSession !== false) {
+            await v1Connection.agent.request(acp.methods.agent.session.new, {
+                cwd, mcpServers: options.mcpServers ?? [],
+                ...(options.newSessionMeta ? {_meta: options.newSessionMeta} : {}),
+            });
+        }
         connection = v1Connection;
         request = (method, params, signal) => v1Connection.agent.request(
             method as typeof acp.methods.agent.session.prompt,
             params as acp.PromptRequest,
             signal ? {cancellationSignal: signal} : undefined,
         );
-        notifyCancel = () => v1Connection.agent.notify(acp.methods.agent.session.cancel, {sessionId});
+        notifyCancel = targetSessionId => v1Connection.agent.notify(acp.methods.agent.session.cancel, {sessionId: targetSessionId});
     }
     const promptSpy = vi.spyOn(agent!, "prompt");
     // V1 sends initial commands asynchronously; v2 includes them in the setup response.
-    if (protocolVersion === 1) {
+    if (protocolVersion === 1 && options.openSession !== false) {
         await vi.waitFor(() => expect(setupUpdates.map(update => update.sessionUpdate)).toContain("available_commands_update"));
     }
+    mocks.mockCodexConnection.sendRequest.mockClear();
     recordUpdates = true;
 
     const emit = (notification: ServerNotification) => {
         transcript.push({codexNotification: notification.method});
-        mocks.getUnhandledNotificationHandler()!(notification);
+        const handler = mocks.notificationHandlers.get(notification.method);
+        if (handler) handler(notification.params);
+        else mocks.getUnhandledNotificationHandler()!(notification);
     };
 
     const sendPrompt = (prompt: acpV2.ContentBlock[], signal?: AbortSignal) => {
@@ -285,7 +374,9 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     };
 
     return {
-        connection,
+        connection: {close: () => { connection.close(); disconnected.abort(); }},
+        wireMessages,
+        scopedUpdates,
         transcript,
         setupUpdates,
         turnStartParams,
@@ -299,7 +390,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
         emit,
         sendPrompt,
         request,
-        cancel: () => notifyCancel(),
+        cancel: (targetSessionId = sessionId) => notifyCancel(targetSessionId),
         promptRunFinished: async (index = 0) => {
             await vi.waitFor(() => expect(promptSpy.mock.results.length).toBeGreaterThan(index));
             await promptSpy.mock.results[index]!.value.catch(() => {});
@@ -315,7 +406,27 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
             .filter(([method]: [string]) => method === "turn/interrupt")
             .map(([, params]: [string, {threadId: string, turnId: string}]) => params),
         agent: agent!,
+        waitForNotifications: () => codexAcpClient.waitForSessionNotifications(sessionId),
+        initialize,
+        backend: mocks.mockCodexConnection.sendRequest,
     };
+}
+
+/**
+ * Connects an AIR client with the given capabilities and no session. `codexResponses` answers the app-server requests.
+ * The connection closes when the test ends.
+ */
+export async function connectAirSession(
+    protocolVersion: 1 | 2,
+    codexResponses: Record<string, (params: any) => Promise<unknown>>,
+    capabilities: string[] = [],
+): Promise<PromptSession> {
+    const air = {_meta: {jetbrains: {air: {version: 1, capabilities}}}};
+    const session = await connectSession(protocolVersion, {
+        openSession: false, clientCapabilities: air, v1ClientCapabilities: air, codexResponses,
+    });
+    onTestFinished(() => session.connection.close());
+    return session;
 }
 
 /**
@@ -338,6 +449,8 @@ export function createReplacementCodexAcpClient(): {
         turn: createTurn("inProgress", `replacement-turn-${turnStartParams.length}`),
     });
     mocks.mockCodexConnection.sendRequest.mockImplementation(async (method: string, params?: any) => {
+        const titleResponse = titleGenerationResponse(method, params);
+        if (titleResponse) return titleResponse;
         if (method !== "turn/start") {
             return codexResponse(method);
         }
@@ -348,7 +461,7 @@ export function createReplacementCodexAcpClient(): {
     const codexAcpClient = new CodexAcpClient(appServer);
     vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
     vi.spyOn(codexAcpClient, "getAgentConfiguredModelProvider").mockResolvedValue("openai");
-    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, requiresOpenaiAuth: false});
+    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
     return {
         codexAcpClient,
         appServer,
@@ -365,7 +478,7 @@ export function userMessageItem(clientId: string | null, text = "Hello"): Thread
 }
 
 /** A long-running command (no single known action, so it uses a terminal) */
-export function commandExecutionItem(id: string, status: "inProgress" | "completed" | "failed" = "inProgress"): ThreadItem {
+export function commandExecutionItem(id: string, status: "inProgress" | "completed" | "failed" = "inProgress"): Extract<ThreadItem, {type: "commandExecution"}> {
     return {
         type: "commandExecution",
         id,
@@ -399,6 +512,11 @@ export function turnStarted(id = turnId): ServerNotification {
     return {method: "turn/started", params: {threadId: sessionId, turn: createTurn("inProgress", id)}};
 }
 
+export function tokenUsageUpdated(id = turnId): ServerNotification {
+    return {method: "thread/tokenUsage/updated", params: {threadId: sessionId, turnId: id,
+        tokenUsage: {last: ZERO_TOKEN_COUNT, total: ZERO_TOKEN_COUNT, modelContextWindow: null}}};
+}
+
 export function turnCompleted(id = turnId): ServerNotification {
     return {method: "turn/completed", params: {threadId: sessionId, turn: createTurn("completed", id)}};
 }
@@ -408,12 +526,15 @@ export async function settle() {
     await new Promise(resolve => setTimeout(resolve, 20));
 }
 
-/** The `state_update`s in the transcript, in wire order. */
-export function stateUpdates(transcript: TranscriptEntry[]): Array<{state: string, stopReason?: unknown}> {
-    return transcript.flatMap(entry => "sessionUpdate" in entry && entry.sessionUpdate.sessionUpdate === "state_update"
+/** Foreground transitions in wire order. Background snapshots can repeat the foreground state. */
+export function stateUpdates(transcript: TranscriptEntry[], includeSnapshots = false): Array<{state: string, stopReason?: unknown}> {
+    const states = transcript.flatMap(entry => "sessionUpdate" in entry && entry.sessionUpdate.sessionUpdate === "state_update"
         ? [{...entry.sessionUpdate} as {state: string, stopReason?: unknown}]
         : [])
         .map(({state, stopReason}) => stopReason === undefined ? {state} : {state, stopReason});
+    if (includeSnapshots) return states;
+    return states.filter((state, index) => index === 0 || state.state !== states[index - 1]!.state
+        || state.stopReason !== states[index - 1]!.stopReason);
 }
 
 /** Index of the first transcript entry matching the predicate. */

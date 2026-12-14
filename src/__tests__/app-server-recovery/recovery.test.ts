@@ -76,6 +76,22 @@ describe("app-server recovery", () => {
         expect(observe.mock.calls[0]![0].appServerClient).not.toBe(undefined);
     });
 
+    it("previews a stored session after a crash without resuming it", async () => {
+        const fixture = createRecoveryFixture();
+        const sessionId = await openSession(fixture);
+        await fixture.kill();
+        fixture.answers.set("thread/read", () => ({thread: {...resumed(sessionId).thread, model: "gpt-test"}}));
+        const before = fixture.updates().length;
+
+        const preview = await fixture.agent.sessionOptions({cwd: "/work", sessionId});
+
+        expect(preview.configOptions).toContainEqual(expect.objectContaining({id: "model", currentValue: "gpt-test"}));
+        expect(requestsOf(fixture.current(), "thread/read")).toEqual([{threadId: sessionId}]);
+        expect(requestsOf(fixture.current(), "thread/start")).toEqual([]);
+        expect(requestsOf(fixture.current(), "thread/resume")).toEqual([]);
+        expect(fixture.updates()).toHaveLength(before);
+    });
+
     it("keeps a session list subscription across a crash and reads each change of the new app-server once", async () => {
         const fixture = createRecoveryFixture();
         await initialize(fixture, true, {_meta: {jetbrains: {air: {version: 1, capabilities: ["sessionFailure", "sessionIndex"]}}}});
@@ -185,6 +201,69 @@ describe("app-server recovery", () => {
         await fixture.agent.trustHooks("/work", []);
         expect(fixture.servers).toHaveLength(3);
         expect(requestsOf(fixture.current(), "hooks/list")).toHaveLength(2);
+    });
+
+    it("starts the app-server again to list the known models, and fails with 1001 when it dies during model/list", async () => {
+        const fixture = createRecoveryFixture();
+        await initialize(fixture);
+
+        await fixture.kill();
+        await expect(fixture.agent.listKnownModels({candidateModels: ["openai/gpt-test"]})).resolves.toEqual({
+            knownModels: [{id: "gpt-test", name: "GPT Test"}],
+            knownCandidates: [{id: "openai/gpt-test", knownId: "gpt-test"}],
+        });
+        expect(fixture.servers).toHaveLength(2);
+
+        fixture.answers.set("model/list", (_params, server) => {
+            setImmediate(() => server.child.die(null, "SIGKILL"));
+            return undefined;
+        });
+        await expect(fixture.agent.listKnownModels({})).rejects.toMatchObject({code: 1001, message: expect.stringContaining("SIGKILL")});
+    });
+
+    it("lists the known models only after the provider update in flight", async () => {
+        const fixture = createRecoveryFixture();
+        const sessionId = await openSession(fixture);
+        fixture.answers.set("thread/resume", () => undefined);
+        const update = fixture.agent.setProvider({providerId: "openai", apiType: "openai", baseUrl: "https://gateway.example/v1"});
+        await vi.waitFor(() => expect(fixture.servers.length === 2 && fixture.current().rpc.hasPending("thread/resume")).toBe(true));
+
+        let listed = false;
+        const known = fixture.agent.listKnownModels({}).then(response => {
+            listed = true;
+            return response;
+        });
+        await new Promise(resolve => setTimeout(resolve, 10));
+        expect(listed).toBe(false);
+
+        fixture.current().rpc.resolve("thread/resume", resumed(sessionId));
+        await update;
+        await expect(known).resolves.toEqual({knownModels: [{id: "gpt-test", name: "GPT Test"}], knownCandidates: []});
+        expect(fixture.servers).toHaveLength(2);
+    });
+
+    it("lists the known models and the hooks after a provider update that failed to resume a session", async () => {
+        const fixture = createRecoveryFixture();
+        await openSession(fixture);
+        fixture.answers.set("hooks/list", () => ({data: [{cwd: "/work", hooks: [], warnings: [], errors: []}]}));
+        fixture.answers.set("thread/resume", () => undefined);
+        const update = fixture.agent.setProvider({providerId: "openai", apiType: "openai", baseUrl: "https://gateway.example/v1"});
+        const failed = expect(update).rejects.toThrow("Failed to resume");
+        await vi.waitFor(() => expect(fixture.servers.length === 2 && fixture.current().rpc.hasPending("thread/resume")).toBe(true));
+
+        const reads = Promise.all([
+            fixture.agent.listKnownModels({}),
+            fixture.agent.listHooks("/work"),
+            fixture.agent.trustHooks("/work", []),
+        ]);
+        fixture.current().rpc.reject("thread/resume", new Error("resume failed"));
+        await failed;
+        await expect(reads).resolves.toEqual([
+            {knownModels: [{id: "gpt-test", name: "GPT Test"}], knownCandidates: []},
+            {cwd: "/work", hooks: [], warnings: [], errors: []},
+            {trusted: true},
+        ]);
+        expect(fixture.servers).toHaveLength(2);
     });
 
     it("starts one app-server for concurrent requests", async () => {
@@ -517,6 +596,85 @@ describe("app-server recovery", () => {
         await expect(prompt).resolves.toMatchObject({stopReason: "end_turn"});
     });
 
+    it("keeps a session without messages when providers/set repeats the applied routing", async () => {
+        const fixture = createRecoveryFixture();
+        await initialize(fixture);
+        const provider = {providerId: "openai", apiType: "openai" as const, baseUrl: "https://gateway.example/v1", headers: {"X-Key": "k"}};
+        await fixture.agent.setProvider(provider);
+        const {sessionId} = await fixture.agent.newSession({cwd: "/work", mcpServers: []});
+
+        await fixture.agent.setProvider({...provider, headers: {...provider.headers}});
+
+        // The first providers/set started the app-server with the gateway; the repeat started none.
+        expect(fixture.servers).toHaveLength(2);
+        const {prompt} = await startTurn(fixture, sessionId);
+        completeTurn(fixture, sessionId);
+        await expect(prompt).resolves.toMatchObject({stopReason: "end_turn"});
+        await fixture.agent.setProvider({...provider, headers: {"X-Key": "rotated"}});
+        expect(fixture.servers).toHaveLength(3);
+        expect(fixture.launches.at(-1)!.env).toEqual({CODEX_ACP_PROVIDER_HEADER_0: "codex", CODEX_ACP_PROVIDER_HEADER_1: "rotated"});
+    });
+
+    it("starts the app-server with the provider of the gateway routing, also without sessions", async () => {
+        const fixture = createRecoveryFixture();
+        await initialize(fixture);
+        const provider = {providerId: "openai", apiType: "openai" as const, baseUrl: "https://gateway.example/v1", headers: {"X-Key": "secret"}};
+
+        await fixture.agent.setProvider(provider);
+        await fixture.agent.newSession({cwd: "/work", mcpServers: []});
+        await fixture.agent.disableProvider({providerId: "openai"});
+        await fixture.agent.disableProvider({providerId: "openai"});
+
+        // The thread starts on the app-server that runs with its provider.
+        expect(requestsOf(fixture.servers[1]!, "thread/start")).toEqual([expect.objectContaining({modelProvider: "custom-gateway"})]);
+        expect(fixture.launches.some(launch => launch.args.some(arg => arg.includes("secret")))).toBe(false);
+        await expect(`${JSON.stringify(fixture.launches, null, 2)}\n`)
+            .toMatchFileSnapshot("data/provider-launches.json");
+    });
+
+    it("restarts the app-server once with the provider of the gateway auth method", async () => {
+        const fixture = createRecoveryFixture();
+        await initialize(fixture);
+        const gateway = {
+            methodId: "gateway",
+            _meta: {gateway: {baseUrl: "https://gateway.internal/openai", headers: {Authorization: "Bearer k"}, providerName: "Corp"}},
+        } as acp.AuthenticateRequest;
+
+        await fixture.agent.authenticate(gateway);
+        await fixture.agent.authenticate(gateway);
+        expect(fixture.launches).toHaveLength(1);
+        expect(fixture.launches[0]!.args).toContain('model_provider="custom-gateway"');
+        await fixture.agent.newSession({cwd: "/work", mcpServers: []});
+        expect(requestsOf(fixture.current(), "thread/start")).toEqual([expect.objectContaining({modelProvider: "custom-gateway"})]);
+
+        fixture.answers.set("account/login/start", (_params, server) => {
+            setImmediate(() => server.rpc.notify({method: "account/login/completed", params: {loginId: null, success: true, error: null}}));
+            return {type: "apiKey"};
+        });
+        await fixture.agent.authenticate({methodId: "api-key", _meta: {"api-key": {apiKey: "sk-test"}}} as acp.AuthenticateRequest);
+        expect(fixture.launches.at(-1)).toEqual({args: ["app-server"], env: {}});
+    });
+
+    it("answers a repeated providers/set only after the provider update in flight for it", async () => {
+        const fixture = createRecoveryFixture();
+        const sessionId = await openSession(fixture);
+        fixture.answers.set("thread/resume", () => undefined);
+        const provider = {providerId: "openai", apiType: "openai" as const, baseUrl: "https://gateway.example/v1"};
+        const first = fixture.agent.setProvider(provider);
+        await vi.waitFor(() => expect(fixture.servers.length === 2 && fixture.current().rpc.hasPending("thread/resume")).toBe(true));
+
+        let repeatedDone = false;
+        const repeated = fixture.agent.setProvider(provider).then(() => {
+            repeatedDone = true;
+        });
+        await new Promise(resolve => setTimeout(resolve, 10));
+        expect(repeatedDone).toBe(false);
+
+        fixture.current().rpc.resolve("thread/resume", resumed(sessionId));
+        await Promise.all([first, repeated]);
+        expect(fixture.servers).toHaveLength(2);
+    });
+
     it("keeps the provider routing of the agent across a crash restart", async () => {
         const fixture = createRecoveryFixture();
         await initialize(fixture);
@@ -527,6 +685,8 @@ describe("app-server recovery", () => {
 
         expect(fixture.agent.listProviders({}).providers[0]!.current).toEqual({apiType: "openai", baseUrl: "https://gateway.example/v1"});
         expect(requestsOf(fixture.current(), "thread/start")).toEqual([expect.objectContaining({modelProvider: "custom-gateway"})]);
+        expect(fixture.launches.at(-1)).toEqual(fixture.launches.at(-2));
+        expect(fixture.launches.at(-1)!.args).toContain('model_provider="custom-gateway"');
     });
 
     it("joins the resume in flight when a second use comes after the restart", async () => {
@@ -966,7 +1126,7 @@ describe("app-server recovery", () => {
         await expect(prompt).resolves.toMatchObject({stopReason: "cancelled"});
     });
 
-    it("completes an accepted URL elicitation that the dead app-server can no longer resolve", async () => {
+    it("does not report an external URL interaction as complete just because Codex exited", async () => {
         const fixture = createRecoveryFixture();
         await initialize(fixture, false, {elicitation: {url: {}}});
         const {sessionId} = await fixture.agent.newSession({cwd: "/work", mcpServers: []});
@@ -983,7 +1143,7 @@ describe("app-server recovery", () => {
         await fixture.kill();
 
         await expect(prompt).rejects.toMatchObject({code: 1001});
-        expect(fixture.acp.notify).toHaveBeenCalledWith(acp.methods.client.elicitation.complete, {elicitationId: "elicit-123"});
+        expect(fixture.acp.notify).not.toHaveBeenCalledWith(acp.methods.client.elicitation.complete, {elicitationId: "elicit-123"});
     });
 
     it("reports a crash during the history read of session/load as the exit of the app-server", async () => {
@@ -999,6 +1159,29 @@ describe("app-server recovery", () => {
             code: 1001,
             message: expect.stringContaining("SIGKILL"),
         });
+    });
+
+    it.each(["new", "load"] as const)("cleans up session/%s when the app-server dies applying initial config", async method => {
+        const fixture = createRecoveryFixture();
+        await initialize(fixture);
+        const client = (fixture.agent as unknown as {codexAcpClient: CodexAcpClient}).codexAcpClient;
+        const discard = vi.spyOn(client, "discardSessionSubscription");
+        const sessionId = method === "new" ? "thread-new" : "stored";
+        const params = {cwd: "/work", mcpServers: [], configOptions: [{configId: "collaboration_mode", value: "plan"}]};
+        fixture.answers.set("thread/settings/update", () => undefined);
+        const setup = method === "new" ? fixture.agent.newSession(params) : fixture.agent.loadSession({...params, sessionId});
+        const failed = expect(setup).rejects.toMatchObject({code: 1001, message: expect.stringContaining("SIGKILL")});
+        await vi.waitFor(() => expect(fixture.current().rpc.hasPending("thread/settings/update")).toBe(true));
+
+        // The history tracker queues this event until setup settles.
+        fixture.current().rpc.notify({method: "thread/status/changed", params: {threadId: sessionId, status: {type: "idle"}}});
+        await fixture.kill();
+        await failed;
+        await client.waitForSessionNotifications(sessionId);
+
+        expect(discard).toHaveBeenCalledWith(sessionId);
+        expect(() => fixture.agent.getSessionState(sessionId)).toThrow(`Session ${sessionId} not found`);
+        expect(fixture.servers).toHaveLength(1);
     });
 
     it("fails the background tasks of every session at the crash, before any of them publishes", async () => {

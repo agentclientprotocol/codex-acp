@@ -8,8 +8,9 @@
  */
 
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
+import type {ModelProviderError} from "./app-server/v2";
 
-function errorText(err: unknown): string {
+export function errorText(err: unknown): string {
     if (err instanceof Error) return err.message;
     if (typeof err === "string") return err;
     if (err !== null && typeof err === "object" && "message" in err) {
@@ -77,6 +78,12 @@ export function isNoActiveTurnError(err: unknown): boolean {
     return errorText(err).includes("no active turn to interrupt");
 }
 
+/** Review and compact turns reject input until the turn ends. */
+export function isNonSteerableTurnError(err: unknown): boolean {
+    const text = errorText(err).toLowerCase();
+    return text.includes("cannot steer a review turn") || text.includes("cannot steer a compact turn");
+}
+
 /**
  * `turn/interrupt` answers this when Codex has since moved on to another turn --
  * most commonly a review's child turn -- registered after the id we sent. The
@@ -119,6 +126,62 @@ export function threadActiveWriterRequestError(threadId: string, err: unknown): 
     );
 }
 
+/**
+ * Why Codex refuses to continue a thread on the current model provider: a thread stays on the provider it was
+ * saved with. Codex sends this as structured error data, except for a resume that asks for another provider,
+ * which has only text (codex-rs/app-server `config_manager.rs`, rust-v0.174.0).
+ */
+export function parseModelProviderError(err: unknown): ModelProviderError | null {
+    const data = err !== null && typeof err === "object" ? (err as {data?: unknown}).data : null;
+    if (data !== null && typeof data === "object" && "type" in data && "modelProvider" in data
+        && typeof data.modelProvider === "string") {
+        if (data.type === "modelProviderNotConfigured") {
+            return {type: data.type, modelProvider: data.modelProvider};
+        }
+        if (data.type === "modelProviderMismatch" && "currentModelProvider" in data
+            && typeof data.currentModelProvider === "string") {
+            return {type: data.type, modelProvider: data.modelProvider, currentModelProvider: data.currentModelProvider};
+        }
+        if (data.type === "modelProviderPolicyConflict" && "requiredModelProvider" in data
+            && typeof data.requiredModelProvider === "string") {
+            return {type: data.type, modelProvider: data.modelProvider, requiredModelProvider: data.requiredModelProvider};
+        }
+    }
+    const match = errorText(err).match(/Cannot change this thread's model provider from `([^`]+)` to `([^`]+)` on resume/);
+    return match ? {type: "modelProviderMismatch", modelProvider: match[1]!, currentModelProvider: match[2]!} : null;
+}
+
+/**
+ * The ACP error for a session that cannot continue on the current model provider, or `null` for another error.
+ * `data.reason` tells the cases apart, and `data.modelProvider` is the provider of the session.
+ */
+export function modelProviderRequestError(sessionId: string, err: unknown): RequestError | null {
+    const error = parseModelProviderError(err);
+    if (error === null) return null;
+    const details = errorText(err);
+    switch (error.type) {
+        case "modelProviderMismatch":
+            return RequestError.invalidRequest(
+                {reason: "model_provider_mismatch", sessionId, modelProvider: error.modelProvider,
+                    currentModelProvider: error.currentModelProvider, details},
+                `This chat uses model provider "${error.modelProvider}" and cannot continue on "${error.currentModelProvider}". `
+                    + `Continue it on "${error.modelProvider}", or start a new session.`,
+            );
+        case "modelProviderNotConfigured":
+            return RequestError.invalidRequest(
+                {reason: "model_provider_not_configured", sessionId, modelProvider: error.modelProvider, details},
+                `This chat uses model provider "${error.modelProvider}", which is not configured. `
+                    + `Configure "${error.modelProvider}" to continue it, or start a new session.`,
+            );
+        case "modelProviderPolicyConflict":
+            return RequestError.invalidRequest(
+                {reason: "model_provider_policy_conflict", sessionId, modelProvider: error.modelProvider,
+                    requiredModelProvider: error.requiredModelProvider, details},
+                details,
+            );
+    }
+}
+
 /** The JSON-RPC code of ACP `ResourceNotFound`. */
 export const RESOURCE_NOT_FOUND_CODE = -32002;
 
@@ -129,6 +192,18 @@ export function sessionNotFoundRequestError(sessionId: string): RequestError {
 
 /** The `data.reason` of the error for a request that an archived session does not take. */
 export const SESSION_ARCHIVED_REASON = "archived";
+
+/** Without a separate archive operation, an archived thread is a soft-deleted ACP session. */
+export function storedSessionError(sessionId: string, err: unknown, separateArchive: boolean): unknown {
+    const data = err instanceof RequestError ? err.data : null;
+    const archived = errorText(err).startsWith(`session ${sessionId} is archived.`)
+        || data !== null && typeof data === "object" && "reason" in data && data.reason === SESSION_ARCHIVED_REASON;
+    if (archived) return separateArchive ? sessionArchivedRequestError(sessionId) : sessionNotFoundRequestError(sessionId);
+    if (!(err instanceof RequestError) && (isUnknownThreadError(err) || isThreadNotFoundError(err))) {
+        return sessionNotFoundRequestError(sessionId);
+    }
+    return err;
+}
 
 /** The ACP error for a request that Codex refuses because the thread is archived. */
 export function sessionArchivedRequestError(sessionId: string): RequestError {
@@ -195,7 +270,15 @@ function internalErrorText(err: unknown): string | null {
  */
 export function isAccountReadUnavailableError(err: unknown): boolean {
     const text = internalErrorText(err);
-    return text !== null && ACCOUNT_READ_UNAVAILABLE_MESSAGES.has(text);
+    return text !== null && isWorkspaceRoutingUnavailableMessage(text);
+}
+
+/**
+ * True for the whole text of a routing discovery that got no answer from the ChatGPT backend. A turn of a ChatGPT
+ * login runs the same discovery before each model request, and fails with this text as its error.
+ */
+export function isWorkspaceRoutingUnavailableMessage(text: string): boolean {
+    return ACCOUNT_READ_UNAVAILABLE_MESSAGES.has(text);
 }
 
 /**

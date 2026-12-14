@@ -31,6 +31,7 @@
   },
   {
     "sessionUpdate": {
+      "background": [],
       "state": "running",
       "sessionUpdate": "state_update"
     }
@@ -64,11 +65,26 @@
   },
   {
     "sessionUpdate": {
+      "cursorId": "after:turn-1",
+      "capabilities": {
+        "fork": {}
+      },
+      "anchor": {
+        "messageId": "<messageId>",
+        "position": "after",
+        "type": "user_message"
+      },
+      "sessionUpdate": "cursor_update"
+    }
+  },
+  {
+    "sessionUpdate": {
       "error": {
-        "code": -32603,
+        "code": -32003,
         "message": "You've hit your usage limit."
       },
       "stopReason": "error",
+      "background": [],
       "_meta": {
         "quota": {
           "token_count": null,
