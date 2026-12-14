@@ -1,5 +1,5 @@
 import path from "node:path";
-import {createZstdDecompress, openRollout} from "./CodexRollout";
+import {openRollout, readRollout} from "./CodexRollout";
 import {renderAgentMessageText} from "./agent-message-text/AgentMessageText";
 import {recordOrNull} from "./permissions/json";
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
@@ -12,6 +12,7 @@ type Message = {role: "user" | "assistant" | "compact_summary"; text: string};
 type TextSnapshot = {revision: string; messages?: Message[]; truncated?: boolean};
 
 const MAX_SCAN_ITEMS = 10_000;
+const MAX_LEGACY_ROLLOUT_BYTES = 64 * 1024 * 1024;
 const MAX_READ_MS = 60_000;
 
 function readOptions(signal?: AbortSignal) {
@@ -115,28 +116,25 @@ async function readMessages(client: CodexAppServerClient, thread: Thread, initia
 
 async function legacyFitsBudget(file: string, initial: Awaited<ReturnType<typeof revisionOf>>, options: ReturnType<typeof readOptions>): Promise<boolean> {
     if (Date.now() >= options.deadline) throw new HistoryReadTimeoutError();
-    if (!initial.compressed) return initial.size <= 64n * 1024n * 1024n;
+    if (!initial.compressed) return initial.size <= MAX_LEGACY_ROLLOUT_BYTES;
     const timeout = AbortSignal.timeout(Math.max(0, options.deadline - Date.now()));
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
     const rollout = await openRollout(file);
-    const input = rollout.file.createReadStream({autoClose: false, signal});
-    const decoded = input.pipe(createZstdDecompress());
-    input.on("error", error => decoded.destroy(error));
-    let bytes = 0;
     try {
-        for await (const chunk of decoded) {
-            throwIfRequestCancelled(signal);
-            bytes += (chunk as Buffer).length;
-            if (bytes > 64 * 1024 * 1024) return false;
-        }
-        return true;
+        return await readRollout(rollout, async chunks => {
+            let bytes = 0;
+            for await (const chunk of chunks) {
+                throwIfRequestCancelled(signal);
+                bytes += chunk.length;
+                if (bytes > MAX_LEGACY_ROLLOUT_BYTES) return false;
+            }
+            return true;
+        }, {signal});
     } catch (error) {
         throwIfRequestCancelled(options.signal);
         if (timeout.aborted) throw new HistoryReadTimeoutError();
         throw error;
     } finally {
-        input.destroy();
-        decoded.destroy();
         await rollout.file.close();
     }
 }
