@@ -84,9 +84,7 @@ async function readCheckpoints(rollout: CodexRollout, threadId: string): Promise
             if (belongsToThread) ownedProfile = lastProfile;
         }
     });
-    await readRollout(rollout, async chunks => {
-        for await (const chunk of chunks) lines.push(chunk);
-    });
+    for await (const chunk of readRollout(rollout)) lines.push(chunk);
     lines.end();
     const profile = ownedProfile === undefined ? lastProfile ?? undefined : ownedProfile;
     const collaborationMode = ownedMode ?? contextMode;

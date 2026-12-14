@@ -14,24 +14,20 @@ export async function openRollout(path: string): Promise<CodexRollout> {
     }
 }
 
-export async function readRollout<T>(
-    {file, compressed}: CodexRollout, consume: (chunks: AsyncIterable<Buffer>) => Promise<T>,
+export function readRollout(
+    {file, compressed}: CodexRollout,
     options?: {start?: number; end?: number; signal?: AbortSignal},
-): Promise<T> {
-    if (!compressed) return consume(file.createReadStream(options));
+): AsyncIterable<Buffer> {
+    if (!compressed) return file.createReadStream(options);
     // A named import would prevent Node versions without zstd from starting the adapter.
-    if (typeof zlib.createZstdDecompress !== "function") {
+    if (!zlib.createZstdDecompress) {
         throw RequestError.internalError(undefined, "Reading a zstd-compressed rollout requires Node.js 22.15+ on 22.x or 23.8+.");
     }
 
     const decoded = zlib.createZstdDecompress();
     const input = file.createReadStream(options);
     input.on("error", error => decoded.destroy(error));
-    try {
-        // A bounded reader can stop early, which pipeline would report as an abort.
-        return await consume(input.pipe(decoded));
-    } finally {
-        input.destroy();
-        decoded.destroy();
-    }
+    // The transcript reader stops early at its byte limit.
+    decoded.on("close", () => input.destroy());
+    return input.pipe(decoded);
 }
