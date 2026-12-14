@@ -121,17 +121,17 @@ export class TitleGenerator {
     }
 
     private async generateAndPersist(userPromptText: string): Promise<void> {
-        // Ephemeral thread: not persisted to disk, not visible in thread list,
-        // but goes through the same auth layer as the main session.
+        // The subscription belongs to this connection, even if the app-server restarts.
+        const client = this.client;
         const config = this.getThreadConfig();
-        const { thread: epThread } = await this.client.threadStart({
+        const {thread} = await client.threadStart({
             cwd: this.cwd,
             ephemeral: true,
-            ...(config ? { config } : {}),
+            ...(config ? {config} : {}),
         });
 
-        const turnResult = await this.client.runTurn({
-            threadId: epThread.id,
+        const {turn} = await client.runTurn({
+            threadId: thread.id,
             input: [{
                 type: "text",
                 text: `${SYSTEM_PROMPT}\n\nUser's first message:\n${titleSource(userPromptText)}`,
@@ -139,9 +139,9 @@ export class TitleGenerator {
             }],
             outputSchema: TITLE_OUTPUT_SCHEMA,
             model: TITLE_MODEL,
-        });
+        }).finally(() => client.threadUnsubscribe({threadId: thread.id}).catch(() => {}));
 
-        const title = turnResult.turn.status === "completed" ? extractTitle(turnResult.turn) : null;
+        const title = turn.status === "completed" ? extractTitle(turn) : null;
         if (title === null) throw new Error("Codex returned no usable session title");
 
         if (this.deferToExplicitTitle()) return;
