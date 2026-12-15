@@ -452,6 +452,7 @@ export function createTestSessionState(overrides?: Partial<SessionState>): Sessi
         authProvider: null,
         cwd: "/test/cwd",
         additionalDirectories: [],
+        mcpServers: [],
         sessionId,
         currentModelId: "model-id[effort]",
         availableModels: [],
