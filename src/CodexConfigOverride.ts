@@ -101,6 +101,10 @@ export function prepareCodexStartupConfig(config?: JsonObject) {
     if (projects != null) appServerStartupArgs.push(...configOverride("projects", projects));
     // `permissionProfile/list` ignores thread config: profiles defined only there would never be offered as modes.
     if (permissions != null) appServerStartupArgs.push(...configOverride("permissions", permissions));
+    // Codex refuses to start with `[permissions]` profiles but no `default_permissions`; the session keeps its copy too.
+    if (permissions != null && typeof sessionConfig["default_permissions"] === "string") {
+        appServerStartupArgs.push(...configOverride("default_permissions", sessionConfig["default_permissions"]));
+    }
     return {sessionConfig, appServerStartupArgs};
 }
 

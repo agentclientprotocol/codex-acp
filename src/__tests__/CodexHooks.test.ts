@@ -119,7 +119,8 @@ describe("Codex startup configuration", () => {
         };
         expect(prepareCodexStartupConfig(config)).toEqual({
             appServerStartupArgs: ["app-server", "-c",
-                'permissions={ "team" = { "extends" = ":workspace", "filesystem" = { "/work/app/.git" = "write", "/home/me/.ssh" = "deny" } } }'],
+                'permissions={ "team" = { "extends" = ":workspace", "filesystem" = { "/work/app/.git" = "write", "/home/me/.ssh" = "deny" } } }',
+                "-c", 'default_permissions="team"'],
             sessionConfig: {model: "gpt-5", default_permissions: "team"},
         });
         expect(config.permissions.team).toEqual({extends: ":workspace"});
