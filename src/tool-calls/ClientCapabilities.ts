@@ -1,6 +1,7 @@
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import {
     AIR_DIFF_PATCH_KEY,
+    AIR_MESSAGE_END_KEY,
     AIR_PLAN_CONTENT_DELTA_KEY,
     AIR_RAW_INPUT_RENDERING_KEY,
     clientSupportsAirCapability,
@@ -16,7 +17,7 @@ type TerminalOutputKey = "terminal_output" | "terminal_output_delta";
  */
 export type DiffPatchFormat = "none" | "air" | "acpV2";
 
-/** The AIR capabilities that change the tool call and plan reports. */
+/** The AIR capabilities that change the tool call, plan and message reports. */
 export type AirCapabilities = {
     /** AIR renders `rawInput` itself, so the adapter sends no display copy of the input in `content`. */
     readonly rawInputRendering: boolean;
@@ -24,6 +25,8 @@ export type AirCapabilities = {
     readonly planContentDelta: boolean;
     /** AIR reads a file change as a Git patch, see `docs/air-extensions.md#diff-patch`. */
     readonly diffPatch: boolean;
+    /** AIR reads how a message ended, see `docs/air-extensions.md#message-end`. */
+    readonly messageEnd: boolean;
 };
 
 type ClientCapabilityValues = {
@@ -51,7 +54,7 @@ export class ClientCapabilities {
         terminalOutput: false,
         terminalOutputDelta: false,
         planUpdates: false,
-        air: {rawInputRendering: false, planContentDelta: false, diffPatch: false},
+        air: {rawInputRendering: false, planContentDelta: false, diffPatch: false, messageEnd: false},
         diffPatchFormat: "none",
         permissionPromptFields: false,
     });
@@ -95,6 +98,7 @@ export class ClientCapabilities {
                 rawInputRendering: clientSupportsAirCapability(capabilities, AIR_RAW_INPUT_RENDERING_KEY),
                 planContentDelta: clientSupportsAirCapability(capabilities, AIR_PLAN_CONTENT_DELTA_KEY),
                 diffPatch,
+                messageEnd: clientSupportsAirCapability(capabilities, AIR_MESSAGE_END_KEY),
             },
             diffPatchFormat: diffPatch ? "air" : "none",
             permissionPromptFields: false,
@@ -116,7 +120,7 @@ export class ClientCapabilities {
             terminalOutput: true,
             terminalOutputDelta: false,
             planUpdates: true,
-            air: {rawInputRendering: false, planContentDelta: false, diffPatch: false},
+            air: {rawInputRendering: false, planContentDelta: false, diffPatch: false, messageEnd: false},
             diffPatchFormat: "acpV2",
             permissionPromptFields: true,
         });

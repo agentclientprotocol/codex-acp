@@ -211,9 +211,9 @@ describe("ClientCapabilities", () => {
     it("reads the AIR client and the AIR capabilities only from _meta.jetbrains.air", () => {
         expect(AIR.airClient).toBe(true);
         expect(ZED.airClient).toBe(false);
-        expect(AIR.air).toEqual({rawInputRendering: true, planContentDelta: true, diffPatch: true});
+        expect(AIR.air).toEqual({rawInputRendering: true, planContentDelta: true, diffPatch: true, messageEnd: false});
         expect(ClientCapabilities.from({_meta: {rawInputRendering: true, planContentDelta: true}}).air)
-            .toEqual({rawInputRendering: false, planContentDelta: false, diffPatch: false});
+            .toEqual({rawInputRendering: false, planContentDelta: false, diffPatch: false, messageEnd: false});
     });
 
     it("selects the terminal channel that the client declares, and terminal_output_delta for any other client", () => {
