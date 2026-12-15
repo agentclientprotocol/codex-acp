@@ -1,0 +1,27 @@
+[
+  {
+    "id": "fast-mode",
+    "name": "Speed",
+    "description": "Response speed and usage",
+    "category": "speed",
+    "type": "select",
+    "currentValue": "ultrafast",
+    "options": [
+      {
+        "value": "off",
+        "name": "Standard",
+        "description": "Default speed, normal usage"
+      },
+      {
+        "value": "fast",
+        "name": "Fast",
+        "description": "1.5x speed, increased usage"
+      },
+      {
+        "value": "ultrafast",
+        "name": "Ultrafast",
+        "description": "The fastest available responses for latency-sensitive work."
+      }
+    ]
+  }
+]

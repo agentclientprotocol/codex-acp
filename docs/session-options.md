@@ -52,7 +52,7 @@ Send the chosen entries in the order shown by the preview. This example uses ACP
 }
 ```
 
-Use each option's `id` in v1 or `configId` in v2 as the entry's `configId`. For a select option, send a string value ID. V1 lets you omit `type: "id"`. For a boolean option, send `type: "boolean"` and a boolean value. V1 clients receive boolean options when they advertise `clientCapabilities.session.configOptions.boolean: {}`.
+Use each option's `id` in v1 or `configId` in v2 as the entry's `configId`. For a select option, send a string value ID. V1 lets you omit `type: "id"`.
 
 When sending `configOptions`, use an array. Omit it or send `[]` to keep the setup defaults. Restore requests apply entries on top of the restored settings, before any v2 history replay. Fork requests apply them to the new fork. The requesting client receives the final values in the setup response without a separate `config_option_update` for these entries.
 
@@ -63,15 +63,16 @@ When sending `configOptions`, use an array. Omit it or send `[]` to keep the set
 
 ## Speed
 
-The adapter lists the speeds that the Codex model catalog offers for the current model. The catalog is per account, so a speed that the plan does not include is not listed.
+The adapter offers one select, `fast-mode`, with name `Speed` and category `speed`. It is a select for every client, v1 and v2, whatever boolean support the client advertises. The option keeps the id of the former Fast mode toggle. The catalog is per account, so a speed that the plan does not include is not listed. When the model offers neither speed, the option is omitted.
 
-| Option | Shown when the model offers | Turn `serviceTier` when on |
-| --- | --- | --- |
-| `fast-mode` | Fast (`priority`) | `fast` |
-| `ultrafast-mode` | `ultrafast` | `ultrafast` |
+| Value | Name | Shown when the model offers | Turn `serviceTier` |
+| --- | --- | --- | --- |
+| `off` | Standard | always | cleared |
+| `fast` | Fast | Fast (`priority`) | `fast` |
+| `ultrafast` | Ultrafast | `ultrafast` | `ultrafast` |
 
-Both options use category `speed` and the same type: a boolean for clients with boolean option support, otherwise a select with `off` and `on`. At most one is on. Turning one on turns the other off, and turning one off leaves the other as it is. With both off, the turn clears the thread's service tier.
+Setting the option accepts only the listed values, `off`, `fast`, and `ultrafast`. The values of the former toggle (`on`, `true`, `false`) are not accepted: a set request with them fails with `-32602`, and an initial `configOptions` entry with them is ignored.
 
-A selected speed stays selected while the current model does not offer it. Turns then clear the service tier until the user picks a model that offers it again. Without a selection, a session starts with the tier Codex reports for the thread or the configured `service_tier`. A preview ignores a configured Fast tier when `features.fast_mode = false`, and Ultrafast when `features.ultrafast_mode = false`.
+A selected speed stays selected while the current model does not offer it. The option then shows Standard and turns clear the service tier until the user picks a model that offers it again. Without a selection, a session starts with the tier Codex reports for the thread or the configured `service_tier`. A preview ignores a configured Fast tier when `features.fast_mode = false`, and Ultrafast when `features.ultrafast_mode = false`.
 
 See the upstream [Session options RFD](https://agentclientprotocol.com/rfds/session-options).
