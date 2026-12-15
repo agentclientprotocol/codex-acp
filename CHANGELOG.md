@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.16.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.15.0...v2.16.0) (2026-12-15)
+
+
+### Features
+
+* add session/rewind for ACP v1 and v2 ([#899](https://github.com/agentclientprotocol/codex-acp/issues/899)) ([e35102a](https://github.com/agentclientprotocol/codex-acp/commit/e35102ab65c750e3ef831fdab1ba53d3aaaec46d))
+* offer speed as one select with Ultrafast ([#902](https://github.com/agentclientprotocol/codex-acp/issues/902)) ([ca6d217](https://github.com/agentclientprotocol/codex-acp/commit/ca6d2170963c6096674195fd948006c98e21b376))
+
+
+### Bug Fixes
+
+* keep the skills of additional directories to their own session ([#896](https://github.com/agentclientprotocol/codex-acp/issues/896)) ([377112e](https://github.com/agentclientprotocol/codex-acp/commit/377112eed889d87a5ff462275449f0d0beac0d92))
+* preserve session permissions on resume and fork ([#890](https://github.com/agentclientprotocol/codex-acp/issues/890)) ([0c12741](https://github.com/agentclientprotocol/codex-acp/commit/0c127414285a873f11a606674ab594916c1e9ea1))
+* preserve the saved model and reasoning effort when reopening a session ([#898](https://github.com/agentclientprotocol/codex-acp/issues/898)) ([ad00bc8](https://github.com/agentclientprotocol/codex-acp/commit/ad00bc8110a81a499914597580bf0319cea6d7c1))
+* refresh client MCP servers when reopening a session ([#900](https://github.com/agentclientprotocol/codex-acp/issues/900)) ([f4eaabe](https://github.com/agentclientprotocol/codex-acp/commit/f4eaabe777d7a89590dcb06a462e40f5993ba6d4))
+* reject terminal ACP v1 provider failures ([#874](https://github.com/agentclientprotocol/codex-acp/issues/874)) ([f5f5f80](https://github.com/agentclientprotocol/codex-acp/commit/f5f5f8041abe3f30ad58b78a74ed44a909cfccd3))
+
 ## [2.15.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.14.1...v2.15.0) (2026-12-14)
 
 
