@@ -9,6 +9,7 @@ import {prepareCodexStartupConfig} from "../../../CodexConfigOverride";
 import {CODEX_HOOKS_LIST_METHOD, CODEX_HOOKS_TRUST_METHOD, listCodexHooks, trustCodexHooks} from "../../../CodexHookTrust";
 import {startCodexConnection} from "../../../CodexJsonRpcConnection";
 import type {HookMetadata} from "../../../app-server/v2/HookMetadata";
+import {DISABLE_PLUGINS_TOML} from "../../acp-test-utils";
 import {requireLiveApiKey} from "./acp-e2e-test-utils";
 import {createSpawnedAgentFixture, type SpawnedAgentFixture} from "./spawned-agent-fixture";
 
@@ -39,7 +40,7 @@ describe.skipIf(process.env["RUN_E2E_TESTS"] !== "true")("ACP hook review", () =
     it("keeps user config hooks and leaves their trust unchanged", async () => {
         const home = await mkdtemp(join(tmpdir(), "codex-hook-test-"));
         await writeFile(join(home, "config.toml"),
-            '[hooks]\nPostToolUse = [{matcher = "Bash", hooks = [{type = "command", command = "echo user"}]}]\n');
+            `${DISABLE_PLUGINS_TOML}\n[hooks]\nPostToolUse = [{matcher = "Bash", hooks = [{type = "command", command = "echo user"}]}]\n`);
         const config = prepareCodexStartupConfig({
             hooks: {PostToolUse: [{matcher: "Bash", hooks: [{type: "command", command: "echo ready"}]}]},
         });

@@ -1,6 +1,7 @@
 import {createHash} from "node:crypto";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
+import {AgentMode} from "./AgentMode";
 import type {SessionConfig} from "./CodexAcpClient";
 import type {CodexAppServerClient} from "./CodexAppServerClient";
 import type {ModeKind} from "./app-server/ModeKind";
@@ -12,7 +13,6 @@ import {isRewindableThread} from "./SessionRewind";
 
 export type SessionForkDependencies = {
     codexClient: CodexAppServerClient;
-    refreshSkills(cwd: string, additionalDirectories: string[]): Promise<void>;
     createSessionConfig(
         cwd: string,
         additionalDirectories: string[],
@@ -35,8 +35,8 @@ export async function forkSession(
     additionalDirectories: string[],
     dependencies: SessionForkDependencies,
     instructions?: SessionInstructions,
+    sourceMode?: AgentMode,
 ): Promise<SessionMetadata> {
-    await dependencies.refreshSkills(request.cwd, additionalDirectories);
     const lastTurnId = await resolveForkTurnId(request, dependencies);
     const {config, skippedMcpServers, defaultPermissionProfileId: _defaultPermissionProfileId, ...permissionProfileMetadata} = await dependencies.createSessionConfig(
         request.cwd,
@@ -47,6 +47,12 @@ export async function forkSession(
         excludeTurns: true,
         config,
         cwd: request.cwd,
+        runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],
+        ...(sourceMode && {
+            permissions: sourceMode.codexProfileId,
+            approvalPolicy: sourceMode.approvalPolicy,
+            approvalsReviewer: sourceMode.approvalsReviewer,
+        }),
         ...(lastTurnId !== undefined && {lastTurnId}),
         modelProvider: await dependencies.getResumeModelProvider(),
         threadId: request.sessionId,
@@ -59,6 +65,12 @@ export async function forkSession(
     // A fork that fails from here on has no session, so it gives the subscription back.
     let models: Model[];
     try {
+        // Codex can replace a disallowed profile with the destination workspace's default.
+        const resolved = response.activePermissionProfile?.id;
+        if (sourceMode && (resolved ? resolved !== sourceMode.codexProfileId
+            : sourceMode === AgentMode.ReadOnly && response.sandbox?.type !== "readOnly")) {
+            throw RequestError.invalidRequest(undefined, "Codex could not keep the source session's permissions on the fork.");
+        }
         models = await dependencies.fetchAvailableModels();
     } catch (err) {
         await dependencies.releaseFailedFork(response.thread.id);
@@ -73,7 +85,7 @@ export async function forkSession(
         currentServiceTier: response.serviceTier ?? null,
         additionalDirectories,
         skippedMcpServers,
-        activePermissionProfileId: response.activePermissionProfile?.id ?? null,
+        ...AgentMode.threadPermissions(response),
         rewindable: isRewindableThread(response.thread),
         rolloutPath: response.thread.path,
         ...permissionProfileMetadata,

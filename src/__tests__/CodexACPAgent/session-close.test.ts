@@ -114,34 +114,6 @@ describe("ACP session close", () => {
         });
     });
 
-    it("does not start a turn after close while prompt startup is still setting the skill roots", async () => {
-        const {fixture, codexAcpAgent} = await createSession();
-        // New skill roots make the prompt set them before the turn starts.
-        codexAcpAgent.getSessionState(sessionId).additionalDirectories = ["/workspace/extra"];
-        const skillRefresh = deferred<void>();
-        const listSkillsSpy = vi.spyOn(fixture.getCodexAppServerClient(), "skillsExtraRootsSet")
-            .mockReturnValue(skillRefresh.promise);
-        const turnStartSpy = vi.spyOn(fixture.getCodexAppServerClient(), "turnStart")
-            .mockResolvedValue(createTurnStartResponse("turn-id"));
-
-        const promptPromise = codexAcpAgent.prompt({
-            sessionId,
-            prompt: [{type: "text", text: "prompt before turn start"}],
-        });
-
-        await vi.waitFor(() => {
-            expect(listSkillsSpy).toHaveBeenCalled();
-        });
-
-        await expect(codexAcpAgent.closeSession({sessionId})).resolves.toEqual({});
-        await expect(promptPromise).resolves.toMatchObject({stopReason: "cancelled"});
-
-        skillRefresh.resolve();
-        await waitForMicrotasks();
-
-        expect(turnStartSpy).not.toHaveBeenCalled();
-        expect(() => codexAcpAgent.getSessionState(sessionId)).toThrow(`Session ${sessionId} not found`);
-    });
 
     it("does not hang when close interrupt fails during an active prompt", async () => {
         const {fixture, codexAcpAgent} = await createSession();

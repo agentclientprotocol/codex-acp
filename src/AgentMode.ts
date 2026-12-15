@@ -4,14 +4,23 @@ import type {
     PermissionProfileSummary,
     SandboxMode,
     SandboxPolicy,
+    ThreadSettings,
 } from "./app-server/v2";
-import type {SessionConfigOption, SessionMode, SessionModeState} from "@agentclientprotocol/sdk/unstable";
+import type {ExperimentalThreadForkResponse, ExperimentalThreadResumeResponse} from "./CodexAppServerClient";
+import {RequestError, type SessionConfigOption, type SessionMode, type SessionModeState} from "@agentclientprotocol/sdk/unstable";
 import {AIR_KIND_KEY, airOnlyMeta} from "./AirExtension";
 
 export const MODE_CONFIG_ID = "mode";
 const PERMISSION_PROFILE_MODE_PREFIX = "permission-profile:";
 
 type AgentModeKind = "plan" | "auto_review" | "standard" | "full_access";
+
+/** A restored thread can have permissions more restrictive than the corresponding ACP preset. */
+export type RestoredPermissions = {
+    sandbox: SandboxPolicy["type"] | null;
+    approvalPolicy?: AskForApproval;
+    userReview: boolean;
+};
 
 /** Managed requirements (`configRequirements/read`) that limit the settings Codex accepts for a turn. */
 export type ModeRequirements = {
@@ -110,6 +119,18 @@ export class AgentMode {
     );
 
     static DEFAULT_AGENT_MODE = AgentMode.Agent;
+
+    get codexProfileId(): string {
+        return this.permissionProfileId ?? (this.sandboxMode === "workspace-write" ? ":workspace" : `:${this.sandboxMode}`);
+    }
+
+    static threadPermissions(thread: ExperimentalThreadResumeResponse | ExperimentalThreadForkResponse | ThreadSettings) {
+        const activePermissionProfileId = thread.activePermissionProfile?.id ?? null;
+        const sandbox = ("sandbox" in thread ? thread.sandbox : thread.sandboxPolicy)?.type ?? null;
+        if (!sandbox && !activePermissionProfileId) return {activePermissionProfileId};
+        const restoredPermissions = {sandbox, approvalPolicy: thread.approvalPolicy, userReview: thread.approvalsReviewer === "user"};
+        return {activePermissionProfileId, restoredPermissions};
+    }
 
     /** Only AIR gets the mode kind, in `_meta.jetbrains.air.kind`. */
     toSessionMode(airClient: boolean): SessionMode {
@@ -212,21 +233,31 @@ export class AgentMode {
         return match ?? null;
     }
 
-    static getInitialAgentMode(
-        availableModes: AgentMode[] = AgentMode.all(),
-        activePermissionProfileId: string | null = null,
-    ): AgentMode {
+    static initialSelection(
+        availableModes: AgentMode[],
+        activePermissionProfileId?: string | null,
+        restored?: RestoredPermissions,
+    ): {agentMode: AgentMode; restoredPermissions?: RestoredPermissions} {
         const predefinedAgentMode = process.env["INITIAL_AGENT_MODE"];
-        if (predefinedAgentMode) {
-            return AgentMode.find(predefinedAgentMode, availableModes) ?? AgentMode.defaultMode(availableModes);
+        const override = predefinedAgentMode && AgentMode.find(predefinedAgentMode, availableModes);
+        if (override) return {agentMode: override};
+
+        if (!restored) {
+            const profile = !predefinedAgentMode && activePermissionProfileId
+                && availableModes.find(mode => mode.permissionProfileId === activePermissionProfileId);
+            return {agentMode: profile || AgentMode.defaultMode(availableModes)};
         }
-        if (activePermissionProfileId !== null) {
-            const profileMode = availableModes.find(mode => mode.permissionProfileId === activePermissionProfileId);
-            if (profileMode) {
-                return profileMode;
-            }
-        }
-        return AgentMode.defaultMode(availableModes);
+
+        // Workspace access and Auto review share a sandbox but route approvals differently.
+        const reviewer = restored.userReview ? "user" : "auto_review";
+        const agentMode = availableModes.find(mode => {
+            if (mode.sandboxMode === "workspace-write" && mode.approvalsReviewer !== reviewer) return false;
+            return activePermissionProfileId
+                ? mode.codexProfileId === activePermissionProfileId
+                : mode.sandboxPolicy?.type === restored.sandbox;
+        });
+        if (!agentMode) throw RequestError.invalidRequest(undefined, "The saved session permissions do not match an available mode.");
+        return {agentMode, restoredPermissions: restored};
     }
 
     /** Auto review, or the closest available mode when requirements remove it. */

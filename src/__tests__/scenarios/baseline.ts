@@ -118,10 +118,18 @@ const FILE_CHANGE_PATHS: Record<string, string[]> = {
  * - a command approval keeps the command visible in the title.
  * - an MCP tool call shows its server and tool as `server: tool`.
  * - an edit reports the paths it changes in `locations`.
+ * - history replay restores the full-access mode reported by the fixture.
  */
 function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMessage[] {
     const results = {...DYNAMIC_TOOL_RESULTS[scenario]};
     return messages.map(message => {
+        if (scenario === "history-replay" && message.method === "session/load") {
+            const params = message.params as Json;
+            const modes = {...params["modes"] as Json, currentModeId: "agent-full-access"};
+            const configOptions = (params["configOptions"] as Json[]).map(option =>
+                option["id"] === "mode" ? {...option, currentValue: modes.currentModeId} : option);
+            return {...message, params: {...params, modes, configOptions}};
+        }
         if (scenario === "command-approval" && message.method === "session/request_permission") {
             const params = message.params as Json;
             return {...message, params: {...params, toolCall: {...(params["toolCall"] as Json), title: "npm install"}}};

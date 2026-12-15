@@ -1,5 +1,5 @@
 import * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
-import {afterEach, describe, expect, it, vi} from "vitest";
+import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
 import type {ServerNotification} from "../../app-server";
 import type {CodexErrorInfo} from "../../app-server/v2";
 import {
@@ -54,6 +54,76 @@ function lastIdle(client: PromptSession) {
     expect(idle).toBeDefined();
     return idle!;
 }
+
+describe("ACP v1 without sessionFailure", () => {
+    let client: PromptSession;
+    let response: Promise<unknown>;
+    beforeEach(async () => {
+        client = await connectSession(1, {v1ClientCapabilities: {plan: {}}});
+        response = client.sendPrompt([{type: "text", text: "Hello"}]);
+        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
+        client.emit(turnStarted());
+    });
+    afterEach(() => client.connection.close());
+
+    it("keeps the active turn's HTTP status and queued plan, not provider diagnostics", async () => {
+        client.emit({method: "item/plan/delta", params: {threadId: sessionId, turnId, itemId: "plan", delta: "Next steps"}});
+        client.emit(errorNotification("Rate limited", {responseTooManyFailedAttempts: {httpStatusCode: 429, debug: "private"}}));
+        client.emit(errorNotification("Unrelated", "badRequest", "other-turn"));
+        client.emit(turnFinished("failed"));
+
+        await expect(response).rejects.toMatchObject({code: -32603, message: "Internal error"});
+        await expect(response).rejects.toHaveProperty("data", {
+            message: "Codex turn failed.", codexErrorInfo: {responseTooManyFailedAttempts: {httpStatusCode: 429}},
+        });
+        expect(updates(client)).toContainEqual(expect.objectContaining({
+            sessionUpdate: "plan_update", plan: {type: "markdown", planId: "plan", content: "Next steps"},
+        }));
+    });
+
+    it.each([
+        {info: "serverOverloaded", expected: {codexErrorInfo: "serverOverloaded"}},
+        {info: {unknownProviderData: {opaque: "private"}}, expected: {}},
+        {info: null, expected: {}},
+    ])("rejects a failed completion without an error notification ($info)", async ({info, expected}) => {
+        const error = info === null ? null : errorNotification("Private provider error", info).params.error;
+        client.emit(turnFinished("failed", turnId, error));
+        await expect(response).rejects.toHaveProperty("data", {message: "Codex turn failed.", ...expected});
+        expect(updates(client)).toEqual([]);
+    });
+
+    it.each([
+        {notification: "serverOverloaded", completion: "unauthorized", code: -32000},
+        {notification: "usageLimitExceeded", completion: "serverOverloaded", code: -32003},
+        {notification: "serverOverloaded", completion: "projectSpendLimitExceeded", code: -32003},
+    ])("preserves $code across $notification and $completion", async ({notification, completion, code}) => {
+        client.emit(errorNotification("Notification", notification));
+        const error = errorNotification("Completion", completion).params.error;
+        client.emit(turnFinished("failed", turnId, error));
+        await expect(response).rejects.toMatchObject({code});
+    });
+
+    it("honors a terminal error even if Codex subsequently reports a completed turn", async () => {
+        client.emit(errorNotification("Overloaded"));
+        client.emit(turnCompleted());
+        await expect(response).rejects.toMatchObject({code: -32603, data: {codexErrorInfo: "serverOverloaded"}});
+    });
+
+    it("does not fail a successful prompt for a retry or another turn's error", async () => {
+        client.emit(errorNotification("Retry", "serverOverloaded", turnId, true));
+        client.emit(errorNotification("Unrelated", "badRequest", "other-turn"));
+        client.emit(turnCompleted());
+        await expect(response).resolves.toMatchObject({stopReason: "end_turn"});
+    });
+
+    it("keeps cancellation authoritative when a failure races session/cancel", async () => {
+        await client.cancel();
+        await vi.waitFor(() => expect(client.turnInterruptCalls()).toHaveLength(1));
+        client.emit(errorNotification("Interrupted"));
+        client.emit(turnFinished("failed"));
+        await expect(response).resolves.toMatchObject({stopReason: "cancelled"});
+    });
+});
 
 describe("standard ACP v2 terminal failures", () => {
     let client: PromptSession;

@@ -66,7 +66,7 @@ Only these differences are allowed:
   and edited file paths in the tool call's standard `locations`.
 - Feature changes for every client: the `/mcp` command has a new description and an input hint.
   The adapter advertises [`auth.status`](auth-status.md) and sends `auth/status_update` alongside the legacy `_auth/status_update`.
-  Session `configOptions` list model, reasoning effort, Fast mode, Ultrafast mode, permissions mode, and collaboration mode
+  Session `configOptions` list model, reasoning effort, speed (Standard, Fast, Ultrafast), permissions mode, and collaboration mode
   in that order, omitting unavailable options.
   The first recorded text prompt starts automatic naming during the turn. Its text supplies the fallback title if generation or saving fails.
 - The client gets no AIR-only key.
@@ -960,9 +960,17 @@ They are not assistant text and not temporary banners.
 ### Activation
 
 The extension is active when the client declares `sessionFailure`, on ACP v1 or v2.
-Without it, the adapter keeps the legacy behavior:
-JSON-RPC errors, `Warning:` and `Config warning:` text chunks, and `session_info_update._meta.codex.error`.
 With it, a failed prompt is reported as described in [Prompt failures](#prompt-failures).
+
+Without it, ACP v1 rejects `session/prompt` when the active turn fails, even if only `turn/completed`
+reports the failure. A terminal error notification still appears as readable agent text. Retries and
+errors from other turns do not fail the prompt. Authentication and quota failures keep their own codes;
+other turn failures return `-32603` with `error.data.message: "Codex turn failed."` and, when recognized,
+`error.data.codexErrorInfo` (a code or a transport error with only its `httpStatusCode`). The rejection
+does not copy provider messages or diagnostic details. ACP v2 uses its standard error outcome.
+
+Without typed failures, warnings still use `Warning:` and `Config warning:` text chunks, and retries
+and unrelated errors use `session_info_update._meta.codex.error`.
 
 A client can also declare the ACP `clientCapabilities.session.notices`.
 Then a `warning`, `configWarning`, or `deprecationNotice` notification goes out as an ACP `notice` session update.
@@ -1539,7 +1547,10 @@ It adds this object to the `session/fork` request:
 ## Session rewind
 
 AIR edits a user message by removing that message and everything after it from the Codex thread, in the same session: same session id, no fork.
-`_session/rewind` asks the agent for that, at a [session cursor](session-cursors.md):
+`_session/rewind` asks the agent for that, at a [session cursor](session-cursors.md).
+The standard method for it is [`session/rewind`](session-rewind.md). The extension differs in two ways: it refuses with `rewound: false` where the standard method stops the work, and it sends no `session_rewound` update.
+
+The request:
 
 ```json
 { "sessionId": "0f7c…", "cursorId": "before:<turn id>" }
@@ -1550,7 +1561,7 @@ The client keeps its own history then.
 
 - ACP v1 only. The agent lists `sessionRewind` in its `initialize` capabilities only for an AIR client that declares it. Every other client, and every ACP v2 client, gets the method not found (`-32601`).
 - `cursorId` is a cursor that the session announced with the `rewind` capability: the cursor before a turn that starts with a visible user message.
-  The agent adds `rewind` to a cursor only for a declared v1 client, and only when the thread has paginated history and is not ephemeral: Codex cannot revert another thread. Other cursors keep `{ "fork": {} }`, and a request that names one fails with `-32602`.
+  The agent adds `rewind` to a cursor only for a declared v1 client or a client that declared [`session.rewind`](session-rewind.md#capability), and only when the thread has paginated history and is not ephemeral: Codex cannot revert another thread. Other cursors keep `{ "fork": {} }`, and a request that names one fails with `-32602`.
   The first turn has no cursor, so a client offers no edit for it.
 - The cut removes the cursor's turn and every later turn. The session no longer announces those cursors, and a request that names one fails with `-32602` as an unknown cursor.
 - A live v1 prompt is not reported to the client that sent it, so its cursor is anchored `after` the last entity that the client holds.
@@ -1562,7 +1573,7 @@ The client keeps its own history then.
 
 | `reason`          | When                                                                                                                                                                                                      |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `busy`            | A prompt runs, is queued or starts, Codex runs a turn that no prompt started (such as a goal continuation), or a steering request or a system prompt update is in flight. AIR stops the turn before it sends the request. |
+| `busy`            | A prompt runs, is queued or starts, Codex runs a turn that no prompt started (such as a goal continuation), or a steering request, system prompt update or MCP server reload is in flight. AIR stops the turn before it sends the request. |
 | `backgroundWork`  | A background terminal command or a native subagent runs. The reload of the thread would kill it.                                                                                                         |
 | `providerRefused` | `thread/revert` failed and the turn is still in the thread. The conversation is as it was.                                                                                                               |
 

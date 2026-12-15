@@ -95,7 +95,6 @@ describe("paginated thread history", () => {
         const appServer = fixture.getCodexAppServerClient();
         const client = fixture.getCodexAcpClient();
         const stored = ["first", "second", "new-after-resume"].map(messageTurn);
-        vi.spyOn(appServer, "skillsExtraRootsSet").mockResolvedValue(undefined);
         vi.spyOn(appServer, "listSkills").mockResolvedValue({data: []});
         vi.spyOn(appServer, "listModels").mockResolvedValue({data: [createTestModel({id: "gpt-5"})], nextCursor: null});
         vi.spyOn(appServer, "threadResume").mockResolvedValue({
@@ -117,7 +116,8 @@ describe("paginated thread history", () => {
         expect(loaded.thread.turns).toEqual([]);
         expect(await collect(loaded.history)).toEqual(expectedIds);
         expect(loaded.thread.name).toBe(mode === "paginated" ? "Resume metadata" : "Later metadata");
-        expect(read.mock.calls).toEqual(mode === "paginated" ? [] : [
+        expect(read.mock.calls[0]).toEqual([{threadId: "history", includeTurns: false}]);
+        expect(read.mock.calls.slice(1)).toEqual(mode === "paginated" ? [] : [
             [{threadId: "history"}],
             [{threadId: "history", includeTurns: true}],
         ]);
