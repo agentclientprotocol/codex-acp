@@ -11,26 +11,9 @@ import {ApprovalOptionId} from "../../permissions/option-ids";
 import {removeDirectoryWithRetry, writeCodexHomeConfig} from "../acp-test-utils";
 import {
     answerPermissions, connectAndLogin, describeIntegration, expectNoUnscriptedModelRequests, INTEGRATION_MODEL_ID,
-    openSession, sendPrompt, spawnAgent, stopAll,
+    openSession, processStatus, sendPrompt, spawnAgent, stopAll,
 } from "./integration-fixture";
 import {execCommandResponse, startMockResponsesServer, textResponse} from "./mock-responses-server";
-
-function processStatus(pid: number): {running: boolean; state: string} {
-    try {
-        process.kill(pid, 0);
-        if (process.platform === "linux") {
-            const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-            const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0]!;
-            // kill(pid, 0) also succeeds for zombies, which have exited but are not reaped yet.
-            return {running: state !== "Z" && state !== "X", state};
-        }
-        return {running: true, state: "present"};
-    } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ESRCH" && code !== "ENOENT") throw error;
-        return {running: false, state: "gone"};
-    }
-}
 
 describeIntegration("integration: session close background cleanup", () => {
     it("stops a real Codex background process before close responds, without AIR async tasks", async () => {
@@ -132,6 +115,10 @@ describeIntegration("integration: session close background cleanup", () => {
             const [first, second] = background();
             expect(first).toBeDefined();
             expect(second).toBeDefined();
+            const addServer = () => agent.request(methods.session.resume, {
+                sessionId, cwd, mcpServers: [{type: "http", name: "extra", url: "http://127.0.0.1:1/mcp"}],
+            });
+            await expect(addServer()).rejects.toMatchObject({code: -32602, message: expect.stringContaining("background terminals")});
             const beforeResume = updates.length;
             await agent.request(methods.session.resume, {sessionId, cwd});
             await vi.waitFor(() => {
@@ -150,6 +137,7 @@ describeIntegration("integration: session close background cleanup", () => {
             mock.setResponseHandler(() => { modelWaiting = true; return heldResponse; });
             await agent.request(methods.session.prompt, {sessionId, prompt: [{type: "text", text: "Keep working in the foreground"}]});
             await vi.waitFor(() => expect(modelWaiting).toBe(true));
+            await expect(addServer()).rejects.toMatchObject({code: -32602, message: expect.stringContaining("in progress")});
             const foregroundStart = updates.length;
             expect(pids.every(pid => processStatus(pid).running)).toBe(true);
             await agent.request(methods.terminal.cancel, {sessionId, terminalId: first!.terminalId});

@@ -1547,7 +1547,10 @@ It adds this object to the `session/fork` request:
 ## Session rewind
 
 AIR edits a user message by removing that message and everything after it from the Codex thread, in the same session: same session id, no fork.
-`_session/rewind` asks the agent for that, at a [session cursor](session-cursors.md):
+`_session/rewind` asks the agent for that, at a [session cursor](session-cursors.md).
+The standard method for it is [`session/rewind`](session-rewind.md). The extension differs in two ways: it refuses with `rewound: false` where the standard method stops the work, and it sends no `session_rewound` update.
+
+The request:
 
 ```json
 { "sessionId": "0f7c…", "cursorId": "before:<turn id>" }
@@ -1558,7 +1561,7 @@ The client keeps its own history then.
 
 - ACP v1 only. The agent lists `sessionRewind` in its `initialize` capabilities only for an AIR client that declares it. Every other client, and every ACP v2 client, gets the method not found (`-32601`).
 - `cursorId` is a cursor that the session announced with the `rewind` capability: the cursor before a turn that starts with a visible user message.
-  The agent adds `rewind` to a cursor only for a declared v1 client, and only when the thread has paginated history and is not ephemeral: Codex cannot revert another thread. Other cursors keep `{ "fork": {} }`, and a request that names one fails with `-32602`.
+  The agent adds `rewind` to a cursor only for a declared v1 client or a client that declared [`session.rewind`](session-rewind.md#capability), and only when the thread has paginated history and is not ephemeral: Codex cannot revert another thread. Other cursors keep `{ "fork": {} }`, and a request that names one fails with `-32602`.
   The first turn has no cursor, so a client offers no edit for it.
 - The cut removes the cursor's turn and every later turn. The session no longer announces those cursors, and a request that names one fails with `-32602` as an unknown cursor.
 - A live v1 prompt is not reported to the client that sent it, so its cursor is anchored `after` the last entity that the client holds.
@@ -1570,7 +1573,7 @@ The client keeps its own history then.
 
 | `reason`          | When                                                                                                                                                                                                      |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `busy`            | A prompt runs, is queued or starts, Codex runs a turn that no prompt started (such as a goal continuation), or a steering request or a system prompt update is in flight. AIR stops the turn before it sends the request. |
+| `busy`            | A prompt runs, is queued or starts, Codex runs a turn that no prompt started (such as a goal continuation), or a steering request, system prompt update or MCP server reload is in flight. AIR stops the turn before it sends the request. |
 | `backgroundWork`  | A background terminal command or a native subagent runs. The reload of the thread would kill it.                                                                                                         |
 | `providerRefused` | `thread/revert` failed and the turn is still in the thread. The conversation is as it was.                                                                                                               |
 

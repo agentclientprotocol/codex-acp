@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {describe, expect} from "vitest";
 import {AgentMode} from "../../AgentMode";
@@ -75,6 +76,24 @@ export async function sendPrompt(agent: SpawnedAgentFixture, sessionId: string, 
 }
 
 // ---- What the client received ----
+
+/** Whether the process `pid` still executes. */
+export function processStatus(pid: number): {running: boolean; state: string} {
+    try {
+        process.kill(pid, 0);
+        if (process.platform === "linux") {
+            const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+            const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0]!;
+            // kill(pid, 0) also succeeds for zombies, which have exited but are not reaped yet.
+            return {running: state !== "Z" && state !== "X", state};
+        }
+        return {running: true, state: "present"};
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ESRCH" && code !== "ENOENT") throw error;
+        return {running: false, state: "gone"};
+    }
+}
 
 /** All agent text the client received, joined. */
 export function agentText(agent: SpawnedAgentFixture, sessionId: string): string {
