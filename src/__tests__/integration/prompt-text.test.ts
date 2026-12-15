@@ -46,7 +46,7 @@ describeIntegration("integration: text reply", () => {
         ]});
         sessionId = session.sessionId;
         const live = await agent.connection.request("session/options", {cwd, sessionId});
-        expect(live.configOptions).toContainEqual(expect.objectContaining({id: "fast-mode", currentValue: "on"}));
+        expect(live.configOptions).toContainEqual(expect.objectContaining({id: "fast-mode", currentValue: "fast"}));
         const resumed = await agent.connection.request("session/resume", {cwd, sessionId, mcpServers: []});
         expect(resumed.configOptions).toEqual(live.configOptions);
     });

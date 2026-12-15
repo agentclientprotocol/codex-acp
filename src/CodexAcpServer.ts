@@ -167,19 +167,15 @@ import {PlanReviewReporter} from "./tool-calls/reporters/PlanReviewReporter";
 import {SubagentActivityReporter} from "./tool-calls/reporters/SubagentActivityReporter";
 import {WebSearchReporter} from "./tool-calls/reporters/WebSearchReporter";
 import {
-    clientSupportsBooleanConfigOptions,
-    changeSpeedTier,
-    createFastModeConfigOption,
-    createUltrafastModeConfigOption,
-    FAST_MODE_CONFIG_ID,
-    FAST_MODE_OFF,
-    FAST_MODE_ON,
+    createSpeedConfigOption,
     modelSpeedTiers,
     type ModelSpeedTiers,
     resolveServiceTier,
     type SpeedTier,
+    parseSpeedValue,
+    SPEED_CONFIG_ID,
+    SPEED_OFF,
     speedTierFromServiceTier,
-    ULTRAFAST_MODE_CONFIG_ID,
 } from "./FastModeConfig";
 import packageJson from "../package.json";
 import {SteerLanding} from "./SteerLanding";
@@ -613,7 +609,6 @@ export class CodexAcpServer {
     private get clientCapabilities() { return this.initializeRequest?.clientCapabilities ?? null; }
     /** The capability choices of the client for tool call and plan reports. */
     private capabilities: ClientCapabilities;
-    private booleanConfigOptionsSupported: boolean;
     /** Last `authStatus` pushed to the client; used to suppress duplicates. */
     private currentAuthStatus: AuthStatus | null;
     private acpAuthStatus: acp.AuthStatusResponse = {state: "unknown"};
@@ -738,7 +733,6 @@ export class CodexAcpServer {
         this.getRecentStderr = getRecentStderr ?? (() => this.codexProcessState?.stderr ?? "");
         this.sessionFailureIds = new SessionFailureIds(randomUUID());
         this.capabilities = ClientCapabilities.DEFAULT;
-        this.booleanConfigOptionsSupported = false;
         this.currentAuthStatus = null;
         this.availableCommands = this.createAvailableCommands(codexAcpClient);
         this.recovery = this.createRecovery();
@@ -984,7 +978,6 @@ export class CodexAcpServer {
         this.initializeRequest = params;
         this.capabilities = version === 2 ? ClientCapabilities.fromV2(capabilities) : ClientCapabilities.from(capabilities);
         this.clientDelivery.reports.compareMeta = this.capabilities.airToolCallContract;
-        this.booleanConfigOptionsSupported = version === 2 || clientSupportsBooleanConfigOptions(capabilities);
         this.sessionIndex.configure(capabilities);
         this.observeAppServer(this.codexAcpClient);
         if (this.initializeResponseDelivery === "direct") {
@@ -3730,11 +3723,8 @@ export class CodexAcpServer {
 
     private changeLocalConfigOption(state: SessionOptionState, params: acp.InitialSessionConfigOption, preferredEffort?: string): void {
         switch (params.configId) {
-            case FAST_MODE_CONFIG_ID:
-                this.applySpeedChange(state, "fast", params);
-                break;
-            case ULTRAFAST_MODE_CONFIG_ID:
-                this.applySpeedChange(state, "ultrafast", params);
+            case SPEED_CONFIG_ID:
+                this.applySpeedChange(state, params);
                 break;
             case MODE_CONFIG_ID:
                 this.applyModeChange(state, this.stringConfigValue(params));
@@ -3764,13 +3754,12 @@ export class CodexAcpServer {
         }
     }
 
-    private applySpeedChange(sessionState: SessionOptionState, tier: SpeedTier, params: acp.InitialSessionConfigOption): void {
-        const value = params.value;
-        if (typeof value !== "boolean" && value !== FAST_MODE_ON && value !== FAST_MODE_OFF) {
+    private applySpeedChange(sessionState: SessionOptionState, params: acp.InitialSessionConfigOption): void {
+        const speedTier = parseSpeedValue(params.value);
+        if (speedTier === undefined) {
             throw RequestError.invalidParams();
         }
-        const enabled = value === true || value === FAST_MODE_ON;
-        sessionState.speedTier = changeSpeedTier(sessionState.speedTier, tier, enabled);
+        sessionState.speedTier = speedTier;
     }
 
     private stringConfigValue(params: acp.InitialSessionConfigOption): string {
@@ -4292,8 +4281,7 @@ export class CodexAcpServer {
             const selections: acp.InitialSessionConfigOption[] = [
                 {configId: MODEL_CONFIG_ID, value: model},
                 {configId: REASONING_EFFORT_CONFIG_ID, value: effort},
-                {configId: FAST_MODE_CONFIG_ID, type: "boolean", value: previous.speedTier === "fast"},
-                {configId: ULTRAFAST_MODE_CONFIG_ID, type: "boolean", value: previous.speedTier === "ultrafast"},
+                {configId: SPEED_CONFIG_ID, value: previous.speedTier ?? SPEED_OFF},
                 {configId: MODE_CONFIG_ID, value: previous.agentMode.id},
             ];
             for (const entry of selections) {
@@ -4338,19 +4326,9 @@ export class CodexAcpServer {
                 ),
             );
         }
-        const speedTiers = sessionState.currentModelSpeedTiers;
-        if (speedTiers.fast) {
-            configOptions.push(createFastModeConfigOption(
-                sessionState.speedTier === "fast",
-                this.booleanConfigOptionsSupported,
-            ));
-        }
-        if (speedTiers.ultrafast) {
-            configOptions.push(createUltrafastModeConfigOption(
-                sessionState.speedTier === "ultrafast",
-                speedTiers.ultrafast,
-                this.booleanConfigOptionsSupported,
-            ));
+        const speedOption = createSpeedConfigOption(sessionState.speedTier, sessionState.currentModelSpeedTiers);
+        if (speedOption !== null) {
+            configOptions.push(speedOption);
         }
         configOptions.push(
             sessionState.agentMode.toConfigOption(
