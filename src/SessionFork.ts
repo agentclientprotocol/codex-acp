@@ -13,7 +13,6 @@ import {isRewindableThread} from "./SessionRewind";
 
 export type SessionForkDependencies = {
     codexClient: CodexAppServerClient;
-    refreshSkills(cwd: string, additionalDirectories: string[]): Promise<void>;
     createSessionConfig(
         cwd: string,
         additionalDirectories: string[],
@@ -38,7 +37,6 @@ export async function forkSession(
     instructions?: SessionInstructions,
     sourceMode?: AgentMode,
 ): Promise<SessionMetadata> {
-    await dependencies.refreshSkills(request.cwd, additionalDirectories);
     const lastTurnId = await resolveForkTurnId(request, dependencies);
     const {config, skippedMcpServers, defaultPermissionProfileId: _defaultPermissionProfileId, ...permissionProfileMetadata} = await dependencies.createSessionConfig(
         request.cwd,
