@@ -224,6 +224,12 @@ function createTestCodexHome(): string {
     return codexHome;
 }
 
+/**
+ * Keeps Codex from cloning the curated plugins repo (~100 MB) into every fresh test CODEX_HOME.
+ * A dotted key, so tests can still append other `features.*` keys at the top level.
+ */
+export const DISABLE_PLUGINS_TOML = "features.plugins = false";
+
 export function writeCodexHomeConfig(
     codexHome: string,
     extras: Record<string, string> = {},
@@ -236,6 +242,7 @@ export function writeCodexHomeConfig(
     let body = Object.entries(entries)
         .map(([key, value]) => `${key} = "${value}"`)
         .join("\n");
+    body += `\n${DISABLE_PLUGINS_TOML}`;
     for (const server of mcpServers) {
         body += `\n\n[mcp_servers."${escapeTOML(server.name)}"]`;
         body += `\ncommand = "${escapeTOML(server.command)}"`;
