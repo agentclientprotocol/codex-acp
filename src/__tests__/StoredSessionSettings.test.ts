@@ -20,6 +20,7 @@ function checkpoint(owner: string | null, mode: string, profile: string | null, 
             ...(owner !== null && {thread_id: owner}),
             thread_settings: {
                 collaboration_mode: {mode},
+                approvals_reviewer: "user",
                 permission_profile: {type: "disabled"},
                 active_permission_profile: profile === null ? null : {id: profile},
                 ...(tier !== null && {service_tier: tier}),
@@ -106,10 +107,22 @@ describe("stored session options", () => {
 
     it("retains the owned checkpoint when a fork references another thread's settings", async () => {
         expect(await read([
-            checkpoint(id, "plan", "own-profile", "priority"),
+            checkpoint(id, "plan", ":workspace", "priority"),
             checkpoint("other", "default", "other-profile", null),
             context("default", null),
-        ])).toEqual({collaborationMode: "plan", permissionProfileId: "own-profile", serviceTier: "priority"});
+        ])).toMatchObject({
+            collaborationMode: "plan", permissionProfileId: ":workspace", serviceTier: "priority",
+            restoredPermissions: {userReview: true},
+        });
+    });
+
+    it.each([
+        ["read-only", {sandbox: "readOnly", userReview: false}],
+        ["workspace-write", undefined],
+    ] as const)("only retains read restrictions from an unattributed %s turn", async (type, expected) => {
+        const legacy = context("default", null);
+        const saved = await read([{...legacy, payload: {...legacy.payload, sandbox_policy: {type}}}]);
+        expect(saved?.restoredPermissions).toEqual(expected);
     });
 
     it("uses the last legacy turn context in the absence of an owned checkpoint", async () => {

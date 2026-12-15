@@ -9,5 +9,16 @@
       },
       "sessionUpdate": "agent_message_chunk"
     }
+  },
+  {
+    "sessionId": "thread-1",
+    "update": {
+      "messageId": "monitor-reply",
+      "content": {
+        "text": "Nothing new.\n\n",
+        "type": "text"
+      },
+      "sessionUpdate": "agent_message_chunk"
+    }
   }
 ]

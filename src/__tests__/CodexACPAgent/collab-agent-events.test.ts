@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFailed, onTestFinished, vi } from "vitest";
+import type {CreateElicitationResponse, RequestPermissionResponse} from "@agentclientprotocol/sdk/unstable";
 import type { ServerNotification } from "../../app-server";
 import type {TurnCompletedNotification} from "../../app-server/v2";
 import type { SessionState } from "../../CodexAcpServer";
@@ -14,6 +15,7 @@ import {
     setupPromptAndSendNotifications,
     type CodexMockTestFixture,
 } from "../acp-test-utils";
+import {fakeAppServer} from "../app-server-recovery/fake-app-server";
 
 describe("CodexEventHandler - collab agent tool call events", () => {
     let mockFixture: CodexMockTestFixture;
@@ -343,6 +345,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                     turn: {
                         id: "turn-child",
                         items: [],
+                        clientTurnId: null,
                         rootTurnId: null,
                         itemsView: "notLoaded",
                         status: "completed",
@@ -360,6 +363,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                     turn: {
                         id: "turn-1",
                         items: [],
+                        clientTurnId: null,
                         rootTurnId: null,
                         itemsView: "notLoaded",
                         status: "completed",
@@ -910,12 +914,12 @@ describe("CodexEventHandler - collab agent tool call events", () => {
         expect(warningUpdates).toHaveLength(1);
     });
 
-    async function completeParentTurnWithRunningChild() {
+    async function completeParentTurnWithRunningChild(childItem?: ServerNotification) {
         await initializeNativeSubagents();
         const appServer = mockFixture.getCodexAppServerClient();
         const turn = {
             id: "turn-1", items: [], status: "inProgress" as const, error: null,
-            rootTurnId: null, itemsView: "notLoaded" as const, startedAt: null, completedAt: null, durationMs: null,
+            clientTurnId: null, rootTurnId: null, itemsView: "notLoaded" as const, startedAt: null, completedAt: null, durationMs: null,
         };
         const turnStarted = deferred<void>();
         const turnCompleted = deferred<TurnCompletedNotification>();
@@ -969,6 +973,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 },
             },
         });
+        if (childItem) mockFixture.sendServerNotification(childItem);
         await mockFixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
         mockFixture.sendServerNotification({
             method: "turn/completed",
@@ -1094,6 +1099,158 @@ describe("CodexEventHandler - collab agent tool call events", () => {
         },
     );
 
+    async function startPromptWhileChildIsRunning(childItem?: ServerNotification) {
+        const agent = mockFixture.getCodexAcpAgent();
+        vi.spyOn(mockFixture.getCodexAcpClient(), "listSkills").mockResolvedValue({data: []});
+        agent["sessions"].set(sessionId, sessionState);
+        const recovery = agent["recovery"];
+        recovery?.markLoaded(sessionState, recovery.generation);
+        const {prompt, turn, turnStart, awaitTurnCompleted, completeChild} = await completeParentTurnWithRunningChild(childItem);
+        const followUpTurn = {...turn, id: "turn-follow-up"};
+        const followUpStarted = deferred<void>();
+        const followUpCompleted = deferred<TurnCompletedNotification>();
+        turnStart.mockResolvedValueOnce({turn: followUpTurn});
+        awaitTurnCompleted.mockImplementationOnce(() => {
+            followUpStarted.resolve();
+            return followUpCompleted.promise;
+        });
+        const followUp = agent.prompt({
+            sessionId,
+            prompt: [{type: "text", text: "Keep the child running"}],
+        });
+        const completeFollowUp = (status: "completed" | "interrupted") => {
+            const completion = {threadId: sessionId, turn: {...followUpTurn, status}};
+            mockFixture.sendServerNotification({method: "turn/completed", params: completion});
+            followUpCompleted.resolve(completion);
+        };
+        onTestFailed(async () => {
+            completeChild();
+            followUpCompleted.resolve({threadId: sessionId, turn: {...followUpTurn, status: "completed"}});
+            await Promise.allSettled([prompt, followUp]);
+        });
+        await followUpStarted.promise;
+        await expect(prompt).resolves.toMatchObject({stopReason: "end_turn"});
+        return {agent, followUp, followUpTurn, completeChild, completeFollowUp};
+    }
+
+    it.each([
+        {method: "requestPermission", acpMethod: "session/request_permission"},
+        {method: "createElicitation", acpMethod: "elicitation/create"},
+    ])("keeps a background child's $acpMethod pending when the next prompt is cancelled", async ({method, acpMethod}) => {
+        const {agent, followUp, followUpTurn, completeChild, completeFollowUp} = await startPromptWhileChildIsRunning();
+        const permission = deferred<RequestPermissionResponse>();
+        const elicitation = deferred<CreateElicitationResponse>();
+        mockFixture.setPermissionResponse(permission.promise);
+        mockFixture.setElicitationResponse(elicitation.promise);
+        onTestFinished(() => {
+            permission.resolve({outcome: {outcome: "cancelled"}});
+            elicitation.resolve({action: "cancel"});
+        });
+        const requestShown = deferred<void>();
+        mockFixture.onAcpConnectionEvent(event => {
+            if (event.method === method && event.args[0].sessionId === "child-1") requestShown.resolve();
+        });
+        const interaction = method === "requestPermission"
+            ? mockFixture.sendServerRequest("item/commandExecution/requestApproval", {
+                threadId: "child-1", turnId: "child-turn", itemId: "child-command", startedAtMs: 0,
+                environmentId: null, proposedExecpolicyAmendment: null, availableDecisions: ["accept", "cancel"],
+            })
+            : mockFixture.sendServerRequest("mcpServer/elicitation/request", {
+                threadId: "child-1", turnId: "child-turn", serverName: "child-server", mode: "url",
+                _meta: null, message: "Continue child work?", url: "https://example.com/child", elicitationId: "child-url",
+            });
+        await requestShown.promise;
+        const signal = mockFixture.getAcpRequestOptions(acpMethod).at(-1)?.cancellationSignal as AbortSignal;
+        expect(signal.aborted).toBe(false);
+        const interrupt = vi.spyOn(mockFixture.getCodexAcpClient(), "turnInterrupt")
+            .mockImplementation(async () => completeFollowUp("interrupted"));
+
+        await agent.cancel({sessionId});
+        await expect(followUp).resolves.toMatchObject({stopReason: "cancelled"});
+        expect(interrupt).toHaveBeenCalledExactlyOnceWith({threadId: sessionId, turnId: followUpTurn.id});
+        expect(signal.aborted).toBe(false);
+
+        permission.resolve({outcome: {outcome: "selected", optionId: "allow_once"}});
+        elicitation.resolve({action: "accept"});
+        await expect(interaction).resolves.toMatchObject(
+            method === "requestPermission" ? {decision: "accept"} : {action: "accept"},
+        );
+        completeChild();
+        await mockFixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
+        expect(childTerminalStates()).toEqual(["completed"]);
+    });
+
+    it("retains the file location of a background child's approval across parent prompts", async () => {
+        const {followUp, completeChild, completeFollowUp} = await startPromptWhileChildIsRunning({
+            method: "item/started",
+            params: {
+                threadId: "child-1",
+                turnId: "child-turn",
+                startedAtMs: 0,
+                item: {
+                    type: "fileChange",
+                    id: "child-file-change",
+                    changes: [{path: "/workspace/child.ts", kind: {type: "update", move_path: null}, diff: "+child"}],
+                    status: "inProgress",
+                },
+            },
+        });
+        mockFixture.setPermissionResponse({outcome: {outcome: "selected", optionId: "allow_once"}});
+        await expect(mockFixture.sendServerRequest("item/fileChange/requestApproval", {
+            threadId: "child-1",
+            turnId: "child-turn",
+            itemId: "child-file-change",
+            startedAtMs: 0,
+            reason: "Edit child file",
+            grantRoot: "/workspace",
+        })).resolves.toEqual({decision: "accept"});
+        const request = mockFixture.getAcpConnectionEvents([])
+            .find(event => event.method === "requestPermission" && event.args[0].toolCall.toolCallId === "child-file-change");
+        expect(request?.args[0]).toMatchObject({
+            sessionId: "child-1",
+            toolCall: {locations: [{path: "/workspace/child.ts"}]},
+        });
+
+        completeChild();
+        completeFollowUp("completed");
+        await expect(followUp).resolves.toMatchObject({stopReason: "end_turn"});
+        expect(childTerminalStates()).toEqual(["completed"]);
+    });
+
+    function childTerminalStates(): string[] {
+        return mockFixture.getAcpConnectionEvents([])
+            .filter(event => event.method === "sessionUpdate"
+                && event.args[0].sessionId === sessionId
+                && event.args[0].update.sessionUpdate === "subagent_state_update"
+                && event.args[0].update.subagentSessionId === "child-1")
+            .map(event => event.args[0].update.state);
+    }
+
+    it.each([
+        {end: "session close", state: "cancelled"},
+        {end: "app-server exit", state: "failed"},
+    ])("finishes an idle parent's background child on $end", async ({end, state}) => {
+        const appServer = end === "app-server exit" ? fakeAppServer() : null;
+        if (appServer !== null) {
+            mockFixture = createCodexMockTestFixture(undefined, appServer.connection.process);
+        }
+        const {agent, followUp, completeFollowUp} = await startPromptWhileChildIsRunning();
+        completeFollowUp("completed");
+        await expect(followUp).resolves.toMatchObject({stopReason: "end_turn"});
+        expect(childTerminalStates()).toEqual([]);
+
+        if (appServer === null) {
+            await expect(agent.closeSession({sessionId})).resolves.toEqual({});
+        } else {
+            const disconnected = deferred<void>();
+            mockFixture.getCodexAppServerClient().connectionLoss.onLost(() => disconnected.resolve());
+            appServer.child.die(1);
+            await disconnected.promise;
+            await sessionState.subagentTransition;
+        }
+        expect(childTerminalStates()).toEqual([state]);
+    });
+
     it("returns cancelled when cancellation interrupts the post-turn child wait", async () => {
         await initializeNativeSubagents();
         const appServer = mockFixture.getCodexAppServerClient();
@@ -1134,6 +1291,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 threadId: sessionId,
                 turn: {
                     ...completedTurn,
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     startedAt: null,
@@ -1268,6 +1426,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: "first-child-turn",
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status: "failed",
@@ -1365,6 +1524,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                     turn: {
                         id: "turn-child-a",
                         items: [],
+                        clientTurnId: null,
                         rootTurnId: null,
                         itemsView: "notLoaded",
                         status: "completed",
@@ -1391,6 +1551,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
         const turn = (id: string, status: "inProgress" | "completed") => ({
             id,
             items: [],
+            clientTurnId: null,
             rootTurnId: null,
             itemsView: "notLoaded" as const,
             status,
@@ -1543,6 +1704,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: `child-turn-${status}`,
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status,
@@ -1627,6 +1789,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id,
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status,
@@ -1741,6 +1904,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: `turn-${threadId}`,
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status: "completed",
@@ -1968,6 +2132,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: "atomic-turn",
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status: "completed",
@@ -2030,6 +2195,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: `${threadId}-turn`,
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status,

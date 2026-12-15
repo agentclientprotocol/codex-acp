@@ -372,23 +372,31 @@ export class CodexSubagentEventRouter {
         return SubagentActivityReporter.activity(item, "completed", report);
     }
 
-    /** The caller finalizes pending child updates before closing timed-out sessions. */
-    async wait(
-        signal: AbortSignal,
-        timeoutMs = CodexSubagentEventRouter.DEFAULT_WAIT_TIMEOUT_MS,
+    /** The caller finalizes pending child updates before closing timed-out foreground sessions. */
+    wait(signal: AbortSignal, timeoutMs = CodexSubagentEventRouter.DEFAULT_WAIT_TIMEOUT_MS): Promise<"settled" | "aborted" | "timed_out"> {
+        return this.waitForChildren("foreground", timeoutMs, signal);
+    }
+
+    /** Wait before replacing the app-server, which would stop all of its children. */
+    async waitForOutstanding(timeoutMs = CodexSubagentEventRouter.DEFAULT_WAIT_TIMEOUT_MS): Promise<boolean> {
+        return await this.waitForChildren("all", timeoutMs) === "settled";
+    }
+
+    private async waitForChildren(
+        scope: "foreground" | "all", timeoutMs: number, signal?: AbortSignal,
     ): Promise<"settled" | "aborted" | "timed_out"> {
         const deadline = Date.now() + timeoutMs;
-        while (this.hasOutstanding()) {
-            if (signal.aborted) return "aborted";
+        while (scope === "all" ? this.hasOutstanding() : this.hasForegroundWork()) {
+            if (signal?.aborted) return "aborted";
             const remainingMs = deadline - Date.now();
             if (remainingMs <= 0) {
-                logger.log(`Timed out waiting for subagents in session ${this.rootSessionId}; marking them failed`);
+                logger.log(`Timed out waiting for subagents in session ${this.rootSessionId}`);
                 return "timed_out";
             }
             const changed = await new Promise<boolean>((resolve) => {
                 const timeout = setTimeout(() => {
                     this.waiters.delete(onChange);
-                    signal.removeEventListener("abort", onAbort);
+                    signal?.removeEventListener("abort", onAbort);
                     resolve(false);
                 }, remainingMs);
                 const onAbort = () => {
@@ -398,14 +406,14 @@ export class CodexSubagentEventRouter {
                 };
                 const onChange = () => {
                     clearTimeout(timeout);
-                    signal.removeEventListener("abort", onAbort);
+                    signal?.removeEventListener("abort", onAbort);
                     resolve(true);
                 };
                 this.waiters.add(onChange);
-                signal.addEventListener("abort", onAbort, {once: true});
+                signal?.addEventListener("abort", onAbort, {once: true});
             });
             if (!changed) {
-                logger.log(`Timed out waiting for subagents in session ${this.rootSessionId}; marking them failed`);
+                logger.log(`Timed out waiting for subagents in session ${this.rootSessionId}`);
                 return "timed_out";
             }
         }
@@ -648,8 +656,12 @@ export class CodexSubagentEventRouter {
         this.materializationWaiters.delete(childThreadId);
     }
 
-    /** Some child of the foreground work has not ended yet. */
     hasOutstanding(): boolean {
+        return this.pendingSpawns.size > 0
+            || [...this.children.values()].some(child => child.terminalState === undefined);
+    }
+
+    hasForegroundWork(): boolean {
         return [...this.pendingSpawns.keys()].some(threadId => !this.isBackgroundThread(threadId))
             || [...this.children].some(([threadId, child]) =>
                 child.terminalState === undefined && !this.isBackgroundThread(threadId));

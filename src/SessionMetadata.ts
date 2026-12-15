@@ -1,3 +1,4 @@
+import type {ModeRequirements, RestoredPermissions} from "./AgentMode";
 import type {ModeKind} from "./app-server/ModeKind";
 import type {
     ApprovalsReviewer,
@@ -17,9 +18,12 @@ export type SessionOptionMetadata = {
     collaborationMode: ModeKind,
     currentServiceTier?: string | null,
     activePermissionProfileId?: string | null,
+    restoredPermissions?: RestoredPermissions,
     approvalPolicy?: AskForApproval,
     approvalsReviewer?: ApprovalsReviewer,
     permissionProfiles?: PermissionProfileSummary[],
+    /** Null when Codex reports no managed requirements. */
+    modeRequirements?: ModeRequirements | null,
 };
 
 export type SessionMetadata = SessionOptionMetadata & {

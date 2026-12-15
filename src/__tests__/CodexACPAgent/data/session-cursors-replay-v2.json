@@ -110,5 +110,17 @@
       "type": "text"
     },
     "sessionUpdate": "agent_message_chunk"
+  },
+  {
+    "cursorId": "after:turn-5",
+    "capabilities": {
+      "fork": {}
+    },
+    "anchor": {
+      "messageId": "a5",
+      "position": "after",
+      "type": "agent_message"
+    },
+    "sessionUpdate": "cursor_update"
   }
 ]

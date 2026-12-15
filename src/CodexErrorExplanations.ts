@@ -8,6 +8,7 @@
 
 import {statSync} from "node:fs";
 import {ResponseError} from "vscode-jsonrpc/node";
+import {parseModelProviderError} from "./CodexThreadErrors";
 
 export interface ExplanationContext {
     /** The `$CODEX_HOME` of the app-server, from its `initialize` answer. */
@@ -53,9 +54,12 @@ const deletedWorkingDirectory: ExplanationRule = ({message}) => {
         + "was deleted or replaced after the agent started. Restart the agent.";
 };
 
-/** Points a config load failure to the config files. A failure that needs a new login is not about them. */
+/**
+ * Points a config load failure to the config files. A failure that needs a new login is not about them, nor is
+ * a thread that stays on its own model provider.
+ */
 const configFiles: ExplanationRule = (err, {codexHome}) => {
-    if (requiresLogout(err)) return null;
+    if (requiresLogout(err) || parseModelProviderError(err) !== null) return null;
     const message = err.message.startsWith(FEATURE_OVERRIDE_PRECEDENCE_PREFIX)
         ? CONFIG_LOAD_FAILURE_PREFIX + err.message.slice(FEATURE_OVERRIDE_PRECEDENCE_PREFIX.length)
         : err.message;

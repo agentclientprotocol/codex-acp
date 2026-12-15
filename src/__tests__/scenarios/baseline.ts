@@ -101,16 +101,35 @@ const DYNAMIC_TOOL_RESULTS: Record<string, Record<string, string>> = {
     "history-replay": {"h-dyn": "No apps"},
 };
 
+/** Expected locations for the recorded file changes, including both paths of a rename. */
+const FILE_CHANGE_PATHS: Record<string, string[]> = {
+    "fc-add": ["/workspace/new.txt"],
+    "fc-update": ["/workspace/src/app.ts"],
+    "fc-delete": ["/workspace/old.txt"],
+    "fc-rename": ["/workspace/before.ts", "/workspace/after.ts"],
+    "fc-a": ["/workspace/src/app.ts"],
+    "h-fc": ["/workspace/src/app.ts"],
+};
+
 /**
  * The bug fixes of the compatibility rule that change the messages of the scenarios:
  * - the MCP startup tool call id is unique, so it ends with a random id;
  * - the report that completes a dynamic tool call has the result of the tool in `content`.
  * - a command approval keeps the command visible in the title.
  * - an MCP tool call shows its server and tool as `server: tool`.
+ * - an edit reports the paths it changes in `locations`.
+ * - history replay restores the full-access mode reported by the fixture.
  */
 function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMessage[] {
     const results = {...DYNAMIC_TOOL_RESULTS[scenario]};
     return messages.map(message => {
+        if (scenario === "history-replay" && message.method === "session/load") {
+            const params = message.params as Json;
+            const modes = {...params["modes"] as Json, currentModeId: "agent-full-access"};
+            const configOptions = (params["configOptions"] as Json[]).map(option =>
+                option["id"] === "mode" ? {...option, currentValue: modes.currentModeId} : option);
+            return {...message, params: {...params, modes, configOptions}};
+        }
         if (scenario === "command-approval" && message.method === "session/request_permission") {
             const params = message.params as Json;
             return {...message, params: {...params, toolCall: {...(params["toolCall"] as Json), title: "npm install"}}};
@@ -119,6 +138,8 @@ function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMe
         if (update === undefined || typeof update["toolCallId"] !== "string") return message;
         const toolCallId = update["toolCallId"];
         const fixed: Json = {...update};
+        const paths = FILE_CHANGE_PATHS[toolCallId];
+        if (update["kind"] === "edit" && paths) fixed["locations"] = paths.map(path => ({path}));
         if (/^mcp_startup\.[^.]+$/.test(toolCallId)) fixed["toolCallId"] = `${toolCallId}.<uuid>`;
         const input = update["rawInput"] as {server: string; tool: string} | undefined;
         if ((update["_meta"] as Json | undefined)?.["is_mcp_tool_call"] === true && input
@@ -148,7 +169,7 @@ const MCP_COMMAND = {
  * The feature changes of the compatibility rule that change the messages of the scenarios:
  * the `/mcp` command has a new description and an input hint.
  * Session config options put permissions and collaboration modes after the model options.
- * Initialize also advertises text-only append system prompts, client-set titles, and session options.
+ * Initialize also advertises account quota, text-only append system prompts, client-set titles, and session options.
  * It no longer advertises `sessionCapabilities.subagents`, which the subagent RFD does not define for an Agent.
  * It advertises the `sessionRead` extension in its `_meta`.
  * Only a command that equals the baseline `/mcp` command changes.
@@ -163,7 +184,7 @@ export function withFeatureChanges(messages: RecordedMessage[]): RecordedMessage
             if (session) {
                 const {subagents: _subagents, ...kept} = session;
                 return {...message, params: {...params, _meta: {...params["_meta"] as Json, sessionRead: {supported: true}}, agentCapabilities: {
-                    ...capabilities, auth: {...capabilities?.["auth"] as Json, status: {}},
+                    ...capabilities, quota: {}, auth: {...capabilities?.["auth"] as Json, status: {}},
                     sessionCapabilities: {...kept, systemPrompt: {}, title: {}, options: {}},
                 }}};
             }

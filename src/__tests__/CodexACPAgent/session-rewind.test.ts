@@ -42,7 +42,9 @@ function updates(client: PromptSession): Update[] {
 function wireCursors(client: PromptSession): Update[] {
     return client.wireMessages.flatMap(message => {
         const params = (message as {method?: string; params?: {update?: Update}}).params;
+        // The cursors before a turn, which a rewind takes: not the end cursors.
         return (message as {method?: string}).method === "session/update" && params?.update?.sessionUpdate === "cursor_update"
+            && String(params.update["cursorId"]).startsWith("before:")
             ? [params.update] : [];
     });
 }

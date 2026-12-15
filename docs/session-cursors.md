@@ -7,14 +7,14 @@ The adapter announces them with `cursor_update` and accepts them in `session/for
 
 ## Cursors
 
-The adapter announces one kind: the position before a turn.
+The adapter announces two kinds: the position before a turn, and the [end of the session](#the-end-of-the-session).
 Codex cuts whole turns, so a cursor lies at a turn boundary.
 
-- `cursorId` is `before:<turnId>`. Codex stores the turn id, so the id is the same live, in every replay and after a restart. The adapter keeps no cursors of its own.
+- `cursorId` is `before:<turnId>`, or `after:<turnId>` for the end of the session. Codex stores the turn id, so the id is the same live, in every replay and after a restart. The adapter keeps no cursors of its own.
 - ACP v1 clients opt in with `clientCapabilities.session.cursors`. A client that does not declare it gets none. ACP v2 clients always get them.
-- `capabilities` is `{ "fork": {} }`. A declared v1 AIR client with `sessionRewind` gets `{ "fork": {}, "rewind": {} }` on the cursors of a session whose thread has paginated, non-ephemeral history. ACP v2 has no `rewind`.
+- `capabilities` is `{ "fork": {} }`. A declared v1 AIR client with `sessionRewind` gets `{ "fork": {}, "rewind": {} }` on the cursors before a turn of a session whose thread has paginated, non-ephemeral history. An end cursor has no `rewind`, and neither has ACP v2.
 
-A turn gets a cursor when it starts with a visible user message and is not the first turn. These turns get none:
+A turn gets a cursor before it when it starts with a visible user message and is not the first turn. These turns get none:
 
 - the first turn of the session: nothing is before it. A session that is resumed without a replay counts as new until its first prompt or until a turn that Codex starts itself completes, so a prompt before either gets no cursor on v1 and v2, whatever the thread holds;
 - a steer: a user message inside a turn, or a prompt that joins a turn that already runs, starts no turn;
@@ -28,13 +28,28 @@ A turn gets a cursor when it starts with a visible user message and is not the f
   When a turn reports no entity (it was cancelled or failed before any output), the next prompt's cursor has the same `after <entity>` anchor, with a different `cursorId`: the client uses the latest.
 - Live, v2: when the user message is inserted, anchored `before` it.
 
+## The end of the session
+
+The end cursor `after:<turnId>` lies after the newest turn that ended. A fork at it contains every turn up to and including that turn, also when later turns ran or run.
+
+The adapter announces it, anchored `after` the last entity that the client holds:
+
+- when a prompt ends: before the `session/prompt` response on v1, and before the `idle` state on v2;
+- on v2, when a turn that Codex started itself ends, before its `idle` state;
+- at the end of a replay.
+
+It announces none when the client got no entity since the last end cursor, such as after a v1 turn without output: nothing places the new end. A `_session/read` gets none either.
+
 ## Fork at a cursor
 
-`session/fork` takes the `cursorId` of the standard request. The fork contains every turn before the cursor's turn.
+`session/fork` takes the `cursorId` of the standard request. The fork contains every turn before the turn of a `before:` cursor, and every turn up to and including the turn of an `after:` cursor.
 The request fails with `-32602` for:
 
 - a `cursorId` that is not a cursor of the session: an unknown id, an id that is no cursor, the cursor of the first turn, of a turn without a visible first user message, or of a turn that is still running (or follows one that is);
+- an end cursor of a turn that the session does not have or that is still running;
 - a `cursorId` together with a `jetbrains.air.fork` [fork point](air-extensions.md#session-fork-point);
 - a session id that names a native subagent's child session.
 
-Without a `cursorId`, the fork behaves as before.
+To copy the session through a particular position, send the cursor that advertises `fork` there. To copy through the last completed turn, use its end cursor. If you have no cursor for the position, omit `cursorId` or send `null`. Codex then chooses the latest history it can copy. The response gives the new session ID and its settings.
+
+The new session is ready for prompts immediately. To display the copied history and its cursors, call `session/load` on v1 or `session/resume` with `replayFrom: {"type":"start"}` on v2. An unknown source session returns `-32002`.

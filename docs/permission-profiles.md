@@ -14,14 +14,24 @@ When custom profiles exist, the config option groups entries under **Sandbox Mod
 
 ## Initial and restored modes
 
-New, loaded, resumed, and forked sessions select the active custom profile reported by Codex when that profile is available. Built-in or unavailable active profiles keep the adapter's default `agent` mode (Auto review).
+New sessions select the active custom profile reported by Codex when available. Otherwise they start in `agent` (Auto review), or the first of `workspace-write`, `read-only` and the remaining modes when managed requirements remove it.
 
-`INITIAL_AGENT_MODE` overrides the active profile. Set it to an available mode ID, including `permission-profile:<profile-id>`. An unavailable override falls back to the default mode.
+Loading, resuming or forking a session keeps the permissions Codex resolves for the thread. The picker shows the active custom profile or the corresponding built-in mode. A read-only sandbox stays `read-only`. Workspace access with a human reviewer is `workspace-write`, while automatic review is `agent`. Full access is `agent-full-access`. If the restored permissions cannot be represented by an available mode, setup fails with `-32600` rather than silently selecting a writable default.
+
+`INITIAL_AGENT_MODE` overrides the active profile when set to an available mode ID. Clients can explicitly select a different available mode in the setup request's `configOptions` or after opening the session.
+
+## Managed requirements
+
+Session setup and `session/options` also read `configRequirements/read`. Codex rejects every turn whose approval policy, approvals reviewer or sandbox mode the managed requirements (`requirements.toml`, MDM or the ChatGPT workspace) do not allow. So the adapter omits the built-in and custom modes that use a disallowed value of `allowedApprovalPolicies`, `allowedApprovalsReviewers` or `allowedSandboxModes`. For example, `allowed_approvals_reviewers = ["user"]` removes `agent` (Auto review), and sessions start in `workspace-write`. Selecting an omitted mode returns invalid params.
+
+Every mode stays offered when Codex reports no requirements, when the request fails, or when the requirements allow none of the modes. `allowedApprovalsReviewers` belongs to Codex's experimental schema, like the permission fields below.
 
 ## Applying permissions
 
-Subsequent prompts send the selected profile ID as `turn/start.permissions`, without a legacy `sandboxPolicy`. `runtimeWorkspaceRoots` includes the session's `cwd` and additional workspace directories.
+Resume and fork send `cwd` and additional directories as `runtimeWorkspaceRoots`, not as writable grants. Codex inherits the source thread's permissions unless the adapter has a local mode selection. In that case `thread/fork` receives the selected profile ID, approval policy and reviewer. If Codex substitutes another profile, the adapter releases the fork and returns `-32600`.
+
+Until a mode is explicitly selected, prompts on a restored thread leave its profile, sandbox and approvals untouched. This preserves restrictions that the picker cannot express. Selecting a custom profile sends its ID as `turn/start.permissions`, without a legacy `sandboxPolicy`.
 
 Custom modes take `approval_policy` and `approvals_reviewer` from the effective, cwd-aware `config/read` response. Absent or null values default to `on-request` and `user`. The previous turn's approval overrides do not change these defaults. The existing built-in ACP modes keep their own approval and sandbox settings.
 
-The permission fields on thread responses and `turn/start` belong to Codex's experimental schema. The adapter declares these extensions separately because `npm run generate-types` generates the stable schema.
+The profile and workspace-root fields belong to Codex's experimental schema. The adapter declares these extensions separately because `npm run generate-types` generates the stable schema.
