@@ -11,6 +11,7 @@ import type {CodexAcpClient, SessionMetadata} from "../../CodexAcpClient";
 import type {McpStartupResult} from "../../mcp/McpStartupTracker";
 import type {TurnStartResponse} from "../../app-server/v2";
 import type {McpServer} from "@agentclientprotocol/sdk/unstable";
+import {itemStarted} from "./v2-prompt-harness";
 
 const sessionId = "session-id";
 
@@ -50,6 +51,39 @@ describe("ACP session close", () => {
         await waitForMicrotasks();
 
         expect(fixture.getAcpConnectionEvents([])).toEqual([]);
+    });
+
+    it("keeps an independently opened child subscribed when its parent closes", async () => {
+        const {fixture, codexAcpAgent, codexAcpClient} = await createSession();
+        const childId = "independent-child";
+        fixture.sendServerNotification(itemStarted({type: "subAgentActivity", id: "activity", model: null,
+            reasoningEffort: null, agentThreadId: childId, agentPath: "/root/child", kind: "started"}));
+        await waitForMicrotasks();
+        let childEvents = 0;
+        await codexAcpClient.subscribeToSessionEvents(
+            childId, () => { childEvents++; }, {
+                handleCommandExecution: async () => ({decision: "cancel"}),
+                handleFileChange: async () => ({decision: "cancel"}),
+                handlePermissionsRequest: async () => ({permissions: {}, scope: "turn", strictAutoReview: false}),
+            }, {
+                handleElicitation: async () => ({action: "cancel", content: null, _meta: null}),
+                handleUserInput: async () => ({answers: {}}),
+            },
+            "standard", () => {}, async id => id,
+        );
+
+        fixture.clearCodexConnectionDump();
+        await codexAcpAgent.closeSession({sessionId});
+
+        const unsubscribed = fixture.getCodexConnectionEvents([])
+            .filter(event => event.eventType === "request" && event.method === "thread/unsubscribe")
+            .map(event => (event as any).params.threadId);
+        expect(unsubscribed).not.toContain(childId);
+        fixture.sendServerNotification({
+            method: "thread/name/updated", params: {threadId: childId, threadName: "still routed"},
+        });
+        await waitForMicrotasks();
+        expect(childEvents).toBe(1);
     });
 
     it("interrupts active turns before unsubscribing", async () => {
@@ -197,7 +231,7 @@ describe("ACP session close", () => {
         });
         vi.spyOn(codexAcpClient, "awaitMcpServerStartup").mockReturnValue(mcpStartup.promise);
         const unsubscribe = deferred<void>();
-        vi.spyOn(codexAcpClient, "closeSession").mockReturnValue(unsubscribe.promise);
+        const closeSessionSpy = vi.spyOn(codexAcpClient, "closeSession").mockReturnValue(unsubscribe.promise);
 
         const newSessionPromise = codexAcpAgent.newSession({cwd: "/test/cwd", mcpServers: [mcpServer]});
         await vi.waitFor(() => {
@@ -207,7 +241,7 @@ describe("ACP session close", () => {
 
         const closePromise = codexAcpAgent.closeSession({sessionId});
         await vi.waitFor(() => {
-            expect(codexAcpClient.closeSession).toHaveBeenCalledWith(sessionId);
+            expect(closeSessionSpy.mock.calls[0]?.[0]).toBe(sessionId);
         });
 
         mcpStartup.resolve({

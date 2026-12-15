@@ -27,15 +27,16 @@ type Subscription = {
     observeWorkEnd?: (event: ServerNotification) => void;
 };
 
-type SessionSubscription = {
+type SessionEntry = {
     current: Subscription;
     children: Set<string>;
     childParents: Map<string, string>;
+    releasedChildren: Set<string>;
 };
 
 /** Discovers child threads and keeps their output/interaction boundary negotiated. */
 export class CodexSubagentSubscriptions {
-    private readonly sessions = new Map<string, SessionSubscription>();
+    private readonly sessions = new Map<string, SessionEntry>();
 
     constructor(private readonly client: CodexAppServerClient) {}
 
@@ -46,9 +47,15 @@ export class CodexSubagentSubscriptions {
             return;
         }
 
-        const session = {current: subscription, children: new Set<string>(), childParents: new Map<string, string>()};
+        const session = {
+            current: subscription,
+            children: new Set<string>(),
+            childParents: new Map<string, string>(),
+            releasedChildren: new Set<string>(),
+        };
         this.sessions.set(subscription.rootSessionId, session);
         this.client.onServerNotification(subscription.rootSessionId, (event) => {
+            if (this.sessions.get(subscription.rootSessionId) !== session) return;
             // Register synchronously: app-server may emit child output directly
             // after the spawning collaboration item.
             this.discover(session, event);
@@ -58,11 +65,68 @@ export class CodexSubagentSubscriptions {
         this.registerInteractiveHandlers(session, subscription.rootSessionId);
     }
 
+    capture(rootSessionId: string): object | null {
+        return this.sessions.get(rootSessionId) ?? null;
+    }
+
+    isCurrent(rootSessionId: string, captured: object | null): boolean {
+        return (this.sessions.get(rootSessionId) ?? null) === captured;
+    }
+
+    commitChildRelease(rootSessionId: string, captured: object | null, childThreadId: string): boolean {
+        const session = this.sessions.get(rootSessionId);
+        if (!captured || session !== captured || !session.children.has(childThreadId)) return false;
+        session.releasedChildren.add(childThreadId);
+        return true;
+    }
+
+    clearCaptured(
+        rootSessionId: string,
+        captured: object | null,
+    ): boolean {
+        if (!this.isCurrent(rootSessionId, captured)) return false;
+        this.clear(rootSessionId);
+        return true;
+    }
+
     clear(rootSessionId: string): void {
-        for (const childSessionId of this.sessions.get(rootSessionId)?.children ?? []) {
-            this.client.clearThreadHandlers(childSessionId);
-        }
+        const session = this.sessions.get(rootSessionId);
+        const children = [...session?.children ?? []];
         this.sessions.delete(rootSessionId);
+        for (const childSessionId of children) {
+            const parent = [...this.sessions.entries()].find(([ownerRoot]) =>
+                this.verifiedChildThreadIds(ownerRoot).includes(childSessionId))?.[1];
+            if (this.sessions.has(childSessionId)) continue;
+            if (parent) this.registerChildHandlers(parent, childSessionId);
+            else this.client.clearThreadHandlers(childSessionId);
+        }
+        const parent = [...this.sessions.entries()].find(([ownerRoot]) =>
+            this.verifiedChildThreadIds(ownerRoot).includes(rootSessionId))?.[1];
+        if (parent) this.registerChildHandlers(parent, rootSessionId);
+        else this.client.clearThreadHandlers(rootSessionId);
+    }
+
+    hasOtherOwner(
+        threadId: string,
+        closingRootSessionId: string,
+        isRootOpenReserved: (sessionId: string) => boolean = () => false,
+    ): boolean {
+        if (threadId !== closingRootSessionId && this.sessions.has(threadId) && !isRootOpenReserved(threadId)) return true;
+        return [...this.sessions.entries()].some(([rootId, session]) =>
+            rootId !== closingRootSessionId && this.verifiedChildThreadIds(rootId).includes(threadId));
+    }
+
+    retainedThreadIds(
+        rootSessionId: string,
+        candidates: Iterable<string>,
+        additionalRetained: Iterable<string> = [],
+        isRootOpenReserved: (sessionId: string) => boolean = () => false,
+    ): Set<string> {
+        const retained = new Set(additionalRetained);
+        for (const threadId of candidates) {
+            if (this.hasOtherOwner(threadId, rootSessionId, isRootOpenReserved)) retained.add(threadId);
+        }
+        return retained;
     }
 
     /** Already on the notification lane; buffered events precede later live events. */
@@ -84,10 +148,12 @@ export class CodexSubagentSubscriptions {
     }
 
     async readChildThread(threadId: string): Promise<Thread | null> {
-        const session = [...this.sessions.values()].find(session => session.children.has(threadId));
+        const owners = [...this.sessions.values()].filter(session => session.children.has(threadId));
         const {thread} = await this.client.threadRead({threadId});
         if (!thread || thread.id !== threadId) return null;
-        if (session && this.sessions.get(session.current.rootSessionId) === session) this.rememberParent(session, thread);
+        for (const session of owners) {
+            if (this.sessions.get(session.current.rootSessionId) === session) this.rememberParent(session, thread);
+        }
         return thread;
     }
 
@@ -106,7 +172,8 @@ export class CodexSubagentSubscriptions {
             }
         } while (changed);
         owned.delete(rootSessionId);
-        return [...owned];
+        const released = this.sessions.get(rootSessionId)?.releasedChildren ?? new Set<string>();
+        return [...owned].filter(threadId => !released.has(threadId));
     }
 
     async restoreChild(rootSessionId: string, parentThreadId: string, thread: Thread): Promise<Thread | null> {
@@ -128,9 +195,13 @@ export class CodexSubagentSubscriptions {
         return null;
     }
 
-    private discover(session: SessionSubscription, event: ServerNotification): void {
+    private discover(session: SessionEntry, event: ServerNotification): void {
         if (event.method === "thread/started") {
             const {thread} = event.params;
+            if (session.releasedChildren.delete(thread.id) && session.children.has(thread.id)
+                && !this.hasOtherOwner(thread.id, session.current.rootSessionId)) {
+                this.registerChildHandlers(session, thread.id);
+            }
             if (session.current.subagentProtocol === "standard" && !session.children.has(thread.id) && thread.id !== session.current.rootSessionId) {
                 const spawn = threadSpawnSource(thread);
                 if (spawn && (spawn.parent_thread_id === session.current.rootSessionId || session.children.has(spawn.parent_thread_id))) {
@@ -153,93 +224,146 @@ export class CodexSubagentSubscriptions {
             if (childSessionId.trim() === "") continue;
             if (childSessionId === session.current.rootSessionId
                 || childSessionId === event.params.threadId
-                || session.children.has(childSessionId)) {
+                || session.children.has(childSessionId) && !session.releasedChildren.delete(childSessionId)) {
                 continue;
             }
-            this.attachChild(session, childSessionId);
+            if (session.children.has(childSessionId)) {
+                if (!this.hasOtherOwner(childSessionId, session.current.rootSessionId)) this.registerChildHandlers(session, childSessionId);
+            } else {
+                this.attachChild(session, childSessionId);
+            }
         }
     }
 
-    private attachChild(session: SessionSubscription, childSessionId: string): boolean {
-        if ([...this.sessions.values()].some(other => other !== session
-            && (other.current.rootSessionId === childSessionId || other.children.has(childSessionId)))) return false;
+    private attachChild(session: SessionEntry, childSessionId: string): boolean {
+        if (childSessionId === session.current.rootSessionId || session.children.has(childSessionId)) return false;
+        const hasExistingOwner = this.hasOtherOwner(childSessionId, session.current.rootSessionId);
         session.children.add(childSessionId);
+        for (const other of this.sessions.values()) {
+            if (other === session || !other.children.has(childSessionId)) continue;
+            this.copyVerifiedDescendants(other, session, childSessionId);
+        }
+        if (!hasExistingOwner) this.registerChildHandlers(session, childSessionId);
+        return true;
+    }
+
+    private registerChildHandlers(session: SessionEntry, childSessionId: string): void {
         this.client.onServerNotification(childSessionId, event => {
-            if ((event.params as {threadId?: unknown}).threadId !== childSessionId) return;
+            if (this.sessions.get(session.current.rootSessionId) !== session || !session.children.has(childSessionId)
+                || (event.params as {threadId?: unknown}).threadId !== childSessionId) return;
             this.discover(session, event);
             session.current.observeWorkEnd?.(event);
             if (session.current.subagentProtocol !== "hidden") session.current.dispatch(event);
             else session.current.enqueueInteraction(this.rootAttributed(event, session.current.rootSessionId));
         });
         this.registerInteractiveHandlers(session, childSessionId);
-        return true;
     }
 
-    private detachChild(session: SessionSubscription, childSessionId: string): void {
+    private detachChild(session: SessionEntry, childSessionId: string): void {
         if (this.sessions.get(session.current.rootSessionId) !== session || !session.children.delete(childSessionId)) return;
         session.childParents.delete(childSessionId);
         if (!this.sessions.has(childSessionId)) this.client.clearThreadHandlers(childSessionId);
     }
 
-    private rememberParent(session: SessionSubscription, thread: Thread): void {
+    private rememberParent(session: SessionEntry, thread: Thread): void {
         if (thread.status.type === "notLoaded" || thread.parentThreadId === null) session.childParents.delete(thread.id);
         else session.childParents.set(thread.id, thread.parentThreadId);
+        const rootThreadId = session.current.rootSessionId;
+        for (const owner of this.sessions.values()) {
+            if (owner === session || !owner.children.has(rootThreadId)) continue;
+            this.copyVerifiedDescendants(session, owner, rootThreadId);
+        }
     }
 
-    private registerInteractiveHandlers(session: SessionSubscription, targetSessionId: string): void {
+    private copyVerifiedDescendants(source: SessionEntry, target: SessionEntry, rootThreadId: string): void {
+        const reachable = new Set([rootThreadId]);
+        let changed: boolean;
+        do {
+            changed = false;
+            for (const [threadId, parentId] of source.childParents) {
+                if (!reachable.has(parentId) || target.children.has(threadId)) continue;
+                target.children.add(threadId);
+                target.childParents.set(threadId, parentId);
+                reachable.add(threadId);
+                changed = true;
+            }
+        } while (changed);
+    }
+
+    private registerInteractiveHandlers(session: SessionEntry, targetSessionId: string): void {
         this.client.onApprovalRequest(targetSessionId, {
             handleCommandExecution: async (params) => {
-                const current = session.current;
-                await current.waitForRootNotifications();
-                const sessionId = await this.interactionSessionId(current, targetSessionId);
+                await session.current.waitForRootNotifications();
+                const sessionId = await this.interactionSessionId(session, targetSessionId);
                 if (sessionId === null) return {decision: "cancel"};
-                const request = () => current.approvalHandler.handleCommandExecution({...params, threadId: sessionId});
+                const current = session.current;
+                const request = () => this.isCurrentRoute(session, targetSessionId)
+                    ? current.approvalHandler.handleCommandExecution({...params, threadId: sessionId})
+                    : Promise.resolve({decision: "cancel" as const});
                 return current.withUserAction ? current.withUserAction(sessionId, params.itemId, request, params.turnId) : request();
             },
             handleFileChange: async (params) => {
-                const current = session.current;
-                await current.waitForRootNotifications();
-                const sessionId = await this.interactionSessionId(current, targetSessionId);
+                await session.current.waitForRootNotifications();
+                const sessionId = await this.interactionSessionId(session, targetSessionId);
                 if (sessionId === null) return {decision: "cancel"};
-                const request = () => current.approvalHandler.handleFileChange({...params, threadId: sessionId});
+                const current = session.current;
+                const request = () => this.isCurrentRoute(session, targetSessionId)
+                    ? current.approvalHandler.handleFileChange({...params, threadId: sessionId})
+                    : Promise.resolve({decision: "cancel" as const});
                 return current.withUserAction ? current.withUserAction(sessionId, params.itemId, request, params.turnId) : request();
             },
             handlePermissionsRequest: async (params) => {
-                const current = session.current;
-                await current.waitForRootNotifications();
-                const sessionId = await this.interactionSessionId(current, targetSessionId);
+                await session.current.waitForRootNotifications();
+                const sessionId = await this.interactionSessionId(session, targetSessionId);
                 if (sessionId === null) return {permissions: {}, scope: "turn", strictAutoReview: false};
-                const request = () => current.approvalHandler.handlePermissionsRequest({...params, threadId: sessionId});
+                const current = session.current;
+                const request = () => this.isCurrentRoute(session, targetSessionId)
+                    ? current.approvalHandler.handlePermissionsRequest({...params, threadId: sessionId})
+                    : Promise.resolve({permissions: {}, scope: "turn" as const, strictAutoReview: false});
                 return current.withUserAction ? current.withUserAction(sessionId, params.itemId, request, params.turnId) : request();
             },
         });
         this.client.onElicitationRequest(targetSessionId, {
             handleElicitation: async (params) => {
-                const current = session.current;
-                await current.waitForRootNotifications();
-                const sessionId = await this.interactionSessionId(current, targetSessionId);
+                await session.current.waitForRootNotifications();
+                const sessionId = await this.interactionSessionId(session, targetSessionId);
                 if (sessionId === null) return {action: "cancel", content: null, _meta: null};
-                const request = () => current.elicitationHandler.handleElicitation({...params, threadId: sessionId});
+                const current = session.current;
+                const request = () => this.isCurrentRoute(session, targetSessionId)
+                    ? current.elicitationHandler.handleElicitation({...params, threadId: sessionId})
+                    : Promise.resolve({action: "cancel" as const, content: null, _meta: null});
                 return current.withUserAction ? current.withUserAction(sessionId, undefined, request, params.turnId) : request();
             },
             handleUserInput: async (params) => {
-                const current = session.current;
-                await current.waitForRootNotifications();
-                const sessionId = await this.interactionSessionId(current, targetSessionId);
+                await session.current.waitForRootNotifications();
+                const sessionId = await this.interactionSessionId(session, targetSessionId);
                 if (sessionId === null) return {answers: {}};
-                const request = () => current.elicitationHandler.handleUserInput({...params, threadId: sessionId});
+                const current = session.current;
+                const request = () => this.isCurrentRoute(session, targetSessionId)
+                    ? current.elicitationHandler.handleUserInput({...params, threadId: sessionId})
+                    : Promise.resolve({answers: {}});
                 return current.withUserAction ? current.withUserAction(sessionId, params.itemId, request, params.turnId) : request();
             },
         });
     }
 
     private async interactionSessionId(
-        subscription: Subscription,
+        session: SessionEntry,
         targetSessionId: string,
     ): Promise<string | null> {
+        if (!this.isCurrentRoute(session, targetSessionId)) return null;
+        const subscription = session.current;
         if (targetSessionId === subscription.rootSessionId) return targetSessionId;
         if (subscription.subagentProtocol === "hidden") return subscription.rootSessionId;
-        return await subscription.waitForChildSession(targetSessionId);
+        const childSessionId = await subscription.waitForChildSession(targetSessionId);
+        if (!this.isCurrentRoute(session, targetSessionId)) return null;
+        return childSessionId;
+    }
+
+    private isCurrentRoute(session: SessionEntry, targetSessionId: string): boolean {
+        if (this.sessions.get(session.current.rootSessionId) !== session) return false;
+        return targetSessionId === session.current.rootSessionId
+            || session.children.has(targetSessionId) && !session.releasedChildren.has(targetSessionId);
     }
 
     private rootAttributed(event: ServerNotification, rootSessionId: string): ServerNotification {
