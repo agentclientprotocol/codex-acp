@@ -54,9 +54,14 @@ export function clientSupportsCursors(capabilities?: ClientCapabilities | null):
     return typeof cursors === "object" && cursors !== null && !Array.isArray(cursors);
 }
 
-/** `update` with the `rewind` capability added: the cursor is also a position that `_session/rewind` accepts. */
+/** Clients opt in to `session/rewind` with `session.rewind`, on v1 and v2. A client without cursors has none to name. */
+export function clientSupportsRewind(capabilities?: ClientCapabilities | null): boolean {
+    return clientSupportsCursors(capabilities) && capabilities?.session?.rewind != null;
+}
+
+/** `update` with the `rewind` capability added: the cursor is also a position that `session/rewind` and `_session/rewind` accept. */
 export function withRewindCapability(update: CursorUpdate): CursorUpdate {
-    return {...update, capabilities: {...update.capabilities, rewind: {}} as NonNullable<CursorUpdate["capabilities"]>};
+    return {...update, capabilities: {...update.capabilities, rewind: {}}};
 }
 
 /** The cursor before the turn `turnId`, placed by `anchor`. */
@@ -136,6 +141,7 @@ export class LastReportedEntity {
             case "plan_update":
             case "prompt_suggestions_update":
             case "session_message":
+            case "session_rewound":
                 break;
         }
     }
@@ -162,18 +168,25 @@ export class LastReportedEntity {
      * The session is rewound to `cursorId`: the client drops the entities from there on, so the entity
      * recorded for the cursor is its last one (none for a cursor without a record: the next prompt then
      * gets no cursor). The records of the cursors at and after the cut go too.
+     *
+     * Returns the later cursors that the client still holds: the ones anchored after the same entity,
+     * which stays. A v1 turn that reported nothing leaves the cursor of the next turn there.
      */
-    rewind(sessionId: string, cursorId: string): void {
+    rewind(sessionId: string, cursorId: string): string[] {
         const records = this.beforeCursor.get(sessionId);
         const before = records?.get(cursorId);
         if (before) this.bySession.set(sessionId, before);
         else this.bySession.delete(sessionId);
-        if (!records?.has(cursorId)) return;
+        if (!records?.has(cursorId)) return [];
+        const kept: string[] = [];
         let cut = false;
-        for (const id of [...records.keys()]) {
+        for (const [id, entity] of [...records]) {
+            // `sending` stores a new object for each entity update, so the same object means no entity between.
+            if (cut && before !== undefined && entity === before) kept.push(id);
             cut ||= id === cursorId;
             if (cut) records.delete(id);
         }
+        return kept;
     }
 
     /** The client no longer holds the session's entities: it closed, or a replay rebuilds them. */

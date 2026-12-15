@@ -11,26 +11,9 @@ import {ApprovalOptionId} from "../../permissions/option-ids";
 import {removeDirectoryWithRetry, writeCodexHomeConfig} from "../acp-test-utils";
 import {
     answerPermissions, connectAndLogin, describeIntegration, expectNoUnscriptedModelRequests, INTEGRATION_MODEL_ID,
-    openSession, sendPrompt, spawnAgent, stopAll,
+    openSession, processStatus, sendPrompt, spawnAgent, stopAll,
 } from "./integration-fixture";
 import {execCommandResponse, startMockResponsesServer, textResponse} from "./mock-responses-server";
-
-function processStatus(pid: number): {running: boolean; state: string} {
-    try {
-        process.kill(pid, 0);
-        if (process.platform === "linux") {
-            const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-            const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0]!;
-            // kill(pid, 0) also succeeds for zombies, which have exited but are not reaped yet.
-            return {running: state !== "Z" && state !== "X", state};
-        }
-        return {running: true, state: "present"};
-    } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ESRCH" && code !== "ENOENT") throw error;
-        return {running: false, state: "gone"};
-    }
-}
 
 describeIntegration("integration: session close background cleanup", () => {
     it("stops a real Codex background process before close responds, without AIR async tasks", async () => {
