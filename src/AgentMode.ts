@@ -8,10 +8,47 @@ import type {
 } from "./app-server/v2";
 import type {ExperimentalThreadForkResponse, ExperimentalThreadResumeResponse} from "./CodexAppServerClient";
 import {RequestError, type SessionConfigOption, type SessionMode, type SessionModeState} from "@agentclientprotocol/sdk/unstable";
+import {z} from "zod";
 import {AIR_KIND_KEY, airOnlyMeta} from "./AirExtension";
 
 export const MODE_CONFIG_ID = "mode";
 const PERMISSION_PROFILE_MODE_PREFIX = "permission-profile:";
+export const PERMISSION_PROFILE_APPROVALS_ENV = "CODEX_ACP_PERMISSION_PROFILE_APPROVALS";
+
+// Strict, so a misspelled key fails instead of silently keeping the configured default.
+const permissionProfileApprovalsSchema = z.record(z.string(), z.strictObject({
+    approvalPolicy: z.union([
+        z.enum(["untrusted", "on-request", "never"]),
+        z.strictObject({
+            granular: z.strictObject({
+                sandbox_approval: z.boolean(),
+                rules: z.boolean(),
+                skill_approval: z.boolean(),
+                request_permissions: z.boolean(),
+                mcp_elicitations: z.boolean(),
+            }),
+        }),
+    ]).optional(),
+    approvalsReviewer: z.enum(["user", "auto_review", "guardian_subagent"]).optional(),
+}));
+
+/**
+ * Approval settings per permission profile id, from `CODEX_ACP_PERMISSION_PROFILE_APPROVALS`.
+ * Codex profiles carry no approval settings, and Codex takes them from each turn request.
+ */
+export function readPermissionProfileApprovals() {
+    const raw = process.env[PERMISSION_PROFILE_APPROVALS_ENV];
+    if (!raw) return new Map<string, z.infer<typeof permissionProfileApprovalsSchema>[string]>();
+    let json: unknown;
+    try {
+        json = JSON.parse(raw);
+    } catch {
+        throw new Error(`${PERMISSION_PROFILE_APPROVALS_ENV} must contain a JSON object`);
+    }
+    const parsed = permissionProfileApprovalsSchema.safeParse(json);
+    if (!parsed.success) throw new Error(`${PERMISSION_PROFILE_APPROVALS_ENV} is invalid: ${z.prettifyError(parsed.error)}`);
+    return new Map(Object.entries(parsed.data));
+}
 
 type AgentModeKind = "plan" | "auto_review" | "standard" | "full_access";
 
@@ -201,6 +238,7 @@ export class AgentMode {
         permissionProfileApprovalsReviewer: ApprovalsReviewer = "user",
         requirements: ModeRequirements | null = null,
     ): AgentMode[] {
+        const approvals = readPermissionProfileApprovals();
         const profileModes = permissionProfiles
             .filter(profile => profile.allowed && !profile.id.startsWith(":"))
             .map(profile => new AgentMode(
@@ -208,8 +246,8 @@ export class AgentMode {
                 profile.id,
                 profile.description ?? `Use the ${profile.id} Codex permission profile.`,
                 null,
-                permissionProfileApprovalPolicy,
-                permissionProfileApprovalsReviewer,
+                approvals.get(profile.id)?.approvalPolicy ?? permissionProfileApprovalPolicy,
+                approvals.get(profile.id)?.approvalsReviewer ?? permissionProfileApprovalsReviewer,
                 null,
                 null,
                 profile.id,

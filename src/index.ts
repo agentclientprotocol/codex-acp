@@ -15,6 +15,7 @@ import {prepareCodexStartupConfig} from "./CodexConfigOverride";
 import {createAcpAgentRouter} from "./AcpAgentRouter";
 import type {AcpClientConnection, AcpV2Connection} from "./ACPSessionConnection";
 import type {McpOverAcpToHttp} from "./McpServerConfig";
+import {readPermissionProfileApprovals} from "./AgentMode";
 
 if (process.argv.includes("--version")) {
     console.log(`${packageJson.name} ${packageJson.version}`);
@@ -48,6 +49,8 @@ function startAcpServer() {
     const modelProvider = process.env["MODEL_PROVIDER"];
     const config = configString ? JSON.parse(configString) : undefined;
     const {sessionConfig, appServerStartupArgs} = prepareCodexStartupConfig(config);
+    // Fail at startup, like a malformed CODEX_CONFIG, rather than on the first session.
+    readPermissionProfileApprovals();
     const parsedAuthRequest = authRequestString ? JSON.parse(authRequestString) : undefined;
     const defaultAuthRequest = parsedAuthRequest && isCodexAuthRequest(parsedAuthRequest) ? parsedAuthRequest : undefined;
 
