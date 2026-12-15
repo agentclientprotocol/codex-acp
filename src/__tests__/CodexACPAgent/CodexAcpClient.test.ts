@@ -456,12 +456,11 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         expect(logoutSpy).toHaveBeenCalledWith({});
     });
 
-    it('sets the session additional skill roots before thread start, without a skill reload', async () => {
+    it('gives thread start the skill roots of the additional directories, without a skill reload', async () => {
         const mockFixture = createCodexMockTestFixture();
         const codexAcpClient = mockFixture.getCodexAcpClient();
         const codexAppServerClient = mockFixture.getCodexAppServerClient();
 
-        const extraRootsSetSpy = vi.spyOn(codexAppServerClient, "skillsExtraRootsSet").mockResolvedValue(undefined);
         const listSkillsSpy = vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({ data: [] });
         const threadStartSpy = vi.spyOn(codexAppServerClient, "threadStart").mockResolvedValue({
             thread: { id: "thread-id" } as any,
@@ -505,10 +504,10 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             }
         });
 
-        expect(extraRootsSetSpy).toHaveBeenCalledWith({
-            extraRoots: ["/skills/one/.agents/skills", "/skills/two/.agents/skills"],
-        });
-        expect(extraRootsSetSpy.mock.invocationCallOrder[0]!).toBeLessThan(threadStartSpy.mock.invocationCallOrder[0]!);
+        expect(threadStartSpy.mock.calls[0]![0].selectedCapabilityRoots).toEqual([
+            {id: "additional-directory-0", location: {type: "environment", environmentId: "local", path: "/skills/one/.agents/skills"}},
+            {id: "additional-directory-1", location: {type: "environment", environmentId: "local", path: "/skills/two/.agents/skills"}},
+        ]);
         expect(listSkillsSpy).not.toHaveBeenCalled();
     });
 
@@ -575,7 +574,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         const codexAcpClient = mockFixture.getCodexAcpClient();
         const codexAppServerClient = mockFixture.getCodexAppServerClient();
 
-        const extraRootsSetSpy = vi.spyOn(codexAppServerClient, "skillsExtraRootsSet").mockResolvedValue(undefined);
         const listSkillsSpy = vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
         const threadStartSpy = vi.spyOn(codexAppServerClient, "threadStart").mockResolvedValue({
             thread: {id: "thread-id"} as any,
@@ -598,13 +596,12 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         });
 
         expect(session.additionalDirectories).toEqual(["/workspace/extra"]);
-        expect(extraRootsSetSpy).toHaveBeenCalledWith({
-            extraRoots: ["/workspace/extra/.agents/skills"],
-        });
-        expect(extraRootsSetSpy.mock.invocationCallOrder[0]!).toBeLessThan(threadStartSpy.mock.invocationCallOrder[0]!);
         expect(listSkillsSpy).not.toHaveBeenCalled();
 
         const threadStartRequest = threadStartSpy.mock.calls[0]![0];
+        expect(threadStartRequest.selectedCapabilityRoots).toEqual([
+            {id: "additional-directory-0", location: {type: "environment", environmentId: "local", path: "/workspace/extra/.agents/skills"}},
+        ]);
         expect(threadStartRequest.config?.["projects"]).toEqual({
             "/workspace": {trust_level: "trusted"},
             "/workspace/extra": {trust_level: "trusted"},
@@ -755,7 +752,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         const codexAcpClient = mockFixture.getCodexAcpClient();
         const codexAppServerClient = mockFixture.getCodexAppServerClient();
 
-        vi.spyOn(codexAppServerClient, "skillsExtraRootsSet").mockResolvedValue(undefined);
         vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
         const threadResumeSpy = vi.spyOn(codexAppServerClient, "threadResume").mockResolvedValue({
             thread: {id: "thread-id"} as any,
@@ -802,7 +798,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         const codexAcpClient = mockFixture.getCodexAcpClient();
         const codexAppServerClient = mockFixture.getCodexAppServerClient();
 
-        vi.spyOn(codexAppServerClient, "skillsExtraRootsSet").mockResolvedValue(undefined);
         vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
         const threadForkSpy = vi.spyOn(codexAppServerClient, "threadFork").mockResolvedValue({
             thread: {id: "fork-id"} as any,
@@ -847,7 +842,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         const codexAcpClient = mockFixture.getCodexAcpClient();
         const codexAppServerClient = mockFixture.getCodexAppServerClient();
 
-        vi.spyOn(codexAppServerClient, "skillsExtraRootsSet").mockResolvedValue(undefined);
         vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
         vi.spyOn(codexAppServerClient, "threadReadWithHistory").mockResolvedValue({
             thread: {
@@ -890,7 +884,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         const codexAcpClient = mockFixture.getCodexAcpClient();
         const codexAppServerClient = mockFixture.getCodexAppServerClient();
 
-        vi.spyOn(codexAppServerClient, "skillsExtraRootsSet").mockResolvedValue(undefined);
         vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
         vi.spyOn(codexAppServerClient, "threadRead").mockResolvedValue({
             thread: {id: "source-id", turns: []},
@@ -944,7 +937,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
 
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
         vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
-        vi.spyOn(codexAppServerClient, "skillsExtraRootsSet").mockResolvedValue(undefined);
         vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
         // Codex sends no thread/settings/updated on a resume. Only the response holds the mode.
         vi.spyOn(codexAppServerClient, "threadResume").mockImplementation(async ({threadId}) => ({
@@ -1000,7 +992,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         const codexAcpClient = mockFixture.getCodexAcpClient();
         const codexAppServerClient = mockFixture.getCodexAppServerClient();
 
-        vi.spyOn(codexAppServerClient, "skillsExtraRootsSet").mockResolvedValue(undefined);
         vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
         vi.spyOn(codexAppServerClient, "configRead").mockResolvedValue({
             config: {
@@ -1047,7 +1038,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             userId: null,
             requiresOpenaiAuth: true,
         });
-        vi.spyOn(codexAppServerClient, "skillsExtraRootsSet").mockResolvedValue(undefined);
         vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
         vi.spyOn(codexAppServerClient, "configRead").mockResolvedValue({
             config: {
@@ -1556,13 +1546,12 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             .toBe(true);
     });
 
-    it('applies ACP additional directories to turn skill discovery and sandbox policy', async () => {
+    it('applies ACP additional directories to the turn sandbox policy', async () => {
         const mockFixture = createCodexMockTestFixture();
         const codexAcpAgent = mockFixture.getCodexAcpAgent();
         const codexAppServerClient = mockFixture.getCodexAppServerClient();
 
-        const extraRootsSetSpy = vi.spyOn(codexAppServerClient, "skillsExtraRootsSet").mockResolvedValue(undefined);
-        const listSkillsSpy = vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
+        vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
         const turnStartSpy = vi.spyOn(codexAppServerClient, "turnStart").mockResolvedValue({
             turn: { id: "turn-id", items: [], status: "inProgress", error: null }
         } as any);
@@ -1583,10 +1572,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             prompt: [{ type: "text", text: "Hello" }],
         });
 
-        expect(extraRootsSetSpy).toHaveBeenCalledWith({
-            extraRoots: ["/workspace/extra/.agents/skills"],
-        });
-        expect(listSkillsSpy).not.toHaveBeenCalledWith(expect.objectContaining({forceReload: true}));
         expect(turnStartSpy.mock.calls[0]![0].sandboxPolicy).toMatchObject({
             type: "workspaceWrite",
             writableRoots: ["/workspace/extra"],
@@ -1605,7 +1590,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         }]);
         const permissionProfileMode = availableAgentModes.find(mode => mode.permissionProfileId === "team-default")!;
 
-        vi.spyOn(codexAppServerClient, "skillsExtraRootsSet").mockResolvedValue(undefined);
         vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
         const turnStartSpy = vi.spyOn(codexAppServerClient, "turnStart").mockResolvedValue({
             turn: {id: "turn-id", items: [], status: "inProgress", error: null}
@@ -2004,30 +1988,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         });
     });
 
-    it('returns cancelled when the ACP prompt request is cancelled during startup work', async () => {
-        // New skill roots make the prompt set them before the turn starts.
-        const { mockFixture, turnStartSpy } = setupPromptFixture({additionalDirectories: ["/workspace/extra"]});
-        const skillsRefresh = deferred<void>();
-        const listSkillsSpy = vi.spyOn(mockFixture.getCodexAppServerClient(), "skillsExtraRootsSet")
-            .mockReturnValue(skillsRefresh.promise);
-        const controller = new AbortController();
-
-        const promptPromise = mockFixture.getCodexAcpAgent().prompt({
-            sessionId: "session-id",
-            prompt: [{ type: "text", text: "long running prompt" }],
-        }, controller.signal);
-
-        await vi.waitFor(() => {
-            expect(listSkillsSpy).toHaveBeenCalled();
-        });
-
-        controller.abort();
-        await expect(promptPromise).resolves.toMatchObject({stopReason: "cancelled"});
-
-        skillsRefresh.resolve();
-        await flushAsyncWork();
-        expect(turnStartSpy).not.toHaveBeenCalled();
-    });
 
     it('should send attachments as prompt items', async () => {
         const mockFixture = createCodexMockTestFixture();
@@ -2130,9 +2090,8 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             additionalDirectories: ["/workspace/extra"],
         }));
 
-        expect(mockFixture.getCodexAcpClient().listSkills).toHaveBeenCalledWith({
-            cwds: ["/workspace", "/workspace/extra"],
-        });
+        // The list follows the skill roots of the thread, and this thread has none.
+        expect(mockFixture.getCodexAcpClient().listSkills).toHaveBeenCalledWith({cwds: ["/workspace"]});
 
         await expect(mockFixture.getAcpConnectionDump([])).toMatchFileSnapshot("data/available-commands-skills.json");
     });

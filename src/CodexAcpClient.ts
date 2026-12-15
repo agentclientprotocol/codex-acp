@@ -79,6 +79,7 @@ import {isRewindableThread} from "./SessionRewind";
 import {forkSession as runForkSession, type SessionForkDependencies} from "./SessionFork";
 import type {SessionMetadata, SessionMetadataWithThread, SessionOptionMetadata} from "./SessionMetadata";
 import {StoredSessionSettings} from "./StoredSessionSettings";
+import {onlySkillsInRoots, selectedCapabilityRoots, skillRootDirectory, skillRootsOf, ThreadSkillRoots} from "./SkillRoots";
 import {isArchivedRolloutPath} from "./SessionIndexMutations";
 import {runAccountLogin} from "./CodexAccountLogin";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
@@ -193,7 +194,7 @@ export class CodexAcpClient {
     private readonly sessionNotificationQueues = new Map<string, Promise<void>>();
     private readonly subagents: CodexSubagentSubscriptions;
     private readonly storedSessionSettings = new StoredSessionSettings();
-    private skillExtraRoots: string[] = [];
+    private readonly threadSkillRoots = new ThreadSkillRoots();
     private configPath: string | null = null;
     private initializing: Promise<void> | null = null;
     private verifiedMcpBridge?: McpOverAcpToHttp;
@@ -780,7 +781,6 @@ export class CodexAcpClient {
     ) {
         const instructions = await this.resolveSessionInstructions(request, previousInstructions);
         const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
-        await this.refreshSkills(request.cwd, additionalDirectories);
 
         const {config, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata} =
             await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
@@ -844,7 +844,6 @@ export class CodexAcpClient {
         const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
         return await runForkSession(request, additionalDirectories, {
             codexClient: this.codexClient,
-            refreshSkills: (cwd, directories) => this.refreshSkills(cwd, directories),
             createSessionConfig: (cwd, directories, mcpServers) =>
                 this.createSessionConfig(cwd, directories, mcpServers),
             getResumeModelProvider: () => this.getResumeModelProvider(),
@@ -1063,7 +1062,7 @@ export class CodexAcpClient {
         const instructions = await this.resolveSessionInstructions(request, undefined, true);
         const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
         const developerInstructions = instructions?.developerInstructions;
-        await this.refreshSkills(request.cwd, additionalDirectories);
+        const skillRoots = skillRootsOf(additionalDirectories);
 
         const {config, skippedMcpServers, defaultPermissionProfileId: _defaultPermissionProfileId, ...permissionProfileMetadata} =
             await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
@@ -1072,7 +1071,9 @@ export class CodexAcpClient {
             modelProvider: this.getModelProvider(),
             cwd: request.cwd,
             ...(developerInstructions !== undefined && {developerInstructions}),
+            ...(skillRoots.length > 0 && {selectedCapabilityRoots: selectedCapabilityRoots(skillRoots)}),
         });
+        this.threadSkillRoots.remember(response.thread.id, skillRoots);
 
         const codexModels = await this.fetchAvailableModels();
         if (codexModels.length === 0 && !this.isNarrowedByGateway()) {
@@ -1496,22 +1497,6 @@ export class CodexAcpClient {
         return (await this.getCurrentModelProvider()) ?? "openai";
     }
 
-    private async refreshSkills(
-        cwd: string,
-        additionalRoots: string[]
-    ): Promise<void> {
-        if (!cwd) {
-            return;
-        }
-
-        // Codex reads the skill files again for each turn by itself, so only a change of the roots needs a request.
-        const skillExtraRoots = additionalRoots.map(root => path.join(root, ".agents", "skills"));
-        if (!arraysEqual(this.skillExtraRoots, skillExtraRoots)) {
-            await this.codexClient.skillsExtraRootsSet({ extraRoots: skillExtraRoots });
-            this.skillExtraRoots = skillExtraRoots;
-        }
-    }
-
     /**
      * Resolves a ModelId using the provided ID and reasoning effort.
      * Falls back to model defaults if parameters are missing or unsupported.
@@ -1664,10 +1649,6 @@ export class CodexAcpClient {
     ): Promise<TurnCompletedNotification | null> {
         const input = buildPromptItems(request.prompt);
         const effort = modelId.effort as ReasoningEffort | null; //TODO remove unsafe conversion
-        await this.refreshSkills(cwd, additionalDirectories);
-        if (shouldCancel?.() || stopSignal?.aborted) {
-            return null;
-        }
         return await this.runPromptTurn({
             threadId: request.sessionId,
             input: input,
@@ -1729,6 +1710,29 @@ export class CodexAcpClient {
 
     async listSkills(params?: SkillsListParams): Promise<SkillsListResponse> {
         return withoutUnsupportedSkills(await this.codexClient.listSkills(params ?? {}));
+    }
+
+    /** The skills the turns of a session get: those Codex finds for its cwd, and those in its skill roots. */
+    listSessionSkills(session: {sessionId: string; cwd: string; rolloutPath: string | null}): Promise<SkillsListResponse> {
+        const known = this.threadSkillRoots.known(session.sessionId);
+        // A thread without a rollout has no saved roots.
+        if (known || !session.rolloutPath) return this.listSkillsWithRoots(session.cwd, known ?? []);
+        return this.threadSkillRoots.readSaved(session.sessionId, session.rolloutPath)
+            .then(roots => this.listSkillsWithRoots(session.cwd, roots));
+    }
+
+    private listSkillsWithRoots(cwd: string, roots: string[]): Promise<SkillsListResponse> {
+        const own = this.listSkills({cwds: [cwd]});
+        const directories = roots.flatMap(root => skillRootDirectory(root) ?? []);
+        // Not async: without roots, the commands wait for nothing but this one request.
+        if (directories.length === 0) return own;
+        return this.withSkillsInRoots(own, directories, roots);
+    }
+
+    private async withSkillsInRoots(own: Promise<SkillsListResponse>, directories: string[], roots: string[]): Promise<SkillsListResponse> {
+        // `skills/list` takes no thread, so it lists the directories of the roots, and only their roots' skills stay.
+        const [cwdSkills, directorySkills] = await Promise.all([own, this.listSkills({cwds: directories})]);
+        return {data: [...cwdSkills.data, ...await onlySkillsInRoots(directorySkills.data, roots)]};
     }
 
     private async awaitNextAccountUpdated(): Promise<AccountUpdatedNotification> {
@@ -2159,13 +2163,6 @@ function addAdditionalDirectoriesToSandboxPolicy(
 
 function uniqueStrings(values: string[]): string[] {
     return Array.from(new Set(values));
-}
-
-function arraysEqual(left: string[], right: string[]): boolean {
-    if (left.length !== right.length) {
-        return false;
-    }
-    return left.every((value, index) => value === right[index]);
 }
 
 function isJsonObject(value: JsonValue | undefined): value is JsonObject {

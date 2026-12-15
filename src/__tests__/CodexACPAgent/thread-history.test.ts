@@ -95,7 +95,6 @@ describe("paginated thread history", () => {
         const appServer = fixture.getCodexAppServerClient();
         const client = fixture.getCodexAcpClient();
         const stored = ["first", "second", "new-after-resume"].map(messageTurn);
-        vi.spyOn(appServer, "skillsExtraRootsSet").mockResolvedValue(undefined);
         vi.spyOn(appServer, "listSkills").mockResolvedValue({data: []});
         vi.spyOn(appServer, "listModels").mockResolvedValue({data: [createTestModel({id: "gpt-5"})], nextCursor: null});
         vi.spyOn(appServer, "threadResume").mockResolvedValue({
