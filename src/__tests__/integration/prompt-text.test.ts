@@ -3,7 +3,7 @@ import {afterEach, beforeEach, expect, it} from "vitest";
 import {globSync} from "node:fs";
 import {mkdir, rename, writeFile} from "node:fs/promises";
 import path from "node:path";
-import type {SpawnedAgentFixture} from "../CodexACPAgent/e2e/spawned-agent-fixture";
+import {DEFAULT_TEST_MODEL_ID, type SpawnedAgentFixture} from "../CodexACPAgent/e2e/spawned-agent-fixture";
 import {
     agentText,
     connectAndLogin,
@@ -56,35 +56,33 @@ describeIntegration("integration: text reply", () => {
         await stopAll(agent, mock);
     });
 
-    /** The model's request carries the prompt and is sent to the integration model. */
-    function expectPromptSentToModel(text: string): void {
-        expect(mock.promptRequests).toHaveLength(1);
-        expect(mock.promptRequests[0]).toMatchObject({
-            model: INTEGRATION_MODEL_ID.model,
-            reasoning: {effort: INTEGRATION_MODEL_ID.effort},
-        });
-        expect(JSON.stringify(mock.promptRequests[0])).toContain(text);
-    }
-
-    it("runs the first turn with the selected settings and previews the session after closing it", async () => {
-        // Script the model: its only reply is text in 3 chunks.
+    it("keeps the selected model and effort after a restart with different workspace defaults", async () => {
         mock.enqueue(textResponse("integ", "ration", "-ok"));
-
-        // Send the prompt and wait for the turn to end.
         const response = await sendPrompt(agent, sessionId, "say integration-ok");
 
-        // Check what the client received and what Codex sent to the model.
         expect(response.stopReason).toBe("end_turn");
         expect(agentText(agent, sessionId)).toBe("integration-ok");
-        expectPromptSentToModel("say integration-ok");
-        expectNoUnscriptedModelRequests(mock);
+        expect(JSON.stringify(mock.promptRequests[0])).toContain("say integration-ok");
 
         await agent.connection.request("session/close", {sessionId});
         const cwd = agent.workspaceDir;
+        await writeFile(path.join(cwd, ".codex", "config.toml"),
+            `model = "${DEFAULT_TEST_MODEL_ID.model}"\nmodel_reasoning_effort = "high"\nservice_tier = "fast"\n`);
+        agent = await agent.restart();
+        await connectAndLogin(agent, mock.baseUrl);
         const preview = await agent.connection.request("session/options", {cwd, sessionId});
         const resumed = await agent.connection.request("session/resume", {cwd, sessionId, mcpServers: []});
-        expect(preview.configOptions).toContainEqual(expect.objectContaining({id: "collaboration_mode", currentValue: "plan"}));
+        expect(preview.configOptions).toEqual(expect.arrayContaining([
+            expect.objectContaining({id: "collaboration_mode", currentValue: "plan"}),
+            expect.objectContaining({id: "model", currentValue: INTEGRATION_MODEL_ID.model}),
+            expect.objectContaining({id: "reasoning_effort", currentValue: INTEGRATION_MODEL_ID.effort}),
+        ]));
         expect(preview.configOptions).toEqual(resumed.configOptions);
+        mock.enqueue(textResponse("OK"));
+        await sendPrompt(agent, sessionId, "Reply OK");
+        const selected = {model: INTEGRATION_MODEL_ID.model, reasoning: {effort: INTEGRATION_MODEL_ID.effort}};
+        expect(mock.promptRequests).toMatchObject([selected, selected]);
+        expectNoUnscriptedModelRequests(mock);
     });
 
     it("rejects a provider failure over ACP v1 and accepts the next successful reply", async () => {
@@ -121,8 +119,9 @@ describeIntegration("integration: text reply", () => {
         const backup = path.join(agent.codexHome, "saved-rollout");
         await rename(rollout, backup);
         try {
-            // Codex can still identify this session from its index.
-            expect((await preview()).configOptions).toEqual(workspace.configOptions);
+            // The index still has the model and effort. Only the rollout has the collaboration mode.
+            expect((await preview()).configOptions).toEqual(workspace.configOptions?.map(option =>
+                option.id === "reasoning_effort" ? {...option, currentValue: INTEGRATION_MODEL_ID.effort} : option));
             await writeFile(rollout, "invalid session metadata\n", {flag: "wx"});
             await expect(preview()).rejects.toMatchObject({code: -32603});
         } finally {

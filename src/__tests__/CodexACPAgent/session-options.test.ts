@@ -74,29 +74,51 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         return h.turnStartParams.at(-1)!;
     }
 
-    it("keeps a cold read-only thread read-only from preview through the first turn", async () => {
-        await connect();
+    it.each([{model: "default"}, {model_reasoning_effort: "medium"}])(
+        "respects an explicit CODEX_CONFIG override %j on a cold resume", async codexConfig => {
+            await connect({codexConfig});
+            h.setCodexResponse("thread/read", async () => ({thread: {
+                ...createThread(), model: "advanced", reasoningEffort: "high", status: {type: "notLoaded"},
+            }}));
+            const resume = vi.fn().mockResolvedValue({...codexResponse("thread/resume") as object, model: "default"});
+            h.setCodexResponse("thread/resume", resume);
+            const preview = await h.request("session/options", {cwd, sessionId});
+            const restored = await h.request("session/resume", {cwd, sessionId, mcpServers: []});
+            expect(resume.mock.calls[0]![0].config).toMatchObject(codexConfig);
+            expect(preview.configOptions).toEqual(restored.configOptions);
+        },
+    );
+
+    it("keeps the saved model, effort and read-only mode from cold preview through the first turn", async () => {
+        await connect({codexConfig: {model_provider: "company"}});
         const dir = await mkdtemp(join(tmpdir(), "stored-mode-"));
         onTestFinished(() => rm(dir, {recursive: true, force: true}));
         const path = join(dir, "rollout.jsonl");
         await writeFile(path, JSON.stringify({type: "turn_context", payload: {
             permission_profile: {type: "managed", file_system: {type: "restricted", entries: [{access: "read"}]}},
         }}));
-        const thread = {...createThread(), path, status: {type: "notLoaded"}};
+        const saved = {modelProvider: "company", model: "advanced", reasoningEffort: "high"};
+        const thread = {...createThread(), ...saved, path, status: {type: "notLoaded"}};
+        h.setCodexResponse("config/read", async () => ({config: {model_provider: "company", model: "default", model_reasoning_effort: "medium"}}));
         h.setCodexResponse("thread/read", async () => ({thread}));
-        const resume = vi.fn().mockResolvedValue({...readOnly, thread});
+        const resume = vi.fn().mockResolvedValue({...readOnly, ...saved, thread});
         h.setCodexResponse("thread/resume", resume);
         const params = {cwd, sessionId, additionalDirectories: ["/extra"]};
         const preview = await h.request("session/options", params);
         const restored = await h.request(version === 1 ? "session/load" : "session/resume", {...params, mcpServers: []});
         for (const result of [preview, restored]) {
+            expect(result.configOptions).toContainEqual(expect.objectContaining({[idKey]: "model", currentValue: saved.model}));
+            expect(result.configOptions).toContainEqual(expect.objectContaining({[idKey]: "reasoning_effort", currentValue: saved.reasoningEffort}));
             expect(result.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: "read-only"}));
             if (version === 1) expect(result.modes.currentModeId).toBe("read-only");
         }
         const [request] = resume.mock.calls[0]!;
         expect(request).toMatchObject({runtimeWorkspaceRoots: [cwd, "/extra"]});
+        expect(request).not.toHaveProperty("modelProvider");
+        expect(request.config).not.toHaveProperty("model_provider");
         expect(request).not.toHaveProperty("config.sandbox_workspace_write");
         const turn = await prompt(sessionId);
+        expect(turn).toMatchObject({model: saved.model, effort: saved.reasoningEffort});
         for (const key of ["sandboxPolicy", "permissions", "approvalsReviewer", "approvalPolicy"]) {
             expect(turn).not.toHaveProperty(key);
         }
@@ -302,9 +324,9 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
             expect.objectContaining({[idKey]: "fast-mode", type: "boolean", currentValue: true}),
             expect.objectContaining({[idKey]: "mode", currentValue: "permission-profile:dev"}),
         ]));
-        // A cold resume supplies an explicit provider, so the workspace model and effort win.
+        // A thread from another provider cannot supply this workspace's model and effort.
         h.setCodexResponse("thread/read", async () => ({thread: {
-            ...createThread(), model: "default", reasoningEffort: "medium", status: {type: "notLoaded"},
+            ...createThread(), modelProvider: "other", model: "default", reasoningEffort: "medium", status: {type: "notLoaded"},
         }}));
         expect(await h.request("session/options", {cwd: project, sessionId})).toEqual(response);
         h.setCodexResponse("config/read", async () => ({config: {...config, features: {fast_mode: false}}}));

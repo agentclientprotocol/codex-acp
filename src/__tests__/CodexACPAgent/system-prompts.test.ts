@@ -76,6 +76,7 @@ describe.each([1, 2] as const)("client system prompts over ACP v%s", (version) =
         await client.request("session/resume", {sessionId, cwd, mcpServers: [], systemPrompt: prompt("New")});
         expect(calls.map(call => call.method)).toEqual(["thread/read", "thread/unsubscribe", "thread/resume"]);
         expect(calls.at(-1)?.params.developerInstructions).toBe("AIR instructions\n\nNew");
+        expect(calls.at(-1)?.params).not.toHaveProperty("modelProvider");
         expect(client.agent.getSessionState(sessionId).instructions?.text).toBe("New");
         if (version === 2) expect(stateUpdates(client.transcript).at(-1)).toEqual({state: "idle"});
         expect(client.turnInterruptCalls()).toEqual([]);
@@ -135,6 +136,15 @@ describe.each([1, 2] as const)("client system prompts over ACP v%s", (version) =
             .rejects.toMatchObject({code: -32602});
         expect(calls).toEqual([]);
         expect(client.turnInterruptCalls()).toEqual([]);
+    });
+
+    it("keeps the session attached if Codex cannot check its status for an instruction change", async () => {
+        const {calls} = await connect();
+        client.setCodexResponse("thread/read", async () => { throw new Error("Thread metadata unavailable"); });
+        await expect(client.request("session/resume", {sessionId, cwd, mcpServers: [], systemPrompt: prompt("New")}))
+            .rejects.toMatchObject({code: -32603});
+        expect(calls).toEqual([]);
+        expect(client.agent.getSessionState(sessionId).instructions).toBeUndefined();
     });
 
     it("rejects changes to an unmaterialized session without detaching it", async () => {

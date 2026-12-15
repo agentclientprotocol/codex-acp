@@ -10,8 +10,12 @@ A new session gets the provider that the adapter routes to at that moment:
 
 ## Resume and load
 
-`session/resume` and `session/load` (v1), and `session/resume` (v2), ask Codex to continue the thread on the current
-provider. When Codex refuses, the request fails with `-32600` and installs no session. `data` holds:
+`session/resume` and `session/load` (v1), and `session/resume` (v2), continue the thread on the current provider.
+When the saved provider matches, Codex can restore the thread's [model and reasoning effort](session-options.md#preview-a-session).
+If the adapter cannot read the saved provider, it explicitly requests the current provider. In that case Codex
+can use the workspace defaults for the model and effort.
+
+When Codex refuses the provider, the request fails with `-32600` and installs no session. `data` holds:
 
 | Field | Value |
 |---|---|

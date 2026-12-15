@@ -7,7 +7,7 @@ import {AcpV2Connection} from '../../ACPSessionConnection';
 import {CodexAcpServer, type SessionFailure} from '../../CodexAcpServer';
 import {CodexAcpClient} from '../../CodexAcpClient';
 import {CodexAppServerClient} from '../../CodexAppServerClient';
-import type {PermissionProfileSummary, SkillsListParams, SkillsListResponse, Thread} from '../../app-server/v2';
+import type {PermissionProfileSummary, SkillsListParams, SkillsListResponse, Thread, ThreadReadParams} from '../../app-server/v2';
 import {MODE_CONFIG_ID} from '../../AgentMode';
 import {FAST_MODE_CONFIG_ID} from '../../FastModeConfig';
 import {createTestModel} from '../acp-test-utils';
@@ -113,7 +113,7 @@ async function connectV2Client(options?: {
     listSkills?: (params: SkillsListParams) => Promise<SkillsListResponse>;
     air?: boolean;
     thread?: Partial<Thread>;
-    beforeThreadRead?: () => Promise<void>;
+    beforeHistoryRead?: () => Promise<void>;
     beforeSettingsUpdate?: () => Promise<void>;
     permissionProfiles?: PermissionProfileSummary[];
     activePermissionProfileId?: string;
@@ -133,7 +133,7 @@ async function connectV2Client(options?: {
         if (method === "skills/list" && options?.listSkills) {
             return options.listSkills(params as SkillsListParams);
         }
-        if (method === "thread/read") await options?.beforeThreadRead?.();
+        if (method === "thread/read" && (params as ThreadReadParams).includeTurns) await options?.beforeHistoryRead?.();
         if (method === "thread/settings/update") await options?.beforeSettingsUpdate?.();
         if (method === "permissionProfile/list") {
             return {data: options?.permissionProfiles ?? [], nextCursor: null};
@@ -749,7 +749,7 @@ describe('Session lifecycle over ACP v2', () => {
         const {connection, updates, emit} = await connectV2Client({
             replayTurns,
             thread: {name: "Before replay"},
-            beforeThreadRead: async () => { readStarted(); await readGate; },
+            beforeHistoryRead: async () => { readStarted(); await readGate; },
         });
         closeClient = () => connection.close();
 
