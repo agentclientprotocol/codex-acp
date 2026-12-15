@@ -13,6 +13,7 @@ stubGatewayModelListing(["gpt-5"]);
 const REWIND = "_session/rewind";
 const airCapabilities = (capabilities: string[]) => ({_meta: {jetbrains: {air: {version: 1, capabilities}}}});
 const rewindClient = {session: {cursors: {}}, ...airCapabilities(["sessionRewind"])};
+const mcpServers = [{name: "tools", type: "http", url: "http://127.0.0.1:1/mcp", headers: []}];
 
 function turn(id: string, status: TurnStatus, items: ThreadItem[]): Turn {
     return {...createTurn(status, id), itemsView: "summary", items};
@@ -150,14 +151,19 @@ describe("_session/rewind", () => {
             expect(revertParams).toEqual([]);
         });
 
-        it("while a system prompt update is pending", async () => {
+        it.each([
+            {systemPrompt: {mode: "append", content: [{type: "text", text: "New"}]}},
+            {mcpServers},
+        ])("while a session reload is pending for %j", async options => {
             await connect();
-            const updating = (client.agent as unknown as {instructionUpdates: Set<string>}).instructionUpdates;
-            updating.add(sessionId);
+            let result;
+            client.setCodexResponse("thread/read", async () => {
+                result = await rewind("before:turn-2");
+                return {thread: {...createThread(), status: {type: "notLoaded"}}};
+            });
+            await client.request("session/resume", {sessionId, cwd: "/workspace", ...options});
 
-            await expect(rewind("before:turn-2")).resolves.toEqual({rewound: false, reason: "busy"});
-
-            updating.delete(sessionId);
+            expect(result).toEqual({rewound: false, reason: "busy"});
             expect(revertParams).toEqual([]);
         });
 
@@ -204,11 +210,13 @@ describe("_session/rewind", () => {
             expect(revertParams).toEqual([]);
         });
 
-        it("while a native subagent runs", async () => {
+        it("while a native subagent runs, also blocking an MCP reload", async () => {
             await connect();
-            vi.spyOn((client.agent as unknown as {sessions: Map<string, {subagents: {hasOutstanding(): boolean}}>}).sessions.get(sessionId)!.subagents, "hasOutstanding").mockReturnValue(true);
+            vi.spyOn(client.agent.getSessionState(sessionId).subagents, "hasOutstanding").mockReturnValue(true);
 
             await expect(rewind("before:turn-2")).resolves.toEqual({rewound: false, reason: "backgroundWork"});
+            await expect(client.request("session/resume", {sessionId, cwd: "/workspace", mcpServers}))
+                .rejects.toMatchObject({code: -32602});
 
             expect(revertParams).toEqual([]);
         });
@@ -761,6 +769,18 @@ describe.each([1, 2] as const)("session/rewind, ACP v%s", version => {
 
     const rewind = (cursorId: string) => client.request("session/rewind", {sessionId, cursorId});
     const rewound = {sessionUpdate: "session_rewound", cursorId: "before:turn-2"};
+
+    it("refuses a rewind while resume refreshes the MCP servers", async () => {
+        await connect();
+        const read = vi.fn(async () => {
+            await expect(rewind("before:turn-2")).rejects.toMatchObject({code: -32600});
+            return {thread: {...createThread(), status: {type: "notLoaded"}}};
+        });
+        client.setCodexResponse("thread/read", read);
+        await client.request("session/resume", {sessionId, cwd: "/workspace", mcpServers});
+        expect(read).toHaveBeenCalled();
+        expect(revertedBefore).toEqual([]);
+    });
 
     it("cuts before the cursor's turn and sends session_rewound before the response, with no update from the reload of the thread", async () => {
         await connect();

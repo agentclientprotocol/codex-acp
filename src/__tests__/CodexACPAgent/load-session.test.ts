@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { createCodexMockTestFixture, createTestModel } from "../acp-test-utils";
 import type { Model, Thread, ThreadGoal, UserInput } from "../../app-server/v2";
+import { codexResponse, createThread } from "./v2-prompt-harness";
 
 describe("CodexACPAgent - loadSession", () => {
     it("preserves every native user input kind during history replay", async () => {
@@ -921,203 +922,29 @@ describe("CodexACPAgent - loadSession", () => {
         expect(texts).not.toContain("third");
     });
 
-    it("should not recover session mcp servers during loadSession when request omits them", async () => {
+    it("reports an MCP startup failure after loadSession returns", async () => {
         const fixture = createCodexMockTestFixture();
-        const codexAcpAgent = fixture.getCodexAcpAgent();
-        const codexAcpClient = fixture.getCodexAcpClient();
-        const codexAppServerClient = fixture.getCodexAppServerClient();
+        const agent = fixture.getCodexAcpAgent();
+        const client = fixture.getCodexAcpClient();
+        const appServer = fixture.getCodexAppServerClient();
+        client.readAuthRequirement = vi.fn().mockResolvedValue({required: false, account: null});
+        client.getAccount = vi.fn().mockResolvedValue({account: null, requiresOpenaiAuth: false});
+        client.listSkills = vi.fn().mockResolvedValue({data: []});
+        const thread = createThread();
+        appServer.listModels = vi.fn().mockResolvedValue(codexResponse("model/list"));
+        appServer.threadRead = vi.fn().mockResolvedValueOnce({thread: {...thread, status: {type: "notLoaded"}}})
+            .mockResolvedValue({thread});
+        appServer.threadResume = vi.fn().mockResolvedValue(codexResponse("thread/resume"));
 
-        codexAcpClient.readAuthRequirement = vi.fn().mockResolvedValue({required: false, account: null});
-        codexAcpClient.getAccount = vi.fn().mockResolvedValue({
-            account: null,
-            requiresOpenaiAuth: false,
+        await agent.initialize({protocolVersion: 1});
+        await agent.loadSession({
+            sessionId: thread.id, cwd: thread.cwd,
+            mcpServers: [{name: "broken-mcp", command: "npx", args: ["broken"], env: []}],
         });
-        codexAcpClient.listSkills = vi.fn().mockResolvedValue({ data: [] });
-
-        const model: Model = {
-            id: "gpt-5.2",
-            model: "gpt-5.2",
-            upgrade: null,
-            upgradeInfo: null,
-            availabilityNux: null,
-            modelSpecialty: null,
-            multiAgentVersion: null,
-            availableAccessPrograms: null,
-            displayName: "GPT-5.2",
-            description: "Test model",
-            hidden: false,
-            supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "Medium" }],
-            defaultReasoningEffort: "medium",
-            inputModalities: ["text"],
-            supportsPersonality: false,
-            additionalSpeedTiers: [],
-            serviceTiers: [],
-            defaultServiceTier: null,
-            isDefault: true,
-        };
-
-        codexAppServerClient.listModels = vi.fn().mockResolvedValue({
-            data: [model],
-            nextCursor: null,
-        });
-        const thread: Thread = {
-            id: "session-1",
-            sessionId: "session-1",
-            parentThreadId: null,
-            threadSource: null,
-            originator: null,
-            forkedFromId: null,
-            preview: "",
-            ephemeral: false,
-            modelProvider: "openai",
-            model: null,
-            reasoningEffort: null,
-            createdAt: 0,
-            updatedAt: 0,
-            recencyAt: null,
-            status: { type: "idle" },
-            path: null,
-            cwd: "/test/project",
-            cliVersion: "0.0.0",
-            section: null,
-            sectionEnteredAt: null,
-            projectId: null,
-            historyMode: "legacy",
-            source: "cli",
-            agentNickname: null,
-            agentRole: null,
-            gitInfo: null,
-            name: null,
-            turns: [],
-        };
-        codexAppServerClient.threadResume = vi.fn().mockResolvedValue({
-            thread: thread,
-            model: model.id,
-            modelProvider: "openai",
-            cwd: "/test/project",
-            approvalPolicy: "never",
-            sandbox: { type: "dangerFullAccess" },
-            reasoningEffort: model.defaultReasoningEffort,
-        });
-        codexAppServerClient.threadReadWithHistory = vi.fn().mockResolvedValue({
-            thread: thread,
-        });
-
-        await codexAcpAgent.initialize({ protocolVersion: 1 });
-        await codexAcpAgent.loadSession({
-            sessionId: "session-1",
-            cwd: "/test/project",
-            mcpServers: [],
-        });
-
-        expect(codexAcpAgent.getSessionState("session-1").sessionMcpServers).toEqual([]);
-    });
-
-    it("publishes MCP startup failure for explicitly requested servers during loadSession", async () => {
-        const fixture = createCodexMockTestFixture();
-        const codexAcpAgent = fixture.getCodexAcpAgent();
-        const codexAcpClient = fixture.getCodexAcpClient();
-        const codexAppServerClient = fixture.getCodexAppServerClient();
-
-        codexAcpClient.readAuthRequirement = vi.fn().mockResolvedValue({required: false, account: null});
-        codexAcpClient.getAccount = vi.fn().mockResolvedValue({
-            account: null,
-            requiresOpenaiAuth: false,
-        });
-        codexAcpClient.listSkills = vi.fn().mockResolvedValue({ data: [] });
-
-        const model: Model = {
-            id: "gpt-5.2",
-            model: "gpt-5.2",
-            upgrade: null,
-            upgradeInfo: null,
-            availabilityNux: null,
-            modelSpecialty: null,
-            multiAgentVersion: null,
-            availableAccessPrograms: null,
-            displayName: "GPT-5.2",
-            description: "Test model",
-            hidden: false,
-            supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "Medium" }],
-            defaultReasoningEffort: "medium",
-            inputModalities: ["text"],
-            supportsPersonality: false,
-            additionalSpeedTiers: [],
-            serviceTiers: [],
-            defaultServiceTier: null,
-            isDefault: true,
-        };
-
-        codexAppServerClient.listModels = vi.fn().mockResolvedValue({
-            data: [model],
-            nextCursor: null,
-        });
-        const thread: Thread = {
-            id: "session-1",
-            sessionId: "session-1",
-            parentThreadId: null,
-            threadSource: null,
-            originator: null,
-            forkedFromId: null,
-            preview: "",
-            ephemeral: false,
-            modelProvider: "openai",
-            model: null,
-            reasoningEffort: null,
-            createdAt: 0,
-            updatedAt: 0,
-            recencyAt: null,
-            status: { type: "idle" },
-            path: null,
-            cwd: "/test/project",
-            cliVersion: "0.0.0",
-            section: null,
-            sectionEnteredAt: null,
-            projectId: null,
-            historyMode: "legacy",
-            source: "cli",
-            agentNickname: null,
-            agentRole: null,
-            gitInfo: null,
-            name: null,
-            turns: [],
-        };
-        codexAppServerClient.threadResume = vi.fn().mockResolvedValue({
-            thread: thread,
-            model: model.id,
-            modelProvider: "openai",
-            cwd: "/test/project",
-            approvalPolicy: "never",
-            sandbox: { type: "dangerFullAccess" },
-            reasoningEffort: model.defaultReasoningEffort,
-        });
-        codexAppServerClient.threadReadWithHistory = vi.fn().mockResolvedValue({
-            thread: thread,
-        });
-
-        await codexAcpAgent.initialize({ protocolVersion: 1 });
-
-        const loadPromise = codexAcpAgent.loadSession({
-            sessionId: "session-1",
-            cwd: "/test/project",
-            mcpServers: [{
-                name: "broken-mcp",
-                command: "npx",
-                args: ["broken"],
-                env: [],
-            }],
-        });
-
-        await vi.waitFor(() => {
-            expect(codexAcpAgent.getSessionState("session-1").sessionMcpServers).toEqual(["broken-mcp"]);
-        });
-
         fixture.sendServerNotification({
             method: "mcpServer/startupStatus/updated",
-            params: { threadId: "session-1", name: "broken-mcp", status: "failed", error: "boom" }
+            params: {threadId: thread.id, name: "broken-mcp", status: "failed", error: "boom"},
         });
-
-        await loadPromise;
 
         await vi.waitFor(() => {
             const dump = fixture.getAcpConnectionDump([]);

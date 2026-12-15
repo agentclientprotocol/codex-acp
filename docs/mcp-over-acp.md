@@ -25,6 +25,19 @@ The listener closes with the ACP connection, not with an individual session.
 
 An unregistered or released `serverId` gets ACP `-32002`. A provider at capacity returns `-32004`, and a backend failure without an MCP outcome gets `-32603`. The SDK bridge translates these to `-33001`, `-33000`, and `-33002` respectively on the HTTP connection to Codex. An inner MCP error keeps its original code.
 
+## Resuming a session
+
+Send the full set of client servers on `session/resume` or v1 `session/load`. An empty list or an omitted
+`mcpServers` removes the client servers. Servers configured in Codex remain available.
+
+If the session has client servers or the request supplies any, the adapter reloads an open thread
+under the same session ID. This lets Codex discover changed tools even when the declaration is identical.
+Keep the old registration until the request succeeds and no other session uses it.
+
+The adapter returns `-32602` if a turn, subagent, or background terminal is running, if Codex has yet to
+save the first user message, or if Codex keeps the old thread loaded. Retry when the session is idle
+and saved, or create a new session. The usual [startup reporting](mcp-startup-await-timeout.md) still applies.
+
 ## Session and tool call
 
 A `tools/call` request also names the ACP session and tool call it was sent for. The adapter takes them from
