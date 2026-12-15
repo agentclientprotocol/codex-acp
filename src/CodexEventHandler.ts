@@ -166,6 +166,7 @@ const STRING_CODEX_ERROR_CATEGORIES: Partial<Record<StringCodexErrorInfo, CodexF
     rateLimitExceeded: "rate_limited",
     flexUnavailable: "provider_error",
     serverOverloaded: "overloaded",
+    modelNotFound: "provider_error",
     cyberPolicy: "policy_denied",
     misalignmentPolicyViolation: "policy_denied",
     tooManyDenials: "provider_error",
@@ -246,7 +247,7 @@ export class CodexEventHandler {
     private readonly allocatedFailureScopes = new Set<string>();
     private lastSessionNotice: {key: string; failure: SessionFailure} | undefined;
     private failure: RequestError | null = null;
-    private terminalTurnError: {turnId: string; error: ErrorNotification["error"]} | null = null;
+    private terminalTurnError: ErrorNotification | null = null;
     private completedPlan: CompletedPlan | null = null;
     private readonly session: ACPSessionConnection;
     private readonly renderer: AcpToolCallRenderer;
@@ -286,14 +287,14 @@ export class CodexEventHandler {
         }
     }
 
-    getFailure(): RequestError | null {
-        return this.failure;
+    private turnError(turn: Turn): Turn["error"] {
+        return turn.error ?? (this.terminalTurnError?.turnId === turn.id ? this.terminalTurnError.error : null);
     }
 
     /** Runtime outcomes, not AIR capability negotiation, determine standard v2 failures. */
     getTurnFailure(turn: Turn): AcpError | null {
         if (turn.status !== "failed") return null;
-        const error = turn.error ?? (this.terminalTurnError?.turnId === turn.id ? this.terminalTurnError.error : null);
+        const error = this.turnError(turn);
         if (this.isAuthenticationRequiredError(error?.codexErrorInfo ?? null)) {
             return {code: -32000, message: "Authentication required"};
         }
@@ -306,10 +307,11 @@ export class CodexEventHandler {
         return new QuotaExceededError(error.message, data, meta);
     }
 
-    private recordTerminalTurnError(notification: ServerNotification): void {
-        if (notification.method === "error" && notification.params.threadId === this.sessionState.sessionId
-            && !notification.params.willRetry) {
-            this.terminalTurnError = {turnId: notification.params.turnId, error: notification.params.error};
+    // V2 reports background failures too. V1 records only the active turn's error in createErrorEvent.
+    private recordV2TurnError(notification: ServerNotification): void {
+        if (this.session.protocolVersion === 2 && notification.method === "error"
+            && notification.params.threadId === this.sessionState.sessionId && !notification.params.willRetry) {
+            this.terminalTurnError = notification.params;
         }
     }
 
@@ -355,36 +357,17 @@ export class CodexEventHandler {
      * instead of entering a turn buffer that will never be flushed.
      */
     async handleSessionScopedNotification(notification: ServerNotification): Promise<void> {
-        const threadId = (notification.params as {threadId?: unknown}).threadId;
-        if (this.subagents instanceof StandardSubagentEventRouter && typeof threadId === "string"
-            && threadId !== this.sessionState.sessionId) {
-            await this.handleNotification(notification);
-            return;
+        if (notification.method !== "error" || !this.supportsTypedSessionFailures
+            || (this.subagents instanceof StandardSubagentEventRouter && notification.params.threadId !== this.sessionState.sessionId)) {
+            return this.handleNotification(notification);
         }
-        this.recordTerminalTurnError(notification);
-        if (notification.method !== "error") {
-            await this.handleNotification(notification);
-            return;
-        }
-        if (!this.supportsTypedSessionFailures) {
-            // Preserve the legacy behavior for clients that did not negotiate typed failures.
-            await this.handleNotification(notification);
-            return;
-        }
+        this.recordV2TurnError(notification);
         await this.finishCompactionsForNotification(notification);
-        if (this.isAuthenticationRequiredError(notification.params.error.codexErrorInfo)) return;
-        if (notification.params.willRetry) {
-            await this.publishUpdate(this.createSessionFailureUpdate(this.recordRetryWarning(notification.params, false)));
-            return;
-        }
-        const failure = this.recordSessionFailure(
-            this.sessionFailureKind(notification.params.error),
-            notification.params.turnId,
-            "error",
-            notification.params.error.message,
-            undefined,
-            false,
-        );
+        const {error, turnId, willRetry} = notification.params;
+        if (this.isAuthenticationRequiredError(error.codexErrorInfo)) return;
+        const failure = willRetry
+            ? this.recordRetryWarning(notification.params, false)
+            : this.recordTypedSessionFailure(turnId, error, false);
         await this.publishUpdate(this.createSessionFailureUpdate(failure));
     }
 
@@ -434,38 +417,28 @@ export class CodexEventHandler {
         await this.clearSessionFailure();
     }
 
-    async handleFailedTurn(turn: Turn): Promise<void> {
-        if (turn.status === "failed" && this.isAuthenticationRequiredError(turn.error?.codexErrorInfo ?? null)) {
-            this.failure = RequestError.authRequired();
-            return;
+    /** Resolve the request after notifications have drained, so a generic error cannot mask auth or quota. */
+    finishPromptTurn(turn?: Turn): RequestError | null {
+        const failed = turn?.status === "failed";
+        const error = failed ? turn.error : null;
+        if (error && this.isAuthenticationRequiredError(error.codexErrorInfo)) return RequestError.authRequired();
+        if (!turn || this.failure) return this.failure;
+
+        const v1 = this.session.protocolVersion === 1;
+        if (error && isQuotaExceeded(error.codexErrorInfo) && (v1 || !this.supportsTypedSessionFailures)) {
+            if (this.supportsTypedSessionFailures) this.recordTypedSessionFailure(turn.id, error);
+            return this.quotaError(error, this.getTerminalSessionFailureMeta(turn.id));
         }
-        if (turn.status === "failed" && turn.error && isQuotaExceeded(turn.error.codexErrorInfo)
-            && this.failure === null && (!this.supportsTypedSessionFailures || this.session.protocolVersion === 1)) {
-            if (this.supportsTypedSessionFailures) {
-                this.recordTypedSessionFailure({threadId: this.sessionState.sessionId, turnId: turn.id, error: turn.error, willRetry: false});
-            }
-            this.failure = this.quotaError(turn.error, this.getTerminalSessionFailureMeta(turn.id));
-            return;
+        if (!this.supportsTypedSessionFailures) {
+            if (!v1 || (!failed && this.terminalTurnError?.turnId !== turn.id)) return null;
+            const codexErrorInfo = this.safeErrorInfo(this.turnError(turn)?.codexErrorInfo ?? null);
+            return RequestError.internalError({message: "Codex turn failed.", ...(codexErrorInfo && {codexErrorInfo})});
         }
         const activeFailure = this.sessionState.sessionFailure;
-        if (!this.supportsTypedSessionFailures
-            || turn.status !== "failed"
-            || this.failure !== null
-            || this.failureTurnIdById.get(activeFailure?.id ?? "") === turn.id && activeFailure?.severity === "error") {
-            return;
+        if (failed && (activeFailure?.severity !== "error" || this.failureTurnIdById.get(activeFailure.id) !== turn.id)) {
+            this.recordTypedSessionFailure(turn.id, error);
         }
-        const error = turn.error ?? {
-            message: "Turn failed",
-            codexErrorInfo: null,
-            additionalDetails: null,
-            misalignment: null,
-        };
-        this.recordTypedSessionFailure({
-            threadId: this.sessionState.sessionId,
-            turnId: turn.id,
-            willRetry: false,
-            error,
-        });
+        return null;
     }
 
     takeCompletedPlan(): CompletedPlan | null {
@@ -478,7 +451,7 @@ export class CodexEventHandler {
         const threadId = (notification.params as {threadId?: unknown}).threadId;
         if (this.subagents instanceof StandardSubagentEventRouter && this.subagents.isRetired()
             && typeof threadId === "string" && threadId !== this.sessionState.sessionId) return;
-        this.recordTerminalTurnError(notification);
+        this.recordV2TurnError(notification);
         if (notification.method === "item/started"
             && notification.params.threadId === this.sessionState.sessionId
             && isModelOutputItem(notification.params.item)) {
@@ -1222,43 +1195,27 @@ export class CodexEventHandler {
             }
             return null;
         }
-        if (params.turnId !== this.sessionState.currentTurnId) {
+        if (params.willRetry || params.turnId !== this.sessionState.currentTurnId) {
             if (this.supportsTypedSessionFailures) {
                 const failure = params.willRetry
                     ? this.recordRetryWarning(params)
-                    : this.recordSessionFailure(
-                        this.sessionFailureKind(params.error),
-                        params.turnId,
-                        "error",
-                        params.error.message,
-                    );
+                    : this.recordTypedSessionFailure(params.turnId, params.error);
                 return this.createSessionFailureUpdate(failure);
             }
             return this.createCodexSessionInfoUpdate({
                 error: {...params.error, turnId: params.turnId, willRetry: params.willRetry},
             });
         }
-        if (params.willRetry) {
-            if (this.supportsTypedSessionFailures) {
-                return this.createSessionFailureUpdate(this.recordRetryWarning(params));
-            }
-            return this.createCodexSessionInfoUpdate({
-                error: {
-                    ...params.error,
-                    turnId: params.turnId,
-                    willRetry: true,
-                },
-            });
-        }
         if (this.supportsTypedSessionFailures) {
             // app-server guarantees willRetry=false interrupts this turn; the terminal failure is
             // returned once on PromptResponse._meta rather than duplicated as a session update.
-            this.recordTypedSessionFailure(params);
+            this.recordTypedSessionFailure(params.turnId, params.error);
             if (isQuotaExceeded(error) && this.session.protocolVersion === 1) {
                 this.failure = this.quotaError(params.error, this.getTerminalSessionFailureMeta(params.turnId));
             }
             return null;
         }
+        if (this.session.protocolVersion === 1 && params.threadId === this.sessionState.sessionId) this.terminalTurnError = params;
         if (isQuotaExceeded(error)) this.failure = this.quotaError(params.error);
         if (this.failure !== null) {
             failuresShownAsMessages.add(this.failure);
@@ -1266,9 +1223,9 @@ export class CodexEventHandler {
         return createAgentTextMessageChunk(`${readableServiceErrorMessage(params.error.message)}\n\n`);
     }
 
-    private recordTypedSessionFailure(params: ErrorNotification): void {
-        const kind = this.sessionFailureKind(params.error);
-        this.recordSessionFailure(kind, params.turnId, "error", params.error.message);
+    private recordTypedSessionFailure(turnId: string, error: Turn["error"], attributeToTurn = true): SessionFailure {
+        const kind = error ? this.sessionFailureKind(error) : "provider_error";
+        return this.recordSessionFailure(kind, turnId, "error", error?.message ?? "Turn failed", undefined, attributeToTurn);
     }
 
     private recordSessionFailure(
@@ -1419,9 +1376,17 @@ export class CodexEventHandler {
 
     private getHttpStatusCode(error: CodexErrorInfo | null): number | null {
         if (error === null || typeof error !== "object") return null;
-        const details: unknown = Object.values(error)[0];
-        if (details === null || typeof details !== "object" || !("httpStatusCode" in details)) return null;
-        return typeof details.httpStatusCode === "number" ? details.httpStatusCode : null;
+        const status = recordOrNull(Object.values(error)[0])?.["httpStatusCode"];
+        return typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null;
+    }
+
+    /** Codex permits arbitrary provider data here. Only expose known codes and HTTP status. */
+    private safeErrorInfo(info: CodexErrorInfo | null): CodexErrorInfo | null {
+        if (typeof info === "string") return Object.hasOwn(STRING_CODEX_ERROR_CATEGORIES, info) ? info : null;
+        if (!info) return null;
+        const kind = Object.keys(info)[0];
+        if (!kind || STRUCTURED_CODEX_ERROR_CATEGORIES[kind] !== "transport_lost") return null;
+        return {[kind]: {httpStatusCode: this.getHttpStatusCode(info)}};
     }
 
     private handleTokenUsageUpdated(params: ThreadTokenUsageUpdatedNotification): void {

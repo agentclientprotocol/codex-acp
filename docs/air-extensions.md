@@ -960,9 +960,17 @@ They are not assistant text and not temporary banners.
 ### Activation
 
 The extension is active when the client declares `sessionFailure`, on ACP v1 or v2.
-Without it, the adapter keeps the legacy behavior:
-JSON-RPC errors, `Warning:` and `Config warning:` text chunks, and `session_info_update._meta.codex.error`.
 With it, a failed prompt is reported as described in [Prompt failures](#prompt-failures).
+
+Without it, ACP v1 rejects `session/prompt` when the active turn fails, even if only `turn/completed`
+reports the failure. A terminal error notification still appears as readable agent text. Retries and
+errors from other turns do not fail the prompt. Authentication and quota failures keep their own codes;
+other turn failures return `-32603` with `error.data.message: "Codex turn failed."` and, when recognized,
+`error.data.codexErrorInfo` (a code or a transport error with only its `httpStatusCode`). The rejection
+does not copy provider messages or diagnostic details. ACP v2 uses its standard error outcome.
+
+Without typed failures, warnings still use `Warning:` and `Config warning:` text chunks, and retries
+and unrelated errors use `session_info_update._meta.codex.error`.
 
 A client can also declare the ACP `clientCapabilities.session.notices`.
 Then a `warning`, `configWarning`, or `deprecationNotice` notification goes out as an ACP `notice` session update.
