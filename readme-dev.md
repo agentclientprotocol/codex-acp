@@ -6,10 +6,11 @@ Set `CODEX_PATH` to run a different Codex binary; versions other than the one sp
 - `CODEX_API_KEY` - API key used when the API-key auth method is selected. Takes precedence over `OPENAI_API_KEY`.
 - `OPENAI_API_KEY` - fallback API key used when the API-key auth method is selected.
 - `CODEX_PATH` - run a specific Codex executable instead of the bundled package dependency.
-- `CODEX_CONFIG` - JSON object merged into the Codex session config. The adapter passes `projects` and `hooks` to the app-server at startup so workspace discovery can use the configured trust decisions and AIR can review hooks. Codex reports invalid project trust levels and malformed hooks through `initialize`.
+- `CODEX_CONFIG` - JSON object merged into the Codex session config. The adapter passes `projects`, `hooks` and `permissions` to the app-server at startup so workspace discovery can use the configured trust decisions, AIR can review hooks, and the permission profiles defined here are offered as modes. Codex reports invalid project trust levels and malformed hooks through `initialize`.
 - `MODEL_PROVIDER` - model provider to pass to Codex for new sessions.
 - `DEFAULT_AUTH_REQUEST` - ACP auth request JSON used when Codex requires authentication.
 - `INITIAL_AGENT_MODE` - initial mode id: `read-only`, `workspace-write`, `agent`, `agent-full-access`, or `permission-profile:<profile-id>`. See [permission profile selection](docs/permission-profiles.md).
+- `CODEX_ACP_PERMISSION_PROFILE_APPROVALS` - JSON object keyed by permission profile ID that sets the approval policy and reviewer of that profile's mode. See [approval settings of a profile](docs/permission-profiles.md#approval-settings).
 - `NO_BROWSER` - hide browser-based ChatGPT auth when set.
 - `APP_SERVER_LOGS` - directory for adapter logs.
 - `CODEX_ACP_APP_SERVER_CRASH_LIMIT` - how many crashes of the Codex app-server in the crash window stop its automatic restart (default `5`).

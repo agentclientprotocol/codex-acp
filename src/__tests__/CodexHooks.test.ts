@@ -110,6 +110,22 @@ describe("Codex startup configuration", () => {
         expect(config.projects["/work/app.v2"].trust_level).toBe("trusted");
     });
 
+    it("moves permission profiles to App Server startup and keeps the profile selection in the session", () => {
+        const config = {
+            model: "gpt-5",
+            default_permissions: "team",
+            permissions: {team: {extends: ":workspace"}},
+            "permissions.team.filesystem": {"/work/app/.git": "write", "/home/me/.ssh": "deny"},
+        };
+        expect(prepareCodexStartupConfig(config)).toEqual({
+            appServerStartupArgs: ["app-server", "-c",
+                'permissions={ "team" = { "extends" = ":workspace", "filesystem" = { "/work/app/.git" = "write", "/home/me/.ssh" = "deny" } } }',
+                "-c", 'default_permissions="team"'],
+            sessionConfig: {model: "gpt-5", default_permissions: "team"},
+        });
+        expect(config.permissions.team).toEqual({extends: ":workspace"});
+    });
+
     it("keeps ordinary overrides in the session", () => {
         expect(prepareCodexStartupConfig({model: "gpt-5"})).toEqual({
             sessionConfig: {model: "gpt-5"},

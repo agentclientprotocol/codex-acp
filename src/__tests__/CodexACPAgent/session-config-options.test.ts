@@ -1,7 +1,7 @@
 import {afterEach, describe, expect, it, vi} from "vitest";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {createCodexMockTestFixture, createTestModel} from "../acp-test-utils";
-import {AgentMode, MODE_CONFIG_ID, type ModeRequirements} from "../../AgentMode";
+import {AgentMode, MODE_CONFIG_ID, PERMISSION_PROFILE_APPROVALS_ENV, type ModeRequirements} from "../../AgentMode";
 import {
     MODEL_CONFIG_ID,
     REASONING_EFFORT_CONFIG_ID,
@@ -280,6 +280,46 @@ describe("Session config options", () => {
 
         await codexAcpAgent.setSessionMode({sessionId: "session-id", modeId: "permission-profile:team-fallback"});
         expect(codexAcpAgent.getSessionState("session-id").agentMode.permissionProfileId).toBe("team-fallback");
+    });
+
+    it("gives a profile mode the approval settings set for its profile, checked against managed requirements", async () => {
+        vi.stubEnv(PERMISSION_PROFILE_APPROVALS_ENV, JSON.stringify({
+            asks: {approvalPolicy: "on-request", approvalsReviewer: "user"},
+            reviewed: {approvalsReviewer: "auto_review"},
+            unlisted: {approvalPolicy: "untrusted"},
+        }));
+        const {fast} = buildModels();
+        const permissionProfiles = ["asks", "reviewed", "plain"].map(id => ({id, description: null, allowed: true}));
+        const profileModes = (agent: Awaited<ReturnType<typeof createSession>>["codexAcpAgent"]) =>
+            agent.getSessionState("session-id").availableAgentModes
+                .filter(mode => mode.permissionProfileId !== null)
+                .map(({permissionProfileId, approvalPolicy, approvalsReviewer}) => ({permissionProfileId, approvalPolicy, approvalsReviewer}));
+
+        const {codexAcpAgent} = await createSession("fast-model[medium]", [fast], {permissionProfiles, approvalPolicy: "never"});
+        expect(profileModes(codexAcpAgent)).toEqual([
+            {permissionProfileId: "asks", approvalPolicy: "on-request", approvalsReviewer: "user"},
+            {permissionProfileId: "reviewed", approvalPolicy: "never", approvalsReviewer: "auto_review"},
+            {permissionProfileId: "plain", approvalPolicy: "never", approvalsReviewer: "user"},
+        ]);
+
+        const restricted = await createSession("fast-model[medium]", [fast], {
+            permissionProfiles,
+            approvalPolicy: "never",
+            modeRequirements: {allowedApprovalsReviewers: ["user"]},
+        });
+        expect(profileModes(restricted.codexAcpAgent).map(mode => mode.permissionProfileId)).toEqual(["asks", "plain"]);
+    });
+
+    it.each([
+        {problem: "malformed JSON", value: "{"},
+        {problem: "a misspelled key", value: JSON.stringify({team: {approval_policy: "never"}})},
+        {problem: "an unknown reviewer", value: JSON.stringify({team: {approvalsReviewer: "someone"}})},
+    ])("refuses the session when the profile approval settings have $problem", async ({value}) => {
+        vi.stubEnv(PERMISSION_PROFILE_APPROVALS_ENV, value);
+        const {fast} = buildModels();
+        await expect(createSession("fast-model[medium]", [fast], {
+            permissionProfiles: [{id: "team", description: null, allowed: true}],
+        })).rejects.toThrow(PERMISSION_PROFILE_APPROVALS_ENV);
     });
 
     it.each([null, ":read-only", ":workspace", ":danger-full-access", "missing", "blocked"])(
