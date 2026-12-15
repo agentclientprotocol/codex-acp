@@ -987,63 +987,26 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         expect(codexAppServerClient.getThreadSettings("thread-id")).toBeUndefined();
     });
 
-    it('uses configured model provider when resuming sessions without an explicit provider', async () => {
-        const mockFixture = createCodexMockTestFixture();
-        const codexAcpClient = mockFixture.getCodexAcpClient();
-        const codexAppServerClient = mockFixture.getCodexAppServerClient();
-
-        vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
-        vi.spyOn(codexAppServerClient, "configRead").mockResolvedValue({
-            config: {
-                model_provider: "azure",
-            },
-        } as any);
-        const threadResumeSpy = vi.spyOn(codexAppServerClient, "threadResume").mockResolvedValue({
-            thread: {id: "thread-id"} as any,
-            model: "gpt-5",
-            reasoningEffort: "medium",
-            serviceTier: null,
-        } as any);
-        vi.spyOn(codexAppServerClient, "threadReadWithHistory").mockResolvedValue({
-            thread: {id: "thread-id", turns: []} as any,
-        });
-        vi.spyOn(codexAppServerClient, "listModels").mockResolvedValue({
-            data: [createTestModel({id: "gpt-5"})],
-            nextCursor: null,
-        });
-
-        await codexAcpClient.resumeSession({
-            sessionId: "resume-id",
-            cwd: "/workspace",
-        });
-        await codexAcpClient.loadSession({
-            sessionId: "load-id",
-            cwd: "/workspace",
-            mcpServers: [],
-        });
-
-        expect(threadResumeSpy.mock.calls[0]![0].modelProvider).toBe("azure");
-        expect(threadResumeSpy.mock.calls[1]![0].modelProvider).toBe("azure");
-    });
-
-    it('tracks configured model provider auth state for resumed and loaded sessions', async () => {
+    it.each([
+        {saved: "azure", override: undefined},
+        {saved: "openai", override: "azure"},
+        {saved: null, override: "azure"},
+    ])('uses the configured provider and auth state when the saved provider is $saved', async ({saved, override}) => {
         const mockFixture = createCodexMockTestFixture();
         const codexAcpAgent = mockFixture.getCodexAcpAgent();
         const codexAcpClient = mockFixture.getCodexAcpClient();
         const codexAppServerClient = mockFixture.getCodexAppServerClient();
 
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-        const getAccountSpy = vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({
-            account: null,
-            userId: null,
-            requiresOpenaiAuth: true,
-        });
+        const getAccountSpy = vi.spyOn(codexAcpClient, "getAccount");
         vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
         vi.spyOn(codexAppServerClient, "configRead").mockResolvedValue({
-            config: {
-                model_provider: "azure",
-            },
+            config: {model_provider: "azure"},
         } as any);
+        vi.spyOn(codexAppServerClient, "threadRead").mockImplementation(async ({threadId}) => {
+            if (saved === null) throw new Error("Thread metadata unavailable");
+            return {thread: {id: threadId, modelProvider: saved} as any};
+        });
         const threadResumeSpy = vi.spyOn(codexAppServerClient, "threadResume").mockResolvedValue({
             thread: {id: "thread-id"} as any,
             model: "gpt-5",
@@ -1059,29 +1022,17 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             nextCursor: null,
         });
 
-        await codexAcpAgent.resumeSession({
-            sessionId: "resume-id",
-            cwd: "/workspace",
-        });
-        await codexAcpAgent.loadSession({
-            sessionId: "load-id",
-            cwd: "/workspace",
-            mcpServers: [],
-        });
-
-        expect(threadResumeSpy.mock.calls[0]![0].modelProvider).toBe("azure");
-        expect(threadResumeSpy.mock.calls[1]![0].modelProvider).toBe("azure");
+        for (const method of ["resumeSession", "loadSession"] as const) {
+            const sessionId = `test-${method}`;
+            await codexAcpAgent[method]({sessionId, cwd: "/workspace", mcpServers: []});
+            expect(codexAcpAgent.getSessionState(sessionId)).toMatchObject({
+                account: null,
+                authConfigured: true,
+                authProvider: "azure",
+            });
+        }
+        expect(threadResumeSpy.mock.calls.map(([params]) => params.modelProvider)).toEqual([override, override]);
         expect(getAccountSpy).not.toHaveBeenCalled();
-        expect(codexAcpAgent.getSessionState("resume-id")).toMatchObject({
-            account: null,
-            authConfigured: true,
-            authProvider: "azure",
-        });
-        expect(codexAcpAgent.getSessionState("load-id")).toMatchObject({
-            account: null,
-            authConfigured: true,
-            authProvider: "azure",
-        });
     });
 
     it('rejects malformed ACP additional directories', async () => {

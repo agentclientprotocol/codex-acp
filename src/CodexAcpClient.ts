@@ -789,19 +789,31 @@ export class CodexAcpClient {
         const instructions = await this.resolveSessionInstructions(request, options?.instructions);
         const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
 
-        const {config, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata} =
-            await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
+        const reload = options?.reload;
+        // Reloading requires the thread's status. Otherwise a cold resume only needs a provider hint.
+        let metadata = null;
+        if (reload) metadata = this.readSessionThread(request.sessionId);
+        else if (!options?.live) metadata = this.readSessionThread(request.sessionId).catch(() => null);
+        const [sessionConfig, modelProvider, thread] = await Promise.all([
+            this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []),
+            this.getResumeModelProvider(),
+            metadata,
+        ]);
+        const {config, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata} = sessionConfig;
+        // Either form of provider override tells Codex to reset the model and effort.
+        const restoreModel = this.canRestoreModel(thread, modelProvider);
+        if (restoreModel) delete config["model_provider"];
         const params: ExperimentalThreadResumeParams = {
             excludeTurns: true,
             config,
             cwd: request.cwd,
             runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],
-            modelProvider: await this.getResumeModelProvider(),
+            ...(!restoreModel && {modelProvider}),
             threadId: request.sessionId,
             ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
         };
-        const response = options?.reload
-            ? await this.reloadThread(params, options.reload)
+        const response = reload && thread && thread.status.type !== "notLoaded"
+            ? await this.reloadThread(params, reload, thread)
             : await this.resumeThread(params);
         onSubscribed?.(response.thread.status);
         const settings = response.rollout?.settings ?? this.liveThreadOptions(response.thread.id, options?.live) ?? {
@@ -1010,33 +1022,35 @@ export class CodexAcpClient {
         } : fallback;
     }
 
+    private async readSessionThread(threadId: string): Promise<Thread> {
+        const {thread} = await this.codexClient.threadRead({threadId, includeTurns: false});
+        if (thread.id !== threadId) throw sessionNotFoundRequestError(threadId);
+        return thread;
+    }
+
     /** Reads the same workspace defaults and catalog as setup, without opening a thread. */
     async readSessionOptions(
         request: acp.SessionOptionsRequest,
         live?: LiveSessionOptions,
     ): Promise<SessionOptionMetadata> {
         const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
-        let thread: Thread | null = null;
-        if (request.sessionId != null) {
-            thread = (await this.codexClient.threadRead({threadId: request.sessionId})).thread;
-            if (thread.id !== request.sessionId) throw sessionNotFoundRequestError(request.sessionId);
-            if (thread.path && isArchivedRolloutPath(thread.path, this.getHomePath())) {
-                throw sessionArchivedRequestError(thread.id);
-            }
+        const thread = request.sessionId == null ? null : await this.readSessionThread(request.sessionId);
+        if (thread?.path && isArchivedRolloutPath(thread.path, this.getHomePath())) {
+            throw sessionArchivedRequestError(thread.id);
         }
-        const [{readOption, permissionProfileMetadata}, catalog] = await Promise.all([
+        const running = live || thread?.status.type === "active" ? thread : null;
+        const [{readOption, permissionProfileMetadata}, catalog, provider] = await Promise.all([
             this.readWorkspaceConfig(request.cwd, additionalDirectories),
             this.fetchCodexModels(),
+            thread && !running ? this.getResumeModelProvider() : null,
         ]);
         const configured = (key: string) => readOption(config =>
             typeof config[key] === "string" ? config[key] : undefined) ?? null;
         const feature = (key: string) => readOption(config => recordOrNull(config["features"])?.[key]);
         const models = this.filterAvailableModels(catalog);
-        // A subscribed or running thread keeps its model on resume. A cold resume uses workspace
-        // defaults because getResumeModelProvider always supplies an explicit provider override.
-        const running = live || thread?.status.type === "active" ? thread : null;
-        const model = running?.model ?? configured("model") ?? catalog.find(model => model.isDefault)?.id ?? null;
-        const effort = running ? running.reasoningEffort : configured("model_reasoning_effort");
+        const restoredModel = running ?? (provider && this.canRestoreModel(thread, provider) ? thread : null);
+        const model = restoredModel?.model ?? configured("model") ?? catalog.find(model => model.isDefault)?.id ?? null;
+        const effort = restoredModel ? restoredModel.reasoningEffort : configured("model_reasoning_effort");
         const currentModelId = (request.sessionId == null
             ? this.newSessionModelId(models, model, effort)
             : this.createModelId(models, model, effort)).toString();
@@ -1133,13 +1147,16 @@ export class CodexAcpClient {
         };
     }
 
+    private canRestoreModel(thread: Thread | null, provider: string): boolean {
+        return thread?.modelProvider === provider && !("model" in this.config || "model_reasoning_effort" in this.config);
+    }
+
     private async reloadThread(
         params: ExperimentalThreadResumeParams,
         setting: SessionReloadReason,
+        thread: Thread,
     ): Promise<ResumedThread> {
         const {threadId} = params;
-        const {thread} = await this.codexClient.threadRead({threadId});
-        if (thread.status.type === "notLoaded") return this.resumeThread(params);
         if (thread.status.type !== "idle" || thread.path === null) {
             throw acp.RequestError.invalidParams(
                 undefined,

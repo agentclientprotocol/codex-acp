@@ -86,7 +86,7 @@ describe("app-server recovery", () => {
         const preview = await fixture.agent.sessionOptions({cwd: "/work", sessionId});
 
         expect(preview.configOptions).toContainEqual(expect.objectContaining({id: "model", currentValue: "gpt-test"}));
-        expect(requestsOf(fixture.current(), "thread/read")).toEqual([{threadId: sessionId}]);
+        expect(requestsOf(fixture.current(), "thread/read")).toEqual([{threadId: sessionId, includeTurns: false}]);
         expect(requestsOf(fixture.current(), "thread/start")).toEqual([]);
         expect(requestsOf(fixture.current(), "thread/resume")).toEqual([]);
         expect(fixture.updates()).toHaveLength(before);
