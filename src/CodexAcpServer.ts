@@ -1379,14 +1379,14 @@ export class CodexAcpServer {
                 this.existingSessionOpens.delete(sessionId);
                 if (this.sessionOpenGenerations.get(sessionId)?.existing) this.sessionOpenGenerations.delete(sessionId);
                 if (pending.unsubscribeGeneration === this.getSessionGeneration(sessionId) && !this.sessionIsClosing(sessionId)) {
-                    await this.releaseFailedFork(sessionId);
+                    await this.releaseUnclaimedThread(sessionId);
                 }
             }
         }
     }
 
-    /** A concurrent load or resume can take over the fork subscription. Retry cleanup when those opens settle. */
-    private async releaseFailedFork(threadId: string): Promise<void> {
+    /** A concurrent load or resume can take over the subscription. Retry cleanup when those opens settle. */
+    private async releaseUnclaimedThread(threadId: string): Promise<void> {
         if (this.sessions.has(threadId)) return;
         const open = this.sessionOpenGenerations.get(threadId);
         if (open) {
@@ -1401,7 +1401,7 @@ export class CodexAcpServer {
                 await this.codexAcpClient.closeSession(threadId);
             }
         } catch (err) {
-            logger.error(`Failed to close the thread of a failed fork ${threadId}`, err);
+            logger.error(`Failed to close thread ${threadId} after session setup failed`, err);
         } finally {
             this.endSessionCloseFence(threadId);
         }
@@ -1536,7 +1536,7 @@ export class CodexAcpServer {
             logger.log(`Fork existing session: ${forkRequest.sessionId}...`);
             opened = await this.openCodexSession(() => this.codexAcpClient.forkSession(
                 forkRequest,
-                threadId => this.releaseFailedFork(threadId),
+                threadId => this.releaseUnclaimedThread(threadId),
                 threadId => this.sessionIndex.forkCreated(forkRequest.sessionId, threadId),
                 source?.instructions,
                 (sessionId, cursorId) => resolveForkTurn(
@@ -1561,9 +1561,9 @@ export class CodexAcpServer {
             settleTrackerReady?.(null);
             if (resumeSubscribed && requestedSessionGeneration !== null) {
                 await this.cleanupStaleSessionOpen(sessionId, requestedSessionGeneration);
-            } else if (operation === "fork") {
-                // The fork stays subscribed after `thread/fork`; without a session nothing would unsubscribe it.
-                await this.releaseFailedFork(sessionId);
+            } else if (operation !== "resume") {
+                // Both thread/start and thread/fork subscribe before we can match the resolved permissions.
+                await this.releaseUnclaimedThread(sessionId);
             }
             throw err;
         }
@@ -4261,8 +4261,7 @@ export class CodexAcpServer {
 
     private createSessionOptionState(metadata: SessionOptionMetadata, previous?: SessionState): SessionOptionState {
         const model = this.findCurrentModel(metadata.models, metadata.currentModelId);
-        const availableAgentModes = AgentMode.all(
-            metadata.permissionProfiles, metadata.approvalPolicy, metadata.approvalsReviewer, metadata.modeRequirements);
+        const availableAgentModes = AgentMode.all(metadata);
         const state: SessionOptionState = {
             currentModelId: metadata.currentModelId,
             availableModels: metadata.models,

@@ -84,6 +84,9 @@ export function codexResponse(method: string): unknown {
         case "thread/resume":
             return {
                 thread: createThread(),
+                ...(method === "thread/start" && {
+                    activePermissionProfile: {id: ":workspace"}, approvalPolicy: "on-request", approvalsReviewer: "auto_review",
+                }),
                 model: "gpt-5",
                 modelProvider: "openai",
                 reasoningEffort: "medium",

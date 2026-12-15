@@ -156,11 +156,11 @@ describe('Session config options over ACP v2', () => {
     it('lists and selects allowed custom permission profiles over v2', async () => {
         const {connection, sessionState} = await connectV2Client();
         closeClient = () => connection.close();
-        sessionState.availableAgentModes = AgentMode.all([
+        sessionState.availableAgentModes = AgentMode.all({permissionProfiles: [
             {id: ":workspace", description: "Built-in workspace", allowed: true},
             {id: "blocked", description: "Blocked by requirements", allowed: false},
             {id: "team-default", description: "Team default permissions", allowed: true},
-        ], "never", "user");
+        ], approvalPolicy: "never"});
 
         const response = await connection.agent.request(acpV2.methods.agent.session.setConfigOption, {
             sessionId: sessionState.sessionId,
