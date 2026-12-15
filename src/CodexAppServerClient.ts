@@ -1497,7 +1497,7 @@ type ExperimentalPermissionParams = {
     runtimeWorkspaceRoots?: string[] | null;
 };
 
-export type ExperimentalThreadStartParams = ThreadStartParams & {
+export type ExperimentalThreadStartParams = ThreadStartParams & ExperimentalPermissionParams & {
     selectedCapabilityRoots?: SelectedCapabilityRoot[] | null;
 };
 export type ExperimentalThreadResumeParams = ThreadResumeParams & ExperimentalPermissionParams;

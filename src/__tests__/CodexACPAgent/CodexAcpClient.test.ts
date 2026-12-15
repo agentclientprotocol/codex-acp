@@ -606,9 +606,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             "/workspace": {trust_level: "trusted"},
             "/workspace/extra": {trust_level: "trusted"},
         });
-        expect(threadStartRequest.config?.["sandbox_workspace_write"]).toEqual({
-            writable_roots: ["/workspace/extra"],
-        });
+        expect(threadStartRequest.runtimeWorkspaceRoots).toEqual(["/workspace", "/workspace/extra"]);
         expect(threadStartRequest.config?.["features"]).toMatchObject({
             cwd_relative_turn_diffs: false,
         });
@@ -676,9 +674,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
 
         await codexAcpAgent.newSession({cwd, additionalDirectories: [child, alias], mcpServers: []});
 
-        expect(threadStart.mock.calls[0]![0].config).toMatchObject({
-            sandbox_workspace_write: {writable_roots: [child, alias]},
-        });
+        expect(threadStart.mock.calls[0]![0].runtimeWorkspaceRoots).toEqual([cwd, child, alias]);
         expect(threadStart.mock.calls[0]![0].config?.["projects"]).toEqual({[cwd]: {trust_level: "trusted"}});
     });
 
@@ -1035,25 +1031,11 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         expect(getAccountSpy).not.toHaveBeenCalled();
     });
 
-    it('rejects malformed ACP additional directories', async () => {
-        const mockFixture = createCodexMockTestFixture();
-        const codexAcpClient = mockFixture.getCodexAcpClient();
-
-        await expect(codexAcpClient.newSession({
-            cwd: "/workspace",
-            additionalDirectories: ["relative"],
-            mcpServers: [],
-        })).rejects.toThrow("additionalDirectories entries must be absolute paths");
-        await expect(codexAcpClient.newSession({
-            cwd: "/workspace",
-            additionalDirectories: [""],
-            mcpServers: [],
-        })).rejects.toThrow("additionalDirectories entries must not be empty");
-        await expect(codexAcpClient.newSession({
-            cwd: "/workspace",
-            additionalDirectories: [null],
-            mcpServers: [],
-        } as unknown as acp.NewSessionRequest)).rejects.toThrow("additionalDirectories entries must be strings");
+    it('rejects relative paths in legacy additional roots', async () => {
+        const client = createCodexMockTestFixture().getCodexAcpClient();
+        await expect(client.newSession({
+            cwd: "/workspace", mcpServers: [], _meta: {additionalRoots: ["relative"]},
+        })).rejects.toMatchObject({code: -32602});
     });
 
     it('sanitizes whitespace in ACP MCP server names before adding them to Codex config', async () => {
@@ -1497,48 +1479,15 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             .toBe(true);
     });
 
-    it('applies ACP additional directories to the turn sandbox policy', async () => {
-        const mockFixture = createCodexMockTestFixture();
-        const codexAcpAgent = mockFixture.getCodexAcpAgent();
-        const codexAppServerClient = mockFixture.getCodexAppServerClient();
-
-        vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
-        const turnStartSpy = vi.spyOn(codexAppServerClient, "turnStart").mockResolvedValue({
-            turn: { id: "turn-id", items: [], status: "inProgress", error: null }
-        } as any);
-        vi.spyOn(codexAppServerClient, "awaitTurnCompleted").mockResolvedValue({
-            threadId: "session-id",
-            turn: { id: "turn-id", items: [], status: "completed", error: null }
-        } as any);
-
-        vi.spyOn(codexAcpAgent, "getSessionState").mockReturnValue(createTestSessionState({
-            sessionId: "session-id",
-            cwd: "/workspace",
-            additionalDirectories: ["/workspace/extra"],
-            agentMode: AgentMode.Agent,
-        }));
-
-        await codexAcpAgent.prompt({
-            sessionId: "session-id",
-            prompt: [{ type: "text", text: "Hello" }],
-        });
-
-        expect(turnStartSpy.mock.calls[0]![0].sandboxPolicy).toMatchObject({
-            type: "workspaceWrite",
-            writableRoots: ["/workspace/extra"],
-        });
-        expect(turnStartSpy.mock.calls[0]![0].approvalsReviewer).toBe("auto_review");
-    });
-
     it('uses a custom permission profile without a legacy sandbox policy', async () => {
         const mockFixture = createCodexMockTestFixture();
         const codexAcpAgent = mockFixture.getCodexAcpAgent();
         const codexAppServerClient = mockFixture.getCodexAppServerClient();
-        const availableAgentModes = AgentMode.all([{
+        const availableAgentModes = AgentMode.all({permissionProfiles: [{
             id: "team-default",
             description: "Team default permissions",
             allowed: true,
-        }]);
+        }]});
         const permissionProfileMode = availableAgentModes.find(mode => mode.permissionProfileId === "team-default")!;
 
         vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});

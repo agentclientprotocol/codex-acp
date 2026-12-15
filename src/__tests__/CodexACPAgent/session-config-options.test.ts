@@ -1,12 +1,12 @@
 import {afterEach, describe, expect, it, vi} from "vitest";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {createCodexMockTestFixture, createTestModel} from "../acp-test-utils";
-import {AgentMode, MODE_CONFIG_ID, type ModeRequirements} from "../../AgentMode";
+import {AgentMode, MODE_CONFIG_ID, type ModeConfig, type ModeRequirements} from "../../AgentMode";
 import {
     MODEL_CONFIG_ID,
     REASONING_EFFORT_CONFIG_ID,
 } from "../../ModelConfigOption";
-import type {Model, PermissionProfileSummary, ReasoningEffortOption, Turn} from "../../app-server/v2";
+import type {Model, PermissionProfileSummary, ReasoningEffortOption} from "../../app-server/v2";
 import {LEGACY_SET_SESSION_MODEL_METHOD} from "../../AcpExtensions";
 import {
     COLLABORATION_MODE_CONFIG_ID,
@@ -40,25 +40,11 @@ function buildModels(): {fast: Model; slow: Model} {
 async function createSession(
     currentModelId: string,
     availableModels: Array<Model>,
-    options: {
+    {clientCapabilities, ...permissions}: ModeConfig & {
         clientCapabilities?: acp.ClientCapabilities;
-        additionalDirectories?: string[];
-        permissionProfiles?: PermissionProfileSummary[];
         activePermissionProfileId?: string | null;
-        approvalPolicy?: "on-request" | "never";
-        approvalsReviewer?: "user" | "auto_review";
-        modeRequirements?: ModeRequirements | null;
     } = {},
 ) {
-    const {
-        clientCapabilities,
-        additionalDirectories = [],
-        permissionProfiles = [],
-        activePermissionProfileId = null,
-        approvalPolicy = "on-request",
-        approvalsReviewer = "user",
-        modeRequirements = null,
-    } = options;
     const fixture = createCodexMockTestFixture();
     const codexAcpAgent = fixture.getCodexAcpAgent();
     const codexAcpClient = fixture.getCodexAcpClient();
@@ -70,23 +56,15 @@ async function createSession(
         currentModelId,
         models: availableModels,
         collaborationMode: "default",
-        additionalDirectories,
-        activePermissionProfileId,
-        approvalPolicy,
-        approvalsReviewer,
-        permissionProfiles,
-        modeRequirements,
+        additionalDirectories: [],
+        ...permissions,
     });
 
     if (clientCapabilities) {
         await codexAcpAgent.initialize({protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities});
     }
 
-    const response = await codexAcpAgent.newSession({
-        cwd: "/test/cwd",
-        mcpServers: [],
-        _meta: {additionalRoots: additionalDirectories},
-    });
+    const response = await codexAcpAgent.newSession({cwd: "/test/cwd", mcpServers: []});
     return {fixture, codexAcpAgent, codexAcpClient, response};
 }
 
@@ -369,80 +347,6 @@ describe("Session config options", () => {
             "slow-model[medium]",
         ]);
         expect(response.models?.currentModelId).toBe("fast-model[medium]");
-    });
-
-    it("changes the agent mode via setSessionConfigOption", async () => {
-        const {fast} = buildModels();
-        const {codexAcpAgent} = await createSession("fast-model[medium]", [fast]);
-
-        const result = await codexAcpAgent.setSessionConfigOption({
-            sessionId: "session-id",
-            configId: MODE_CONFIG_ID,
-            value: AgentMode.Agent.id,
-        });
-
-        expect(codexAcpAgent.getSessionState("session-id").agentMode).toBe(AgentMode.Agent);
-        const modeOption = result.configOptions?.find(o => o.id === MODE_CONFIG_ID);
-        expect((modeOption as any).currentValue).toBe(AgentMode.Agent.id);
-    });
-
-    it.each([
-        {selection: "INITIAL_AGENT_MODE", initialMode: "read-only", modeId: "read-only"},
-        {selection: "session/set_mode", initialMode: "agent", modeId: "read-only"},
-        {selection: "session/set_mode", initialMode: "workspace-write", modeId: "read-only"},
-        {selection: "session/set_mode", initialMode: "agent-full-access", modeId: "read-only"},
-        {selection: "session/set_config_option", initialMode: "agent", modeId: "read-only"},
-        {selection: "session/set_config_option", initialMode: "workspace-write", modeId: "read-only"},
-        {selection: "session/set_config_option", initialMode: "agent-full-access", modeId: "read-only"},
-        {selection: "INITIAL_AGENT_MODE", initialMode: "workspace-write", modeId: "workspace-write"},
-        {selection: "session/set_mode", initialMode: "read-only", modeId: "workspace-write"},
-        {selection: "session/set_config_option", initialMode: "read-only", modeId: "workspace-write"},
-    ])("applies $modeId permissions after $selection from $initialMode", async ({selection, initialMode, modeId}) => {
-        vi.stubEnv("INITIAL_AGENT_MODE", initialMode);
-        const {fast} = buildModels();
-        const {fixture, codexAcpAgent, response} = await createSession("fast-model[medium]", [fast], {
-            clientCapabilities: {
-                fs: {readTextFile: false, writeTextFile: false},
-                terminal: false,
-            },
-            additionalDirectories: ["/test/extra"],
-        });
-        expect(response.modes?.currentModeId).toBe(initialMode);
-
-        if (selection === "session/set_mode") {
-            await codexAcpAgent.setSessionMode({sessionId: response.sessionId, modeId});
-        } else if (selection === "session/set_config_option") {
-            const result = await codexAcpAgent.setSessionConfigOption({
-                sessionId: response.sessionId,
-                configId: "mode",
-                value: modeId,
-            });
-            expect(result.configOptions.find(option => option.id === "mode")?.currentValue).toBe(modeId);
-        }
-
-        const appServer = fixture.getCodexAppServerClient();
-        vi.spyOn(appServer, "listSkills").mockResolvedValue({data: []});
-        const turn: Turn = {
-            id: "turn-id", clientTurnId: null, rootTurnId: null, items: [], itemsView: "notLoaded", status: "inProgress", error: null,
-            startedAt: null, completedAt: null, durationMs: null,
-        };
-        const turnStart = vi.spyOn(appServer, "turnStart").mockResolvedValue({turn});
-        vi.spyOn(appServer, "awaitTurnCompleted").mockResolvedValue({
-            threadId: response.sessionId,
-            turn: {...turn, status: "completed"},
-        });
-
-        await codexAcpAgent.prompt({
-            sessionId: response.sessionId,
-            prompt: [{type: "text", text: "Create summary.md containing PINEAPPLE."}],
-        });
-
-        // Assert the actual outgoing policy, independently of the preset object.
-        // Additional session roots are writable only in the workspace-write preset.
-        const policies = turnStart.mock.calls.map(([{approvalPolicy, approvalsReviewer, sandboxPolicy}]) => ({
-            approvalPolicy, approvalsReviewer, sandboxPolicy,
-        }));
-        await expect(JSON.stringify(policies, null, 2) + "\n").toMatchFileSnapshot(`data/${modeId}-mode-policy.json`);
     });
 
     it("changes to a custom permission profile via setSessionConfigOption", async () => {

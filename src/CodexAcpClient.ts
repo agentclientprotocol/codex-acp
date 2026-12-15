@@ -28,7 +28,8 @@ import type {
 import type {SpeedTier} from "./FastModeConfig";
 import type {JsonValue} from "./app-server/serde_json/JsonValue";
 import {ModelId} from "./ModelId";
-import {AgentMode, type ModeRequirements} from "./AgentMode";
+import {AgentMode, type ModeConfig} from "./AgentMode";
+import {homedir} from "node:os";
 import path from "node:path";
 import {isDeepStrictEqual} from "node:util";
 import {logger} from "./Logger";
@@ -37,8 +38,6 @@ import {listedSessionTitle, normalizeSessionTitle} from "./SessionTitle";
 import {type AcpMcpServer, type McpOverAcpToHttp, type WithAcpMcpServers, normalizeMcpServers, prepareMcpServer} from "./McpServerConfig";
 import type {
     AccountUpdatedNotification,
-    ApprovalsReviewer,
-    AskForApproval,
     ConfigReadResponse,
     GetAccountRateLimitsResponse,
     GetAccountResponse,
@@ -52,7 +51,7 @@ import type {
     ReviewTarget,
     SkillsListParams,
     SkillsListResponse,
-    SandboxPolicy,
+    SandboxWorkspaceWrite,
     Thread,
     ThreadGoal,
     ThreadGoalStatus,
@@ -214,7 +213,7 @@ export class CodexAcpClient {
         private readonly mcpOverAcpToHttp?: McpOverAcpToHttp,
     ) {
         this.codexClient = codexClient;
-        this.config = codexConfig ?? {};
+        this.config = expandConfigTables(codexConfig ?? {}, "sandbox_workspace_write");
         this.modelProvider = modelProvider ?? null;
         this.gatewayConfig = null;
         this.gatewayConfigSource = null;
@@ -787,7 +786,7 @@ export class CodexAcpClient {
         options?: SessionRestoreOptions,
     ) {
         const instructions = await this.resolveSessionInstructions(request, options?.instructions);
-        const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
+        const additionalDirectories = readAdditionalDirectories(request);
 
         const reload = options?.reload;
         // Reloading requires the thread's status. Otherwise a cold resume only needs a provider hint.
@@ -862,7 +861,7 @@ export class CodexAcpClient {
         sourceMode?: AgentMode,
     ): Promise<SessionMetadata> {
         const instructions = await this.resolveSessionInstructions(request, previousInstructions);
-        const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
+        const additionalDirectories = readAdditionalDirectories(request);
         return await runForkSession(request, additionalDirectories, {
             codexClient: this.codexClient,
             createSessionConfig: (cwd, directories, mcpServers) =>
@@ -1033,7 +1032,7 @@ export class CodexAcpClient {
         request: acp.SessionOptionsRequest,
         live?: LiveSessionOptions,
     ): Promise<SessionOptionMetadata> {
-        const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
+        const additionalDirectories = readAdditionalDirectories(request);
         const thread = request.sessionId == null ? null : await this.readSessionThread(request.sessionId);
         if (thread?.path && isArchivedRolloutPath(thread.path, this.getHomePath())) {
             throw sessionArchivedRequestError(thread.id);
@@ -1055,41 +1054,50 @@ export class CodexAcpClient {
             ? this.newSessionModelId(models, model, effort)
             : this.createModelId(models, model, effort)).toString();
         const {defaultPermissionProfileId, ...permissions} = permissionProfileMetadata;
+        const metadata = {models, currentModelId, ...permissions};
         const restored = running && this.liveThreadOptions(running.id, live);
-        const saved = thread && !restored ? await this.storedSessionSettings.read(thread) : null;
+        if (restored) return {...metadata, ...restored};
+
+        const saved = thread ? await this.storedSessionSettings.read(thread) : null;
         const savedProfile = saved?.permissionProfileId;
         // Only explicit legacy config overrides unnamed permissions. Additional directories are runtime roots.
         const useSavedProfile = savedProfile !== undefined && !("sandbox_mode" in this.config || "default_permissions" in this.config)
             && (savedProfile === null
-                ? !Object.keys(this.config).some(key =>
-                    key === "sandbox_workspace_write" || key.startsWith("sandbox_workspace_write."))
+                ? !("sandbox_workspace_write" in this.config)
                 : savedProfile.startsWith(":") || permissions.permissionProfiles.some(profile => profile.id === savedProfile && profile.allowed));
+        const activePermissionProfileId = useSavedProfile ? savedProfile : defaultPermissionProfileId;
+        const sandbox = useSavedProfile ? saved?.restoredPermissions?.sandbox ?? null : null;
+        // Codex restores the reviewer independently of any sandbox override.
+        const savedUserReview = "approvals_reviewer" in this.config ? undefined : saved?.restoredPermissions?.userReview;
+        const userReview = savedUserReview ?? (permissions.approvalsReviewer
+            ? permissions.approvalsReviewer === "user"
+            : permissions.modeRequirements?.allowedApprovalsReviewers?.includes("user") !== false);
         const tier = saved?.serviceTier !== undefined && !("service_tier" in this.config)
             ? saved.serviceTier : configured("service_tier");
         return {
-            models,
-            currentModelId,
-            ...permissions,
-            ...(restored ?? {
-                collaborationMode: saved?.collaborationMode ?? "default",
-                // Codex gates Ultrafast and the other speeds with separate features.
-                currentServiceTier: feature(tier === "ultrafast" ? "ultrafast_mode" : "fast_mode") === false ? null : tier,
-                activePermissionProfileId: useSavedProfile ? savedProfile : defaultPermissionProfileId,
-                ...(useSavedProfile && saved?.restoredPermissions && {restoredPermissions: saved.restoredPermissions}),
-            }),
+            ...metadata,
+            collaborationMode: saved?.collaborationMode ?? "default",
+            // Codex gates Ultrafast and the other speeds with separate features.
+            currentServiceTier: feature(tier === "ultrafast" ? "ultrafast_mode" : "fast_mode") === false ? null : tier,
+            activePermissionProfileId,
+            ...((sandbox || activePermissionProfileId?.startsWith(":")) && {restoredPermissions: {sandbox, userReview}}),
         };
     }
 
     async newSession(request: WithAcpMcpServers<acp.NewSessionRequest>): Promise<SessionMetadata> {
         const instructions = await this.resolveSessionInstructions(request, undefined, true);
-        const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
+        const additionalDirectories = readAdditionalDirectories(request);
         const developerInstructions = instructions?.developerInstructions;
         const skillRoots = skillRootsOf(additionalDirectories);
 
-        const {config, skippedMcpServers, defaultPermissionProfileId: _defaultPermissionProfileId, ...permissionProfileMetadata} =
+        const {config, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata} =
             await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
+        // Set the adapter's default reviewer once, without replacing the sandbox on each prompt.
+        const autoReview = !defaultPermissionProfileId && AgentMode.Agent.isAllowedBy(permissionProfileMetadata.modeRequirements ?? {});
         const response = await this.codexClient.threadStart({
-            config: mergeSandboxWorkspaceWriteRoots(config, additionalDirectories),
+            config,
+            ...(autoReview && {approvalsReviewer: AgentMode.Agent.approvalsReviewer}),
+            ...(additionalDirectories.length > 0 && {runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories]}),
             modelProvider: this.getModelProvider(),
             cwd: request.cwd,
             ...(developerInstructions !== undefined && {developerInstructions}),
@@ -1115,7 +1123,7 @@ export class CodexAcpClient {
             additionalDirectories,
             skippedMcpServers,
             ...(instructions ? {instructions} : {}),
-            activePermissionProfileId: response.activePermissionProfile?.id ?? null,
+            ...AgentMode.threadPermissions(response),
             ...permissionProfileMetadata,
         };
     }
@@ -1444,46 +1452,49 @@ export class CodexAcpClient {
     }
 
     private async readWorkspaceConfig(projectPath: string, additionalDirectories: string[]) {
-        const [permissionProfiles, modeRequirements] = await Promise.all([
+        const [permissionProfiles, configRequirements] = await Promise.all([
             this.fetchPermissionProfiles(projectPath),
-            this.readModeRequirements(),
+            this.codexClient.configRequirementsRead().catch(error => {
+                logger.log("Could not read Codex config requirements", {error: String(error)});
+                return null;
+            }),
         ]);
         const response = await this.codexClient.configRead({includeLayers: true, cwd: projectPath});
         const {effectiveConfig, projects, readOption} = sessionWorkspaceConfig(
             response, projectPath, additionalDirectories, expandConfigTables(this.config, "features"),
         );
+        // Explicit workspace modes replace the policy, so resolve each field across the enabled layers.
+        const workspace = <K extends keyof SandboxWorkspaceWrite>(key: K) => readOption(config =>
+            (config["sandbox_workspace_write"] as Partial<SandboxWorkspaceWrite> | undefined)?.[key] ?? undefined);
+        const workspaceWritePolicy = readOption(config => config["sandbox_workspace_write"] ?? undefined) ? {
+            type: "workspaceWrite" as const,
+            // Codex resolves paths from files. CODEX_CONFIG roots may still be relative.
+            writableRoots: (workspace("writable_roots") ?? []).map(root =>
+                root === "~" || root.startsWith("~/") ? path.join(homedir(), root.slice(1)) : path.resolve(projectPath, root)),
+            networkAccess: workspace("network_access") ?? false,
+            excludeTmpdirEnvVar: workspace("exclude_tmpdir_env_var") ?? false,
+            excludeSlashTmp: workspace("exclude_slash_tmp") ?? false,
+        } : undefined;
+        const approvalsReviewer = readOption(config => (config["approvals_reviewer"] ?? undefined) as ModeConfig["approvalsReviewer"]);
+        const approvalPolicy = readOption(config => (config["approval_policy"] ?? undefined) as ModeConfig["approvalPolicy"]);
         // A layer's sandbox_mode selects legacy permissions and supersedes a lower layer's named profile.
         const defaultPermissionProfileId = readOption(config => {
             if (typeof config["default_permissions"] === "string") return config["default_permissions"];
-            if (typeof config["sandbox_mode"] === "string" && this.config["default_permissions"] == null) return null;
+            if (typeof config["sandbox_mode"] === "string" && this.config["default_permissions"] == null) {
+                return config["sandbox_mode"] === "workspace-write" ? ":workspace" : `:${config["sandbox_mode"]}`;
+            }
             return undefined;
-        }) ?? null;
+        }) ?? (workspaceWritePolicy || approvalPolicy || approvalsReviewer ? ":workspace" : null);
         // Thread responses retain per-turn overrides; profile modes use the configured approval defaults.
         const permissionProfileMetadata = {
             permissionProfiles,
-            modeRequirements,
+            modeRequirements: configRequirements?.requirements ?? null,
             defaultPermissionProfileId,
-            ...(effectiveConfig?.config?.approval_policy != null && {approvalPolicy: effectiveConfig.config.approval_policy}),
-            ...(effectiveConfig?.config?.approvals_reviewer != null && {approvalsReviewer: effectiveConfig.config.approvals_reviewer}),
+            ...(approvalPolicy && {approvalPolicy}),
+            ...(approvalsReviewer && {approvalsReviewer}),
+            ...(workspaceWritePolicy && {workspaceWritePolicy}),
         };
         return {effectiveConfig, projects, readOption, permissionProfileMetadata};
-    }
-
-    private async readModeRequirements(): Promise<ModeRequirements | null> {
-        let requirements;
-        try {
-            requirements = (await this.codexClient.configRequirementsRead())?.requirements;
-        } catch (error) {
-            // Without the requirements every mode stays offered, as before they were read.
-            logger.log("Could not read Codex config requirements", {error: String(error)});
-            return null;
-        }
-        if (!requirements) return null;
-        return {
-            allowedApprovalPolicies: requirements.allowedApprovalPolicies,
-            allowedApprovalsReviewers: requirements.allowedApprovalsReviewers ?? null,
-            allowedSandboxModes: requirements.allowedSandboxModes,
-        };
     }
 
     private async fetchPermissionProfiles(projectPath: string): Promise<PermissionProfileSummary[]> {
@@ -1673,11 +1684,10 @@ export class CodexAcpClient {
         return await this.runPromptTurn({
             threadId: request.sessionId,
             input: input,
-            // A sandboxPolicy override would clear the restored profile, including its managed restrictions.
+            // A live resume can keep old roots. Send the current set separately from persistent write grants.
+            runtimeWorkspaceRoots: [cwd, ...additionalDirectories],
             ...(agentMode && {approvalPolicy: agentMode.approvalPolicy, approvalsReviewer: agentMode.approvalsReviewer}),
-            ...(agentMode?.sandboxPolicy
-                ? {sandboxPolicy: addAdditionalDirectoriesToSandboxPolicy(agentMode.sandboxPolicy, additionalDirectories)}
-                : {runtimeWorkspaceRoots: [cwd, ...additionalDirectories]}),
+            ...(agentMode?.sandboxPolicy && {sandboxPolicy: agentMode.sandboxPolicy}),
             ...(agentMode?.permissionProfileId && {permissions: agentMode.permissionProfileId}),
             summary: disableSummary ? "none" : "auto",
             effort: effort,
@@ -1927,15 +1937,11 @@ export class CodexAcpClient {
 
 export type JsonObject = { [key in string]?: JsonValue }
 
-export type SessionConfig = {
+export type SessionConfig = ModeConfig & {
     config: JsonObject,
     skippedMcpServers: string[],
     mcpStartupFailures?: McpStartupResult["failed"],
     defaultPermissionProfileId?: string | null,
-    approvalPolicy?: AskForApproval,
-    approvalsReviewer?: ApprovalsReviewer,
-    permissionProfiles?: PermissionProfileSummary[],
-    modeRequirements?: ModeRequirements | null,
 }
 
 function buildPromptItems(prompt: acp.ContentBlock[]): UserInput[] {
@@ -2096,64 +2102,22 @@ function sameProviderConfig(left: GatewayConfig, right: GatewayConfig): boolean 
     return left.modelProvider === right.modelProvider && isDeepStrictEqual(left.config, right.config);
 }
 
-function readMetaAdditionalRoots(meta?: Record<string, unknown> | null): string[] | undefined {
-    const rawRoots = meta?.["additionalRoots"];
-    if (!Array.isArray(rawRoots)) {
-        return undefined;
-    }
-
-    return uniqueStrings(rawRoots
-        .filter((value): value is string => typeof value === "string")
-        .map(value => value.trim())
-        .filter(value => value.length > 0));
-}
-
-function readAdditionalDirectories(cwd: string, additionalDirectories?: string[],  meta?: Record<string, unknown> | null): string[] {
-    const rawDirectories = additionalDirectories ?? readMetaAdditionalRoots(meta);
-    if (!rawDirectories) {
-        return [];
-    }
-
-    const directories: string[] = [];
-    const seen = new Set<string>([cwd]);
-    for (const directory of rawDirectories) {
-        if (typeof directory !== "string") {
-            throw RequestError.invalidParams(undefined, "additionalDirectories entries must be strings");
-        }
-        if (directory.length === 0) {
-            throw RequestError.invalidParams(undefined, "additionalDirectories entries must not be empty");
-        }
-        if (!isAbsoluteProtocolPath(directory)) {
+function readAdditionalDirectories(
+    {cwd, additionalDirectories, _meta}: Pick<acp.NewSessionRequest, "cwd" | "additionalDirectories" | "_meta">,
+): string[] {
+    // The router already validates additionalDirectories. Only legacy roots bypass it.
+    if (additionalDirectories == null) {
+        const roots = _meta?.["additionalRoots"];
+        if (!Array.isArray(roots)) return [];
+        additionalDirectories = roots.filter((root): root is string => typeof root === "string")
+            .map(root => root.trim()).filter(Boolean);
+        if (additionalDirectories.some(root => !isAbsoluteProtocolPath(root))) {
             throw RequestError.invalidParams(undefined, "additionalDirectories entries must be absolute paths");
         }
-        if (!seen.has(directory)) {
-            seen.add(directory);
-            directories.push(directory);
-        }
     }
-
-    return directories;
-}
-
-function mergeSandboxWorkspaceWriteRoots(config: JsonObject, roots: string[]): JsonObject {
-    if (roots.length === 0) {
-        return config;
-    }
-
-    const existingSandboxConfig = isJsonObject(config["sandbox_workspace_write"])
-        ? config["sandbox_workspace_write"]
-        : {};
-    const existingWritableRoots = Array.isArray(existingSandboxConfig["writable_roots"])
-        ? existingSandboxConfig["writable_roots"].filter((value): value is string => typeof value === "string")
-        : [];
-
-    return {
-        ...config,
-        sandbox_workspace_write: {
-            ...existingSandboxConfig,
-            writable_roots: uniqueStrings([...existingWritableRoots, ...roots]),
-        },
-    };
+    const directories = new Set(additionalDirectories);
+    directories.delete(cwd);
+    return [...directories];
 }
 
 /** Keep turn-diff path resolution deterministic; cwd-relative paths are experimental in Codex 0.154. */
@@ -2166,24 +2130,6 @@ function forceGitRootTurnDiffPaths(config: JsonObject): JsonObject {
             cwd_relative_turn_diffs: false,
         },
     };
-}
-
-function addAdditionalDirectoriesToSandboxPolicy(
-    sandboxPolicy: SandboxPolicy,
-    additionalDirectories: string[]
-): SandboxPolicy {
-    if (additionalDirectories.length === 0 || sandboxPolicy.type !== "workspaceWrite") {
-        return sandboxPolicy;
-    }
-
-    return {
-        ...sandboxPolicy,
-        writableRoots: uniqueStrings([...sandboxPolicy.writableRoots, ...additionalDirectories]),
-    };
-}
-
-function uniqueStrings(values: string[]): string[] {
-    return Array.from(new Set(values));
 }
 
 function isJsonObject(value: JsonValue | undefined): value is JsonObject {

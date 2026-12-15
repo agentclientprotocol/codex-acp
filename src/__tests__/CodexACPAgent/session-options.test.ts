@@ -1,6 +1,6 @@
 import {mkdtemp, rm, writeFile} from "node:fs/promises";
-import {tmpdir} from "node:os";
-import {join} from "node:path";
+import {homedir, tmpdir} from "node:os";
+import {join, resolve} from "node:path";
 import {afterEach, describe, expect, it, onTestFinished, vi} from "vitest";
 import {OPENAI_PROVIDER_ID} from "../../CodexAcpClient";
 import {createTestModel} from "../acp-test-utils";
@@ -32,8 +32,8 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
     let h: PromptSession;
 
     async function connect(options: Parameters<typeof connectSession>[1] = {}) {
-        const start = vi.fn(async () => ({...codexResponse("thread/start") as object, model: "default"}));
-        const resume = vi.fn(async () => ({...codexResponse("thread/resume") as object, model: "advanced"}));
+        const start = vi.fn().mockResolvedValue({...codexResponse("thread/start") as object, model: "default"});
+        const resume = vi.fn().mockResolvedValue({...codexResponse("thread/resume") as object, model: "advanced"});
         h = await connectSession(version, {
             openSession: false,
             ...options,
@@ -74,14 +74,23 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         return h.turnStartParams.at(-1)!;
     }
 
+    function expectInheritedPermissions(turn: Record<string, unknown>) {
+        for (const key of ["sandboxPolicy", "permissions", "approvalsReviewer", "approvalPolicy"]) {
+            expect(turn).not.toHaveProperty(key);
+        }
+    }
+
+    const selectMode = (modeId: string) => version === 1
+        ? h.request("session/set_mode", {sessionId, modeId})
+        : h.request("session/set_config_option", {sessionId, ...idValue("mode", modeId)});
+
     it.each([{model: "default"}, {model_reasoning_effort: "medium"}])(
         "respects an explicit CODEX_CONFIG override %j on a cold resume", async codexConfig => {
-            await connect({codexConfig});
+            const {resume} = await connect({codexConfig});
             h.setCodexResponse("thread/read", async () => ({thread: {
                 ...createThread(), model: "advanced", reasoningEffort: "high", status: {type: "notLoaded"},
             }}));
-            const resume = vi.fn().mockResolvedValue({...codexResponse("thread/resume") as object, model: "default"});
-            h.setCodexResponse("thread/resume", resume);
+            resume.mockResolvedValue({...codexResponse("thread/resume") as object, model: "default"});
             const preview = await h.request("session/options", {cwd, sessionId});
             const restored = await h.request("session/resume", {cwd, sessionId, mcpServers: []});
             expect(resume.mock.calls[0]![0].config).toMatchObject(codexConfig);
@@ -89,46 +98,121 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         },
     );
 
-    it("keeps the saved model, effort and read-only mode from cold preview through the first turn", async () => {
-        await connect({codexConfig: {model_provider: "company"}});
+    it.each([
+        {mode: "read-only", access: "read", config: {}},
+        {mode: "agent", access: "write", config: {sandbox_workspace_write: {exclude_slash_tmp: true}}},
+        {mode: "workspace-write", access: "write", config: {approvals_reviewer: "user"}},
+    ])("keeps the saved model, effort and resolved $mode from cold preview through the first turn", async ({mode, access, config}) => {
+        const {resume} = await connect({codexConfig: {model_provider: "company", ...config}});
         const dir = await mkdtemp(join(tmpdir(), "stored-mode-"));
         onTestFinished(() => rm(dir, {recursive: true, force: true}));
         const path = join(dir, "rollout.jsonl");
-        await writeFile(path, JSON.stringify({type: "turn_context", payload: {
-            permission_profile: {type: "managed", file_system: {type: "restricted", entries: [{access: "read"}]}},
+        await writeFile(path, JSON.stringify({type: "event_msg", payload: {
+            type: "thread_settings_applied", thread_id: sessionId, thread_settings: {
+                collaboration_mode: {mode: "default"}, approvals_reviewer: "auto_review",
+                permission_profile: {type: "managed", file_system: {type: "restricted", entries: [{access}]}},
+            },
         }}));
         const saved = {modelProvider: "company", model: "advanced", reasoningEffort: "high"};
         const thread = {...createThread(), ...saved, path, status: {type: "notLoaded"}};
         h.setCodexResponse("config/read", async () => ({config: {model_provider: "company", model: "default", model_reasoning_effort: "medium"}}));
         h.setCodexResponse("thread/read", async () => ({thread}));
-        const resume = vi.fn().mockResolvedValue({...readOnly, ...saved, thread});
-        h.setCodexResponse("thread/resume", resume);
+        resume.mockResolvedValue({
+            ...codexResponse("thread/resume") as object, ...saved, thread,
+            sandbox: {type: access === "read" ? "readOnly" : "workspaceWrite"},
+            approvalsReviewer: config.approvals_reviewer ?? "auto_review",
+        });
         const params = {cwd, sessionId, additionalDirectories: ["/extra"]};
         const preview = await h.request("session/options", params);
         const restored = await h.request(version === 1 ? "session/load" : "session/resume", {...params, mcpServers: []});
-        for (const result of [preview, restored]) {
-            expect(result.configOptions).toContainEqual(expect.objectContaining({[idKey]: "model", currentValue: saved.model}));
-            expect(result.configOptions).toContainEqual(expect.objectContaining({[idKey]: "reasoning_effort", currentValue: saved.reasoningEffort}));
-            expect(result.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: "read-only"}));
-            if (version === 1) expect(result.modes.currentModeId).toBe("read-only");
-        }
+        expect(preview.configOptions).toEqual(restored.configOptions);
+        expect(preview.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: mode}));
+        if (version === 1) expect(preview.modes.currentModeId).toBe(mode);
         const [request] = resume.mock.calls[0]!;
         expect(request).toMatchObject({runtimeWorkspaceRoots: [cwd, "/extra"]});
         expect(request).not.toHaveProperty("modelProvider");
         expect(request.config).not.toHaveProperty("model_provider");
-        expect(request).not.toHaveProperty("config.sandbox_workspace_write");
+        expect(request.config.sandbox_workspace_write).toEqual(config.sandbox_workspace_write);
         const turn = await prompt(sessionId);
         expect(turn).toMatchObject({model: saved.model, effort: saved.reasoningEffort});
-        for (const key of ["sandboxPolicy", "permissions", "approvalsReviewer", "approvalPolicy"]) {
-            expect(turn).not.toHaveProperty(key);
-        }
+        expectInheritedPermissions(turn);
     });
 
-    it("does not substitute a writable mode when requirements exclude the saved read-only mode", async () => {
+    it.each([
+        {reviewer: "user", mode: "workspace-write", requirements: null},
+        {reviewer: "auto_review", mode: "agent", requirements: {allowedApprovalsReviewers: ["auto_review"]}},
+    ])("keeps configured permissions and extra directories on the first $mode prompt", async ({reviewer, mode, requirements}) => {
+        const {start} = await connect();
+        h.setCodexResponse("configRequirements/read", async () => ({requirements}));
+        h.setCodexResponse("config/read", async () => ({config: {
+            approval_policy: "never", sandbox_workspace_write: {writable_roots: ["/cache"], network_access: true},
+        }}));
+        start.mockResolvedValue({
+            ...codexResponse("thread/start") as object, model: "default", activePermissionProfile: null,
+            approvalPolicy: "never", approvalsReviewer: reviewer,
+            sandbox: {type: "workspaceWrite", writableRoots: ["/cache", "/extra"], networkAccess: true},
+        });
+        const params = {cwd, additionalDirectories: ["/extra"]};
+        const preview = await h.request("session/options", params);
+        const setup = await h.request("session/new", {...params, mcpServers: []});
+        expect(setup.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: mode}));
+        expect(preview.configOptions).toEqual(setup.configOptions);
+        const [request] = start.mock.calls[0]!;
+        expect(request.runtimeWorkspaceRoots).toEqual([cwd, "/extra"]);
+        expect(request.config).not.toHaveProperty("sandbox_workspace_write");
+        expect(request).not.toHaveProperty("approvalsReviewer");
+        expectInheritedPermissions(await prompt(sessionId));
+    });
+
+    it.each([
+        {initialMode: "read-only", modeId: "read-only"},
+        {initialMode: "workspace-write", modeId: "workspace-write"},
+        {initialMode: "agent-full-access", modeId: "read-only"},
+        {initialMode: "read-only", modeId: "workspace-write"},
+    ])("applies $modeId permissions with INITIAL_AGENT_MODE=$initialMode", async ({initialMode, modeId}) => {
+        vi.stubEnv("INITIAL_AGENT_MODE", initialMode);
+        onTestFinished(() => void vi.unstubAllEnvs());
+        await connect();
+        const setup = await h.request("session/new", {cwd, additionalDirectories: ["/extra"], mcpServers: []});
+        expect(setup.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: initialMode}));
+        if (initialMode !== modeId) await selectMode(modeId);
+        await prompt(sessionId);
+        const policies = h.turnStartParams.map(({approvalPolicy, approvalsReviewer, sandboxPolicy}) => ({
+            approvalPolicy, approvalsReviewer, sandboxPolicy,
+        }));
+        await expect(JSON.stringify(policies, null, 2) + "\n").toMatchFileSnapshot(`data/${modeId}-mode-policy.json`);
+    });
+
+    it("honors workspace settings from config and CODEX_CONFIG when switching from read-only", async () => {
+        const {resume} = await connect({codexConfig: {
+            sandbox_workspace_write: {writable_roots: ["../cache", "~/build"], exclude_slash_tmp: true},
+            "sandbox_workspace_write.exclude_tmpdir_env_var": true,
+        }});
+        h.setCodexResponse("config/read", async () => ({config: {
+            sandbox_workspace_write: {writable_roots: ["/old"], network_access: true, exclude_slash_tmp: false},
+        }}));
+        resume.mockResolvedValue(readOnly);
+        await h.request("session/resume", {sessionId, cwd, additionalDirectories: ["/extra"], mcpServers: []});
+        expect(resume.mock.calls[0]![0].config.sandbox_workspace_write).toMatchObject({
+            exclude_slash_tmp: true, exclude_tmpdir_env_var: true,
+        });
+        await selectMode(version === 1 ? "workspace-write" : "agent");
+        expect(await prompt(sessionId)).toMatchObject({
+            approvalsReviewer: version === 1 ? "user" : "auto_review",
+            runtimeWorkspaceRoots: [cwd, "/extra"],
+            sandboxPolicy: {
+                type: "workspaceWrite", writableRoots: [resolve(cwd, "../cache"), join(homedir(), "build")], networkAccess: true,
+                excludeSlashTmp: true, excludeTmpdirEnvVar: true,
+            },
+        });
+    });
+
+    it.each(["new", "resume"])("releases the thread if requirements exclude its read-only mode on %s", async operation => {
         await connect();
         h.setCodexResponse("configRequirements/read", async () => ({requirements: {allowedSandboxModes: ["workspace-write"]}}));
-        h.setCodexResponse("thread/resume", async () => readOnly);
-        await expect(h.request("session/resume", {sessionId, cwd, mcpServers: []})).rejects.toMatchObject({code: -32600});
+        h.setCodexResponse(operation === "new" ? "thread/start" : "thread/resume", async () => readOnly);
+        const params = {cwd, mcpServers: [], ...(operation === "resume" && {sessionId})};
+        await expect(h.request(`session/${operation}`, params)).rejects.toMatchObject({code: -32600});
         expect(h.backend).toHaveBeenCalledWith("thread/unsubscribe", {threadId: sessionId});
     });
 
@@ -157,16 +241,18 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
     });
 
     it.each([
-        {mode: "read-only", permissions: ":read-only", reviewer: "user", directories: ["/extra"]},
-        {mode: "workspace-write", permissions: ":workspace", reviewer: "user", directories: []},
-        {mode: "agent", permissions: ":workspace", reviewer: "auto_review", directories: []},
-    ])("forks the source's $mode selection and keeps the resolved profile on the first turn", async ({mode, permissions, reviewer, directories}) => {
+        {mode: "read-only", selection: {permissions: ":read-only"}, reviewer: "user", directories: ["/extra"]},
+        {mode: "workspace-write", selection: {sandbox: "workspace-write"}, reviewer: "user", directories: []},
+        {mode: "agent", selection: {sandbox: "workspace-write"}, reviewer: "auto_review", directories: []},
+    ])("forks the source's $mode selection and keeps the resolved profile on the first turn", async ({mode, selection, reviewer, directories}) => {
         await connect();
+        h.setCodexResponse("config/read", async () => ({config: {sandbox_workspace_write: {exclude_slash_tmp: true}}}));
         await h.request("session/new", {cwd, mcpServers: []});
         await h.request("session/set_config_option", {sessionId, ...idValue("mode", mode)});
         const thread = {...createThread(), id: "fork-id"};
         const fork = vi.fn().mockResolvedValue({
-            ...codexResponse("thread/start") as object, thread, activePermissionProfile: {id: permissions},
+            ...codexResponse("thread/start") as object, thread, activePermissionProfile: null,
+            sandbox: {type: mode === "read-only" ? "readOnly" : "workspaceWrite"},
             approvalPolicy: "on-request", approvalsReviewer: reviewer,
         });
         h.setCodexResponse("thread/fork", fork);
@@ -174,7 +260,7 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         const result = await h.request("session/fork", {cwd, sessionId, additionalDirectories: directories, mcpServers: []});
         const [request] = fork.mock.calls[0]!;
         expect(request).toMatchObject({
-            threadId: sessionId, cwd, permissions, approvalPolicy: "on-request", approvalsReviewer: reviewer,
+            threadId: sessionId, cwd, ...selection, approvalPolicy: "on-request", approvalsReviewer: reviewer,
             runtimeWorkspaceRoots: [cwd, ...directories],
         });
         expect(request).not.toHaveProperty("config.sandbox_workspace_write");
@@ -182,9 +268,7 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         const expected = expect.objectContaining({[idKey]: "mode", currentValue: mode});
         expect(result.configOptions).toContainEqual(expected);
         expect(preview.configOptions).toContainEqual(expected);
-        const turn = await prompt(result.sessionId);
-        expect(turn).not.toHaveProperty("sandboxPolicy");
-        expect(turn).not.toHaveProperty("permissions");
+        expectInheritedPermissions(await prompt(result.sessionId));
     });
 
     it("previews new and stored options without opening a thread or sending session updates", async () => {
@@ -378,10 +462,11 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
     it("previews the unnamed mode selected by a sandbox override over a configured permission profile", async () => {
         await connect({codexConfig: {sandbox_mode: "read-only"}});
         h.setCodexResponse("config/read", async () => ({config: {default_permissions: "dev"}}));
+        h.setCodexResponse("thread/start", async () => ({...readOnly, model: "default"}));
         h.setCodexResponse("permissionProfile/list", async () => ({data: [{id: "dev", allowed: true}], nextCursor: null}));
         const preview = await h.request("session/options", {cwd});
         const setup = await h.request("session/new", {cwd, mcpServers: []});
-        expect(preview.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: "agent"}));
+        expect(preview.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: "read-only"}));
         expect(preview.configOptions).toEqual(setup.configOptions);
     });
 
