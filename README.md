@@ -63,6 +63,10 @@ replace queued previews. See
 npx -y @agentclientprotocol/codex-acp@preview
 ```
 
+## Ephemeral sessions
+
+Request an in-memory Codex thread for one-off work. See [ephemeral sessions](docs/ephemeral-sessions.md).
+
 ## Authentication
 
 The adapter advertises ACP auth methods during initialization. Clients can authenticate with:

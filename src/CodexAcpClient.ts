@@ -1085,6 +1085,7 @@ export class CodexAcpClient {
     }
 
     async newSession(request: WithAcpMcpServers<acp.NewSessionRequest>): Promise<SessionMetadata> {
+        const ephemeral = readEphemeralSession(request._meta);
         const instructions = await this.resolveSessionInstructions(request, undefined, true);
         const additionalDirectories = readAdditionalDirectories(request);
         const developerInstructions = instructions?.developerInstructions;
@@ -1100,6 +1101,7 @@ export class CodexAcpClient {
             ...(additionalDirectories.length > 0 && {runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories]}),
             modelProvider: this.getModelProvider(),
             cwd: request.cwd,
+            ...(ephemeral && {ephemeral: true}),
             ...(developerInstructions !== undefined && {developerInstructions}),
             ...(skillRoots.length > 0 && {selectedCapabilityRoots: selectedCapabilityRoots(skillRoots)}),
         });
@@ -2100,6 +2102,17 @@ function buildGatewayConfig(params: GatewayRoutingParams): GatewayConfig {
  */
 function sameProviderConfig(left: GatewayConfig, right: GatewayConfig): boolean {
     return left.modelProvider === right.modelProvider && isDeepStrictEqual(left.config, right.config);
+}
+
+function readEphemeralSession(meta?: Record<string, unknown> | null): boolean {
+    const codexMeta = recordOrNull(meta?.["codex"]);
+    if (!codexMeta || !Object.hasOwn(codexMeta, "ephemeral")) return false;
+
+    const ephemeral = codexMeta["ephemeral"];
+    if (typeof ephemeral !== "boolean") {
+        throw RequestError.invalidParams(undefined, "_meta.codex.ephemeral must be a boolean");
+    }
+    return ephemeral;
 }
 
 function readAdditionalDirectories(

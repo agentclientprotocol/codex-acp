@@ -67,8 +67,8 @@ export function createTurn(status: TurnStatus, id = turnId, error: Turn["error"]
     };
 }
 
-function titleGenerationResponse(method: string, params?: {ephemeral?: boolean; threadId?: string}) {
-    if (method === "thread/start" && params?.ephemeral) {
+function titleGenerationResponse(method: string, params?: {ephemeral?: boolean; sandbox?: string; threadId?: string}) {
+    if (method === "thread/start" && params?.ephemeral && params.sandbox === "read-only") {
         return {thread: {...createThread(), id: titleThreadId, ephemeral: true}};
     }
     if (method === "turn/start" && params?.threadId === titleThreadId) {
