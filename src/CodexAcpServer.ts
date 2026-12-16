@@ -5354,13 +5354,12 @@ export class CodexAcpServer {
                     ?? (input.text.length > 0 ? [{ type: "text", text: input.text }] : []);
             }
             case "image":
-            case "audio":
-                return [{
-                    type: "text",
-                    text: "url" in input
-                        ? this.formatUriAsLink(input.type, input.url)
-                        : `${input.type}:${input.fileId}`,
-                }];
+            case "audio": {
+                if ("fileId" in input) return [{type: "text", text: `${input.type}:${input.fileId}`}];
+                const image = input.type === "image" && /^data:(image\/[\w.+-]+);base64,/i.exec(input.url);
+                if (image) return [{type: "image", mimeType: image[1]!, data: input.url.slice(image[0].length)}];
+                return [{type: "text", text: this.formatUriAsLink(input.type, input.url)}];
+            }
             case "localImage":
             case "localAudio":
             case "mention": {

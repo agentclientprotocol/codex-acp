@@ -1,13 +1,16 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, onTestFinished, vi } from "vitest";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { createCodexMockTestFixture, createTestModel } from "../acp-test-utils";
 import type { Model, Thread, ThreadGoal, UserInput } from "../../app-server/v2";
-import { codexResponse, createThread } from "./v2-prompt-harness";
+import { codexResponse, connectSession, createThread, createTurn, cwd, sessionId } from "./v2-prompt-harness";
 
 describe("CodexACPAgent - loadSession", () => {
-    it("preserves every native user input kind during history replay", async () => {
+    it.each([1, 2] as const)("preserves every native user input kind during ACP v%s history replay", async version => {
+        const literalImageLink = "[@image](data:image/png;base64,iVBORw0KGgo=)";
         const cases: Array<{input: UserInput, content: acp.ContentBlock}> = [
-            {input: {type: "text", text: "Request", text_elements: []}, content: {type: "text", text: "Request"}},
+            {input: {type: "text", text: literalImageLink, text_elements: []}, content: {type: "text", text: literalImageLink}},
+            {input: {type: "image", url: "data:image/png;base64,iVBORw0KGgo="}, content: {type: "image", mimeType: "image/png", data: "iVBORw0KGgo="}},
+            {input: {type: "image", url: "data:image/jpeg;base64,/9j/4AAQ"}, content: {type: "image", mimeType: "image/jpeg", data: "/9j/4AAQ"}},
             {input: {type: "image", url: "https://example.com/image.png"}, content: {type: "text", text: "[@image](https://example.com/image.png)"}},
             {input: {type: "image", fileId: "saved-image"}, content: {type: "text", text: "image:saved-image"}},
             {input: {type: "localImage", path: "/workspace/image #1.png"}, content: {type: "resource_link", name: "image #1.png", uri: "file:///workspace/image%20%231.png"}},
@@ -23,35 +26,21 @@ describe("CodexACPAgent - loadSession", () => {
             {input: {type: "localAudio", path: "audio.wav"}, content: {type: "text", text: "[@audio.wav](audio.wav)"}},
             {input: {type: "mention", name: "Relative file", path: "document.pdf"}, content: {type: "text", text: "[@Relative file](document.pdf)"}},
         ];
-        const fixture = createCodexMockTestFixture();
-        const agent = fixture.getCodexAcpAgent();
-        const client = fixture.getCodexAcpClient();
-        const appServer = fixture.getCodexAppServerClient();
-        client.readAuthRequirement = vi.fn().mockResolvedValue({required: false, account: null});
-        client.getAccount = vi.fn().mockResolvedValue({account: null, requiresOpenaiAuth: false});
-        client.listSkills = vi.fn().mockResolvedValue({data: []});
-        const model = createTestModel();
-        appServer.listModels = vi.fn().mockResolvedValue({data: [model], nextCursor: null});
-        const thread = {
-            id: "native-input-history", historyMode: "legacy", turns: [{
-                id: "turn-1", itemsView: "full", status: "completed", items: cases.map(({input}, index) => ({
-                    type: "userMessage", id: `native-${index}`, clientId: null, content: [input],
-                })),
-            }],
-        } as unknown as Thread;
-        appServer.threadResume = vi.fn().mockResolvedValue({
-            thread, model: model.id, modelProvider: "openai", cwd: "/workspace",
-            approvalPolicy: "never", sandbox: {type: "dangerFullAccess"}, reasoningEffort: model.defaultReasoningEffort,
-        });
-        appServer.threadReadWithHistory = vi.fn().mockResolvedValue({thread});
-        await agent.initialize({protocolVersion: 1, clientCapabilities: {}});
-        await agent.loadSession({sessionId: thread.id, cwd: "/workspace", mcpServers: []});
-        const updates = fixture.getAcpConnectionEvents([])
-            .filter(event => event.method === "sessionUpdate")
-            .map(event => event.args[0].update)
-            .filter(update => update.sessionUpdate === "user_message_chunk");
-        expect(updates.map(update => ({messageId: update.messageId, content: update.content}))).toEqual(
-            cases.map(({content}, index) => ({messageId: `native-${index}`, content})),
+        const client = await connectSession(version, {openSession: false});
+        onTestFinished(() => client.connection.close());
+        const thread = createThread();
+        thread.turns = [{
+            ...createTurn("completed"), itemsView: "full",
+            items: [{type: "userMessage", id: "native", clientId: "client", content: cases.map(({input}) => input)}],
+        }];
+        client.setCodexResponse("thread/read", async () => ({thread}));
+        if (version === 1) await client.request("session/load", {sessionId, cwd, mcpServers: []});
+        else await client.request("session/resume", {sessionId, cwd, replayFrom: {type: "start"}});
+
+        const chunks = client.scopedUpdates.map(({update}) => update).filter(update => update.sessionUpdate === "user_message_chunk");
+        const messageId = version === 1 ? "native" : "client";
+        expect(chunks).toEqual(
+            cases.map(({content}) => ({sessionUpdate: "user_message_chunk", messageId, content})),
         );
     });
 
