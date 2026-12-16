@@ -1,7 +1,7 @@
 import * as rpc from "vscode-jsonrpc/node";
 import type {Message} from "vscode-jsonrpc/node";
 import type {MessageConnection} from "vscode-jsonrpc/node";
-import {spawn, type ChildProcessWithoutNullStreams} from "node:child_process";
+import {spawn, type ChildProcess, type ChildProcessWithoutNullStreams, type SpawnOptions} from "node:child_process";
 import {createRequire} from "node:module";
 import crossSpawn from "cross-spawn";
 
@@ -70,18 +70,24 @@ export function startCodexConnection(
 
 /** Runs the Codex binary at `codexPath` with `args`, else the bundled `@openai/codex`. */
 export function spawnCodexProcess(
+    codexPath: string | undefined, args: string[], env: NodeJS.ProcessEnv,
+): ChildProcessWithoutNullStreams;
+export function spawnCodexProcess(
+    codexPath: string | undefined, args: string[], env: NodeJS.ProcessEnv, stdio: "inherit",
+): ChildProcess;
+export function spawnCodexProcess(
     codexPath: string | undefined,
     args: string[],
     env: NodeJS.ProcessEnv,
-): ChildProcessWithoutNullStreams {
+    stdio: "pipe" | "inherit" = "pipe",
+): ChildProcess {
+    const options: SpawnOptions = {env, stdio};
     if (codexPath) {
         // cross-spawn runs `.cmd` shims through cmd.exe with correct escaping for the TOML hook override.
-        return process.platform === "win32"
-            ? crossSpawn(codexPath, args, {env}) as ChildProcessWithoutNullStreams
-            : spawn(codexPath, args, {env});
+        return process.platform === "win32" ? crossSpawn(codexPath, args, options) : spawn(codexPath, args, options);
     }
     const bundledCodexPath = require.resolve("@openai/codex/bin/codex.js");
-    return spawn(process.execPath, [bundledCodexPath, ...args], {env});
+    return spawn(process.execPath, [bundledCodexPath, ...args], options);
 }
 
 /**
