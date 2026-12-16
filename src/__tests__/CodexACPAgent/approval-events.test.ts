@@ -14,6 +14,7 @@ import {
 import type {SessionState} from "../../CodexAcpServer";
 import {AgentMode} from "../../AgentMode";
 import {ApprovalOptionId} from "../../permissions/option-ids";
+import {commandExecutionItem} from "./v2-prompt-harness";
 
 type CommandParams = CommandExecutionRequestApprovalParams & {
     additionalPermissions?: AdditionalPermissionProfile | null;
@@ -108,12 +109,13 @@ describe("Approval Events", () => {
     }
 
     describe("command approvals", () => {
+        const startedCommand = "/bin/bash -lc 'cat first.test; cat second.test'";
         it.each([
-            ["unifiedExecStartup", "exec_command"],
-            ["unifiedExecInteraction", "write_stdin"],
-            ["agent", undefined],
-            ["userShell", undefined],
-        ] as const)("uses only a known tool name for %s command approvals", async (source, name) => {
+            ["unifiedExecStartup", "exec_command", startedCommand, "cat first.test; cat second.test"],
+            ["unifiedExecInteraction", "write_stdin", "/bin/zsh -c npm test", "npm test"],
+            ["agent", undefined, "powershell.exe -Command Get-Date", "powershell.exe -Command Get-Date"],
+            ["userShell", undefined, "", "Run command"],
+        ] as const)("preserves the tool name and requested command for a started %s call", async (source, name, command, title) => {
             const prompt = setupSessionWithPendingPrompt();
             fixture.sendServerNotification({
                 method: "item/started",
@@ -121,69 +123,21 @@ describe("Approval Events", () => {
                     threadId: sessionId,
                     turnId: "turn-1",
                     startedAtMs: 0,
-                    item: {
-                        type: "commandExecution",
-                        id: "command-item",
-                        pluginId: null,
-                        scriptPath: null,
-                        command: "npm test",
-                        cwd: "/workspace",
-                        processId: null,
-                        source,
-                        status: "inProgress",
-                        commandActions: [],
-                        aggregatedOutput: null,
-                        exitCode: null,
-                        durationMs: null,
-                    },
+                    item: {...commandExecutionItem("command-item"), source, command: startedCommand},
                 },
             });
             await fixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
-            fixture.clearAcpConnectionDump();
+            const start = fixture.getAcpConnectionEvents([]).find(event => event.args[0]?.update?.sessionUpdate === "tool_call");
+            expect(start?.args[0].update.rawInput).toEqual({command: startedCommand, cwd: "/workspace"});
             fixture.setPermissionResponse({outcome: {outcome: "selected", optionId: ApprovalOptionId.AllowOnce}});
 
-            await fixture.sendServerRequest("item/commandExecution/requestApproval", commandParams(["accept", "cancel"]));
+            await fixture.sendServerRequest("item/commandExecution/requestApproval", commandParams(["accept", "cancel"], {command}));
 
-            expect(permissionRequest().toolCall.name).toBe(name);
-            await finish(prompt);
-        });
-
-        it("keeps the status and the title of a started command and carries the raw input", async () => {
-            const prompt = setupSessionWithPendingPrompt();
-            fixture.sendServerNotification({
-                method: "item/started",
-                params: {
-                    threadId: sessionId,
-                    turnId: "turn-1",
-                    startedAtMs: 0,
-                    item: {
-                        type: "commandExecution",
-                        id: "command-item",
-                        pluginId: null,
-                        scriptPath: null,
-                        command: "npm test",
-                        cwd: "/workspace",
-                        processId: null,
-                        source: "agent",
-                        status: "inProgress",
-                        commandActions: [],
-                        aggregatedOutput: null,
-                        exitCode: null,
-                        durationMs: null,
-                    },
-                },
-            });
-            await fixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
-            fixture.clearAcpConnectionDump();
-            fixture.setPermissionResponse({outcome: {outcome: "selected", optionId: ApprovalOptionId.AllowOnce}});
-
-            await fixture.sendServerRequest("item/commandExecution/requestApproval", commandParams(["accept", "cancel"]));
-
-            // The request carries the title that the tool call already shows, so the client keeps it.
             expect(permissionRequest().toolCall).toEqual({
                 toolCallId: "command-item",
-                title: "npm test",
-                rawInput: {command: "npm test", cwd: "/workspace"},
+                name,
+                title,
+                rawInput: {command, cwd: "/workspace"},
             });
             await finish(prompt);
         });
@@ -211,7 +165,7 @@ describe("Approval Events", () => {
                     kind: "execute",
                     status: "pending",
                     title: "Run command with file reads",
-                    rawInput: {command: "npm test", cwd: "/workspace"},
+                    rawInput: {command: "/bin/zsh -c npm test", cwd: "/workspace"},
                     locations: [{path: "/workspace/src/a.ts"}, {path: "/workspace/src"}],
                 },
                 options: [
@@ -502,7 +456,7 @@ describe("Approval Events", () => {
             )).toEqual({decision: "acceptForSession"});
             expect(permissionRequest()).toMatchObject({
                 toolCall: {
-                    rawInput: {command: "npm test", cwd: "/workspace", additionalPermissions},
+                    rawInput: {command: "/bin/zsh -c npm test", cwd: "/workspace", additionalPermissions},
                     locations: [{path: "/outside/read"}],
                     content: [{type: "content", content: {type: "text", text: "Enable network access"}}],
                 },
