@@ -32,7 +32,9 @@
             "host": "api.example.com",
             "protocol": "https",
             "port": 443
-          }
+          },
+          "targetItemId": null,
+          "reviewStatus": "denied"
         }
       }
     }
