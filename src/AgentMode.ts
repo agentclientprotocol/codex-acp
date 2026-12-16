@@ -101,6 +101,17 @@ export class AgentMode {
         "danger-full-access",
     );
 
+    static readonly ExternalSandbox = new AgentMode(
+        "external-sandbox",
+        "Host sandbox",
+        "The host isolates commands; untrusted commands and changes require approval.",
+        "standard",
+        "untrusted",
+        "user",
+        {type: "externalSandbox", networkAccess: "enabled"},
+        null,
+    );
+
     static DEFAULT_AGENT_MODE = AgentMode.Agent;
 
     get codexProfileId(): string {
@@ -206,6 +217,7 @@ export class AgentMode {
             AgentMode.WorkspaceWrite.withWorkspacePolicy(workspaceWritePolicy),
             AgentMode.Agent.withWorkspacePolicy(workspaceWritePolicy),
             AgentMode.AgentFullAccess,
+            ...(process.env["CODEX_ACP_EXTERNAL_SANDBOX"] === "true" ? [AgentMode.ExternalSandbox] : []),
             ...profileModes,
         ];
         if (!modeRequirements) return modes;
