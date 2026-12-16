@@ -51,15 +51,20 @@ describe.each([1, 2] as const)("predicted follow-up prompt over ACP v%i", (proto
     afterEach(() => {
         closeClient?.();
         closeClient = null;
+        vi.unstubAllEnvs();
         vi.clearAllMocks();
     });
 
     let sampleParams: Array<Record<string, unknown>> = [];
 
-    function connect(air: boolean) {
+    function connect(air: boolean, standard = false) {
+        const capabilities = {
+            ...(air ? airCapabilities : {}),
+            ...(standard ? {session: {promptSuggestions: {}}} : {}),
+        };
         sampleParams = [];
         return connectSession(protocolVersion, {
-            ...(air ? {clientCapabilities: airCapabilities, v1ClientCapabilities: airCapabilities} : {}),
+            clientCapabilities: capabilities, v1ClientCapabilities: capabilities,
             codexResponses: {
                 "thread/sample": async params => {
                     sampleParams.push(params as Record<string, unknown>);
@@ -75,6 +80,23 @@ describe.each([1, 2] as const)("predicted follow-up prompt over ACP v%i", (proto
             },
         });
     }
+
+    it.each([false, true])("publishes only standard suggestions when negotiated (AIR: %s)", async air => {
+        const client = await connect(air, true);
+        closeClient = () => client.connection.close();
+        const standard = () => client.scopedUpdates.flatMap(({update}) =>
+            update.sessionUpdate === "prompt_suggestions_update" ? [update.suggestions] : []);
+
+        await runTurn(client, protocolVersion, 0, "Fix the bug", "Fixed the bug.");
+        const suggestion = [{prompt: [{type: "text", text: "Run the tests"}]}];
+        await vi.waitFor(() => expect(standard()).toEqual([suggestion]));
+        expect(sampleParams).toMatchObject([{threadId: sessionId, expectedTurnId: "turn-1"}]);
+
+        await runTurn(client, protocolVersion, 1, "Run the tests", "Tests pass.");
+        await vi.waitFor(() => expect(standard()).toEqual([suggestion, [], suggestion]));
+        expect(sampleParams).toHaveLength(2);
+        expect(suggestionUpdates(client)).toEqual([]);
+    });
 
     /** An AIR client gets the prediction after a turn and a clear when the next prompt starts. */
     it("publishes after a turn and clears on the next prompt", async () => {
@@ -103,14 +125,15 @@ describe.each([1, 2] as const)("predicted follow-up prompt over ACP v%i", (proto
         expect(sampleParams[0]).toMatchObject({threadId: sessionId, expectedTurnId: "turn-1"});
     });
 
-    /** A client that is not AIR never receives a prediction and no sample is requested. */
-    it("sends nothing to a client that is not AIR", async () => {
-        const client = await connect(false);
+    it.each([false, true])("skips sampling without opt-in or when disabled (disabled: %s)", async disabled => {
+        if (disabled) vi.stubEnv("CODEX_ACP_PROMPT_SUGGESTIONS", "false");
+        const client = await connect(disabled, disabled);
         closeClient = () => client.connection.close();
 
         await runTurn(client, protocolVersion, 0, "Fix the bug", "Fixed the bug.");
         await settle();
 
+        expect(client.scopedUpdates.some(({update}) => update.sessionUpdate === "prompt_suggestions_update")).toBe(false);
         expect(suggestionUpdates(client)).toEqual([]);
         expect(sampleParams).toEqual([]);
     });
