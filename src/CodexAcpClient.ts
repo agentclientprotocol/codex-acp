@@ -1430,10 +1430,14 @@ export class CodexAcpClient {
                 ...(configured.some(server => server.bridged) && {
                     features: {...(isJsonObject(features) ? features : {}), [STATELESS_MCP_FEATURE]: true},
                 }),
-                ...(configured.length > 0 && {mcp_servers: {
-                    ...(isJsonObject(localServers) ? localServers : {}),
-                    ...Object.fromEntries(configured.map(({name, config}) => [name, config])),
-                }}),
+                ...(configured.length > 0 && {
+                    mcp_servers: {
+                        ...(isJsonObject(localServers) ? localServers : {}),
+                        ...Object.fromEntries(configured.map(({name, config}) => [name, config])),
+                    },
+                    // Unsubscribing otherwise keeps the thread and its session-scoped MCP processes loaded for the unload delay.
+                    thread_unload_delay_secs: 0,
+                }),
             },
             skippedMcpServers,
             ...(failures.length > 0 && {mcpStartupFailures: failures}),

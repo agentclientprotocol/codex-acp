@@ -49,6 +49,55 @@ describeIntegration("integration: session close background cleanup", () => {
         }
     });
 
+    it("stops a session-scoped stdio MCP server when the session closes", async () => {
+        const mock = await startMockResponsesServer();
+        let agent: Awaited<ReturnType<typeof spawnAgent>> | undefined;
+        let pid: number | undefined;
+        try {
+            agent = await spawnAgent();
+            await connectAndLogin(agent, mock.baseUrl);
+            const pidFile = path.join(agent.workspaceDir, "mcp.pid");
+            const serverScript = path.join(agent.workspaceDir, "stub-mcp.cjs");
+            fs.writeFileSync(serverScript, [
+                "const fs = require('node:fs');",
+                `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+                "let pending = '';",
+                "process.stdin.setEncoding('utf8');",
+                "process.stdin.on('data', chunk => {",
+                "  pending += chunk;",
+                "  let lineEnd;",
+                "  while ((lineEnd = pending.indexOf('\\n')) >= 0) {",
+                "    const line = pending.slice(0, lineEnd).trim();",
+                "    pending = pending.slice(lineEnd + 1);",
+                "    if (!line) continue;",
+                "    const message = JSON.parse(line);",
+                "    if (message.id === undefined) continue;",
+                "    const result = message.method === 'initialize'",
+                "      ? {protocolVersion: '2024-11-05', capabilities: {tools: {}}, serverInfo: {name: 'close-test', version: '1.0.0'}}",
+                "      : message.method === 'tools/list' ? {tools: []} : {};",
+                "    process.stdout.write(JSON.stringify({jsonrpc: '2.0', id: message.id, result}) + '\\n');",
+                "  }",
+                "});",
+            ].join("\n"));
+            const {sessionId} = await agent.connection.request(acp.methods.agent.session.new, {
+                cwd: agent.workspaceDir,
+                mcpServers: [{name: "close-test-mcp", command: process.execPath, args: [serverScript], env: []}],
+            });
+            await vi.waitFor(() => expect(fs.existsSync(pidFile)).toBe(true), {timeout: 10_000});
+            pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+            expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
+            expect(processStatus(pid).running).toBe(true);
+
+            await agent.connection.request(acp.methods.agent.session.close, {sessionId});
+
+            await vi.waitFor(() => expect(processStatus(pid!).running).toBe(false), {timeout: 10_000});
+            expectNoUnscriptedModelRequests(mock);
+        } finally {
+            if (pid !== undefined && Number.isSafeInteger(pid) && pid > 0 && processStatus(pid).running) process.kill(pid, "SIGTERM");
+            await stopAll(agent, mock);
+        }
+    });
+
     it("lists, resumes, and individually stops real ACP v2 background terminals", async () => {
         const mock = await startMockResponsesServer();
         const temp = path.join(process.cwd(), "tmp");

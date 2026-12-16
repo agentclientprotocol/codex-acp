@@ -32,7 +32,8 @@
             "url": "https://example.com/mcp",
             "http_headers": {}
           }
-        }
+        },
+        "thread_unload_delay_secs": 0
       },
       "approvalsReviewer": "auto_review",
       "modelProvider": null,
