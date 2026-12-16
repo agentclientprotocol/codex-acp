@@ -196,4 +196,13 @@ describe('MCP server config from ACP v1 and v2 session requests', () => {
             env: [{name: "EXAMPLE", value: "first"}, {name: "EXAMPLE", value: "last"}]}]);
         expect(config["mcp_servers"]).toMatchObject({files: {env: {EXAMPLE: "last"}}});
     });
+
+    it('unloads a thread with ACP MCP servers as soon as it is unsubscribed, and leaves other threads alone', async () => {
+        expect(await startSessionWithMcpServers([{type: "stdio", name: "files", command: "/usr/bin/mcp-files"}]))
+            .toMatchObject({thread_unload_delay_secs: 0});
+        expect(await startSessionWithMcpServers(undefined)).not.toHaveProperty("thread_unload_delay_secs");
+        expect(await startSessionWithMcpServers([])).not.toHaveProperty("thread_unload_delay_secs");
+        expect(await startSessionWithMcpServers([{type: "stdio", name: "existing", command: "/usr/bin/mcp-files"}], ["existing"]))
+            .not.toHaveProperty("thread_unload_delay_secs");
+    });
 });
