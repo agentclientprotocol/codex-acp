@@ -99,6 +99,7 @@ export class CodexSubagentEventRouter {
     private static readonly DEFAULT_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
 
     private readonly children = new Map<string, NativeSubagent>();
+    private readonly backgroundThreads = new Set<string>();
     private readonly pendingSpawns = new Map<string, PendingSubagent>();
     private readonly terminalPendingSpawns = new Map<string, EndedSpawn>();
     private readonly waiters = new Set<() => void>();
@@ -170,7 +171,7 @@ export class CodexSubagentEventRouter {
             const state = terminalStateFromTurn(notification.params.turn.status);
             if (!state) return childTurn;
             if (notification.params.threadId === this.rootSessionId) {
-                if (state !== "completed") await this.finishOutstanding(state);
+                if (state !== "completed") await this.finishOutstanding(state, "foreground");
             }
             else {
                 if (this.pendingSpawns.has(notification.params.threadId)) {
@@ -248,6 +249,7 @@ export class CodexSubagentEventRouter {
                     representedSpawn = true;
                     continue;
                 }
+                if (this.isBackgroundThread(parentThreadId)) this.backgroundThreads.add(childSessionId);
                 const model = this.takeEarlyModel(childSessionId);
                 this.pendingSpawns.set(childSessionId, {
                     parentThreadId,
@@ -308,7 +310,8 @@ export class CodexSubagentEventRouter {
             const state = terminalStateFromTurn(notification.params.turn.status);
             if (state === undefined) return [];
             if (notification.params.threadId === this.rootSessionId && state !== "completed") {
-                return [...this.children.keys()].flatMap(threadId => this.closingChildSession(threadId, state));
+                return [...this.children.keys()].flatMap(threadId => this.isBackgroundThread(threadId)
+                    ? [] : this.closingChildSession(threadId, state));
             }
             return this.closingChildSession(notification.params.threadId, state);
         }
@@ -369,23 +372,31 @@ export class CodexSubagentEventRouter {
         return SubagentActivityReporter.activity(item, "completed", report);
     }
 
-    /** The caller finalizes pending child updates before closing timed-out sessions. */
-    async wait(
-        signal: AbortSignal,
-        timeoutMs = CodexSubagentEventRouter.DEFAULT_WAIT_TIMEOUT_MS,
+    /** The caller finalizes pending child updates before closing timed-out foreground sessions. */
+    wait(signal: AbortSignal, timeoutMs = CodexSubagentEventRouter.DEFAULT_WAIT_TIMEOUT_MS): Promise<"settled" | "aborted" | "timed_out"> {
+        return this.waitForChildren("foreground", timeoutMs, signal);
+    }
+
+    /** Wait before replacing the app-server, which would stop all of its children. */
+    async waitForOutstanding(timeoutMs = CodexSubagentEventRouter.DEFAULT_WAIT_TIMEOUT_MS): Promise<boolean> {
+        return await this.waitForChildren("all", timeoutMs) === "settled";
+    }
+
+    private async waitForChildren(
+        scope: "foreground" | "all", timeoutMs: number, signal?: AbortSignal,
     ): Promise<"settled" | "aborted" | "timed_out"> {
         const deadline = Date.now() + timeoutMs;
-        while (this.hasOutstanding()) {
-            if (signal.aborted) return "aborted";
+        while (scope === "all" ? this.hasOutstanding() : this.hasForegroundWork()) {
+            if (signal?.aborted) return "aborted";
             const remainingMs = deadline - Date.now();
             if (remainingMs <= 0) {
-                logger.log(`Timed out waiting for subagents in session ${this.rootSessionId}; marking them failed`);
+                logger.log(`Timed out waiting for subagents in session ${this.rootSessionId}`);
                 return "timed_out";
             }
             const changed = await new Promise<boolean>((resolve) => {
                 const timeout = setTimeout(() => {
                     this.waiters.delete(onChange);
-                    signal.removeEventListener("abort", onAbort);
+                    signal?.removeEventListener("abort", onAbort);
                     resolve(false);
                 }, remainingMs);
                 const onAbort = () => {
@@ -395,28 +406,53 @@ export class CodexSubagentEventRouter {
                 };
                 const onChange = () => {
                     clearTimeout(timeout);
-                    signal.removeEventListener("abort", onAbort);
+                    signal?.removeEventListener("abort", onAbort);
                     resolve(true);
                 };
                 this.waiters.add(onChange);
-                signal.addEventListener("abort", onAbort, {once: true});
+                signal?.addEventListener("abort", onAbort, {once: true});
             });
             if (!changed) {
-                logger.log(`Timed out waiting for subagents in session ${this.rootSessionId}; marking them failed`);
+                logger.log(`Timed out waiting for subagents in session ${this.rootSessionId}`);
                 return "timed_out";
             }
         }
         return "settled";
     }
 
-    async finishOutstanding(state: SubagentState): Promise<void> {
-        this.earlyThreadModels.clear();
-        this.spawnsInFlight.clear();
+    /** Keep children from a completed parent alive across later parent turns. */
+    moveOutstandingToBackground(): void {
+        for (const threadId of this.pendingSpawns.keys()) this.backgroundThreads.add(threadId);
+        for (const [threadId, child] of this.children) {
+            if (child.terminalState === undefined) this.backgroundThreads.add(threadId);
+        }
+        this.notifyWaiters();
+    }
+
+    isBackgroundThread(threadId: string): boolean {
+        return this.backgroundThreads.has(threadId);
+    }
+
+    backgroundSessionIds(): ReadonlySet<string> {
+        const ids = new Set<string>();
+        for (const threadId of this.backgroundThreads) {
+            const child = this.children.get(threadId);
+            if (child !== undefined) ids.add(child.sessionId);
+        }
+        return ids;
+    }
+
+    async finishOutstanding(state: SubagentState, scope: "foreground" | "background" | "all" = "all"): Promise<void> {
+        if (scope !== "background") {
+            this.earlyThreadModels.clear();
+            this.spawnsInFlight.clear();
+        }
+        const inScope = (threadId: string) => scope === "all" || this.isBackgroundThread(threadId) === (scope === "background");
         for (const childSessionId of [...this.pendingSpawns.keys()]) {
-            this.finishPending(childSessionId);
+            if (inScope(childSessionId)) this.finishPending(childSessionId);
         }
         for (const childSessionId of [...this.children.keys()].reverse()) {
-            await this.finish(childSessionId, state);
+            if (inScope(childSessionId)) await this.finish(childSessionId, state);
         }
     }
 
@@ -441,6 +477,7 @@ export class CodexSubagentEventRouter {
         const inferredParent = this.parentForPath(path);
         const parentThreadId = pending?.parentThreadId ?? inferredParent.threadId;
         const parentSessionId = pending?.parentSessionId ?? inferredParent.sessionId;
+        if (this.isBackgroundThread(parentThreadId)) this.backgroundThreads.add(childSessionId);
         const task = pending?.task ?? `Delegated task for ${name}`;
         const model = preferredModel(
             pending ? pending.model : this.takeEarlyModel(childSessionId),
@@ -527,6 +564,7 @@ export class CodexSubagentEventRouter {
                 task: reopened.task,
                 capabilities: {},
             }, parentSessionId);
+            this.inheritParentScope(childThreadId, reopened.parentThreadId);
             this.children.set(childThreadId, reopened);
             this.terminalPendingSpawns.delete(childThreadId);
             await this.reportModel(childThreadId, reopened.sessionId);
@@ -556,7 +594,13 @@ export class CodexSubagentEventRouter {
             child.terminalState = previousState;
             throw error;
         }
+        this.inheritParentScope(childThreadId, child.parentThreadId);
         await this.reportModel(childThreadId, child.sessionId);
+    }
+
+    private inheritParentScope(threadId: string, parentThreadId: string): void {
+        if (this.isBackgroundThread(parentThreadId)) this.backgroundThreads.add(threadId);
+        else this.backgroundThreads.delete(threadId);
     }
 
     /** Takes a model that Codex reports for a child thread, when its source does not rank below the known one. */
@@ -612,10 +656,15 @@ export class CodexSubagentEventRouter {
         this.materializationWaiters.delete(childThreadId);
     }
 
-    /** Some native subagent has not ended yet. */
     hasOutstanding(): boolean {
         return this.pendingSpawns.size > 0
             || [...this.children.values()].some(child => child.terminalState === undefined);
+    }
+
+    hasForegroundWork(): boolean {
+        return [...this.pendingSpawns.keys()].some(threadId => !this.isBackgroundThread(threadId))
+            || [...this.children].some(([threadId, child]) =>
+                child.terminalState === undefined && !this.isBackgroundThread(threadId));
     }
 
     private notifyWaiters(): void {
