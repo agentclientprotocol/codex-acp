@@ -1616,7 +1616,8 @@ The adapter sends these keys only to AIR:
 
 ## Predicted follow-up prompt
 
-After a turn ends normally, the adapter sends AIR the prompt the user is most likely to send next:
+When AIR advertises [ACP prompt suggestions](prompt-suggestions.md), the adapter uses only that format.
+For older AIR clients, a normal turn can produce the following update:
 
 ```json
 {"sessionUpdate": "session_info_update", "_meta": {"promptSuggestions": {"suggestions": [{"text": "Run the tests"}]}}}

@@ -5075,11 +5075,16 @@ export class CodexAcpServer {
     }
 
     private createPromptSuggestions(sessionState: SessionState): PromptSuggestionGenerator | undefined {
-        if (!sessionState.clientCapabilities.airClient || !promptSuggestionsEnabled()) return undefined;
+        const standard = this.clientCapabilities?.session?.promptSuggestions != null;
+        if (!promptSuggestionsEnabled() || (!standard && !sessionState.clientCapabilities.airClient)) return undefined;
         return new PromptSuggestionGenerator(
             this.codexAcpClient.appServerClient,
             async text => {
-                await new ACPSessionConnection(this.connection, sessionState.sessionId).update({
+                const session = new ACPSessionConnection(this.connection, sessionState.sessionId);
+                await session.update(standard ? {
+                    sessionUpdate: "prompt_suggestions_update",
+                    suggestions: text === null ? [] : [{prompt: [{type: "text", text}]}],
+                } : {
                     sessionUpdate: "session_info_update",
                     _meta: promptSuggestionsMeta(text),
                 });
