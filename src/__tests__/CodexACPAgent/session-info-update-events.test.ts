@@ -127,6 +127,30 @@ describe("CodexEventHandler - session info updates", () => {
         }
     });
 
+    it.each([1, 2] as const)("titles an ACP v%i session after its prompt when title generation is off", async version => {
+        vi.stubEnv("CODEX_ACP_SESSION_TITLES", "false");
+        const client = await connectSession(version);
+        try {
+            const start = vi.spyOn(client.appServer, "turnStart");
+            client.setTurnStart(async () => ({turn: createTurn("inProgress")}));
+            const response = client.sendPrompt([{type: "text", text: "Fix the flaky test in CI"}]);
+            await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
+            const main = start.mock.calls[0]![0];
+            const user = {type: "userMessage" as const, id: "user", clientId: main.clientUserMessageId ?? null, content: main.input};
+            client.emit(turnStarted());
+            client.emit(itemStarted(user));
+            client.emit(itemCompleted(user));
+            client.emit(turnCompleted());
+            await response;
+            await client.promptRunFinished();
+            await vi.waitFor(() => expect(publishedTitles(client)).toEqual(["Fix the flaky test in CI"]));
+            expect(start).toHaveBeenCalledTimes(1);
+        } finally {
+            client.connection.close();
+            vi.unstubAllEnvs();
+        }
+    });
+
     it("uses the first user prompt as a fallback session title", async () => {
         const { mockFixture } = setupPromptTestSession({
             sessionId,
