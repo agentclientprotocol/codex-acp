@@ -17,7 +17,7 @@
           "kind": "execute",
           "status": "pending",
           "rawInput": {
-            "command": "ls -la",
+            "command": "/bin/zsh -lc 'ls -la'",
             "cwd": "/workspace"
           }
         },

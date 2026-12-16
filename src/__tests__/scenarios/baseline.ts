@@ -111,12 +111,6 @@ const FILE_CHANGE_PATHS: Record<string, string[]> = {
     "h-fc": ["/workspace/src/app.ts"],
 };
 
-/** The command that Codex ran, where the baseline sent the parsed action in `rawInput`, by scenario and tool call id. */
-const EXECUTED_COMMANDS: Record<string, Record<string, string>> = {
-    "command-output-stdin": {"cmd-1": "/bin/zsh -lc 'npm test'"},
-    "history-replay": {"h-cmd": "/bin/zsh -lc 'npm test'"},
-};
-
 /**
  * The bug fixes of the compatibility rule that change the messages of the scenarios:
  * - the MCP startup tool call id is unique, so it ends with a random id;
@@ -129,7 +123,6 @@ const EXECUTED_COMMANDS: Record<string, Record<string, string>> = {
  */
 function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMessage[] {
     const results = {...DYNAMIC_TOOL_RESULTS[scenario]};
-    const executed = EXECUTED_COMMANDS[scenario] ?? {};
     return messages.map(message => {
         if (scenario === "history-replay" && message.method === "session/load") {
             const params = message.params as Json;
@@ -149,7 +142,10 @@ function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMe
         const paths = FILE_CHANGE_PATHS[toolCallId];
         if (update["kind"] === "edit" && paths) fixed["locations"] = paths.map(path => ({path}));
         if (/^mcp_startup\.[^.]+$/.test(toolCallId)) fixed["toolCallId"] = `${toolCallId}.<uuid>`;
-        const input = update["rawInput"] as {server: string; tool: string} | undefined;
+        const input = update["rawInput"] as {server?: string; tool?: string; command?: string} | undefined;
+        if ((toolCallId === "cmd-1" || toolCallId === "h-cmd") && input?.command === "npm test") {
+            fixed["rawInput"] = {...input, command: "/bin/zsh -lc 'npm test'"};
+        }
         if ((update["_meta"] as Json | undefined)?.["is_mcp_tool_call"] === true && input
             && update["title"] === `mcp.${input.server}.${input.tool}`) {
             fixed["title"] = `${input.server}: ${input.tool}`;
@@ -159,9 +155,6 @@ function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMe
             fixed["content"] = [{type: "content", content: {type: "text", text: result}}];
             delete results[toolCallId];
         }
-        const rawInput = update["rawInput"] as Json | undefined;
-        const command = executed[toolCallId];
-        if (command !== undefined && typeof rawInput?.["command"] === "string") fixed["rawInput"] = {...rawInput, command};
         return {...message, params: {...(message.params as Json), update: fixed}};
     });
 }
