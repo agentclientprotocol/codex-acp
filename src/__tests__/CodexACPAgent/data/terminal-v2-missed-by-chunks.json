@@ -1,0 +1,48 @@
+[
+  {
+    "terminalId": "item-shell",
+    "command": "npm test",
+    "cwd": "/workspace",
+    "sessionUpdate": "terminal_update"
+  },
+  {
+    "toolCallId": "item-shell",
+    "title": "npm test",
+    "kind": "execute",
+    "status": "in_progress",
+    "content": [
+      {
+        "terminalId": "item-shell",
+        "type": "terminal"
+      }
+    ],
+    "rawInput": {
+      "command": "npm test",
+      "cwd": "/workspace"
+    },
+    "sessionUpdate": "tool_call_update"
+  },
+  {
+    "terminalId": "item-shell",
+    "data": "bGF0ZS1vdXQNCg==",
+    "sessionUpdate": "terminal_output_chunk",
+    "decoded": "late-out\r\n"
+  },
+  {
+    "terminalId": "item-shell",
+    "output": {
+      "data": "ZWFybHktZXJyDQplYXJseS1vdXQNCmxhdGUtb3V0DQo="
+    },
+    "exitStatus": {
+      "exitCode": 0,
+      "signal": null
+    },
+    "sessionUpdate": "terminal_update",
+    "decodedOutput": "early-err\r\nearly-out\r\nlate-out\r\n"
+  },
+  {
+    "toolCallId": "item-shell",
+    "status": "completed",
+    "sessionUpdate": "tool_call_update"
+  }
+]

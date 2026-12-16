@@ -315,6 +315,75 @@ describe('CodexEventHandler - terminal output events', () => {
         );
     });
 
+    it('should send the whole output with the exit when the deltas missed output', async () => {
+        // Codex does not stream what a command writes before Codex starts watching its output.
+        const commandStartNotification: ServerNotification = {
+            method: 'item/started',
+            params: {
+                threadId: sessionId,
+                turnId: 'turn-1',
+                startedAtMs: 0,
+                item: {
+                    type: 'commandExecution',
+                    id: 'command-missed',
+                    pluginId: null,
+                    scriptPath: null,
+                    command: 'echo early-err >&2; echo early-out; sleep 3; echo late-out',
+                    cwd: '/test/project',
+                    processId: null,
+                    source: 'agent',
+                    status: 'inProgress',
+                    commandActions: [],
+                    aggregatedOutput: null,
+                    exitCode: null,
+                    durationMs: null,
+                },
+            },
+        };
+        const outputDeltaNotification: ServerNotification = {
+            method: 'item/commandExecution/outputDelta',
+            params: {
+                threadId: sessionId,
+                turnId: 'turn-1',
+                itemId: 'command-missed',
+                delta: 'late-out\n',
+            },
+        };
+        const commandCompletedNotification: ServerNotification = {
+            method: 'item/completed',
+            params: {
+                threadId: sessionId,
+                turnId: 'turn-1',
+                completedAtMs: 0,
+                item: {
+                    type: 'commandExecution',
+                    id: 'command-missed',
+                    pluginId: null,
+                    scriptPath: null,
+                    command: 'echo early-err >&2; echo early-out; sleep 3; echo late-out',
+                    cwd: '/test/project',
+                    processId: 'pid-123',
+                    source: 'agent',
+                    status: 'completed',
+                    commandActions: [],
+                    aggregatedOutput: 'early-err\nearly-out\nlate-out\n',
+                    exitCode: 0,
+                    durationMs: 3010,
+                },
+            },
+        };
+
+        await setupPromptAndSendNotifications(mockFixture, sessionId, sessionState, [
+            commandStartNotification,
+            outputDeltaNotification,
+            commandCompletedNotification
+        ]);
+
+        await expect(mockFixture.getAcpConnectionDump([])).toMatchFileSnapshot(
+            'data/terminal-output-missed-by-deltas.json'
+        );
+    });
+
     it('should use terminal_output meta when supported', async () => {
         const terminalOutputSessionState = createTestSessionState({
             sessionId,

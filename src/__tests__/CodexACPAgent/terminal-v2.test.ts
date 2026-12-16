@@ -136,6 +136,20 @@ describe('agent-owned terminals over ACP v2', () => {
         await expect(dumpDecoded(updates)).toMatchFileSnapshot('data/terminal-v2-snapshot.json');
     });
 
+    it('sends the whole output as the final snapshot when the chunks missed output', async () => {
+        const client = await connect();
+        const item = commandItem("item-shell");
+
+        // Codex does not stream what a command writes before Codex starts watching its output.
+        client.emit(itemStarted(item));
+        client.emit(outputDelta("item-shell", "late-out\n"));
+        client.emit(itemCompleted(completed(item, "early-err\nearly-out\nlate-out\n", 0)));
+        await finishTurn(client);
+
+        await expect(dumpDecoded(toolAndTerminalUpdates(client)))
+            .toMatchFileSnapshot('data/terminal-v2-missed-by-chunks.json');
+    });
+
     it('preserves carriage returns across chunks of interleaved terminals', async () => {
         const client = await connect();
         const first = commandItem("first");
