@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.16.1](https://github.com/agentclientprotocol/codex-acp/compare/v2.16.0...v2.16.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* preserve configured sandbox permissions in workspace modes ([#903](https://github.com/agentclientprotocol/codex-acp/issues/903)) ([1e3de7b](https://github.com/agentclientprotocol/codex-acp/commit/1e3de7b654dba706d141ffb364b58dc25fa311ed)), closes [#477](https://github.com/agentclientprotocol/codex-acp/issues/477) [#766](https://github.com/agentclientprotocol/codex-acp/issues/766)
+* replay embedded images as ACP image blocks ([#907](https://github.com/agentclientprotocol/codex-acp/issues/907)) ([3ad1541](https://github.com/agentclientprotocol/codex-acp/commit/3ad154119419f04a1cc94ae313842e94d96e7216))
+* replay subagent activity when reasoning effort is omitted ([#886](https://github.com/agentclientprotocol/codex-acp/issues/886)) ([c965e54](https://github.com/agentclientprotocol/codex-acp/commit/c965e54407ca04fc00d9ba8047d8c992bdf27116))
+* send the command that Codex runs in command and approval rawInput ([#821](https://github.com/agentclientprotocol/codex-acp/issues/821)) ([ecdd506](https://github.com/agentclientprotocol/codex-acp/commit/ecdd506fe1100486a728df834bc9310401472e81))
+* update codex to 0.178.0 ([#906](https://github.com/agentclientprotocol/codex-acp/issues/906)) ([69383b8](https://github.com/agentclientprotocol/codex-acp/commit/69383b8d4df3578e1313ee2cd9b9b4f0a1a0ab0a))
+
 ## [2.16.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.15.0...v2.16.0) (2026-12-15)
 
 
