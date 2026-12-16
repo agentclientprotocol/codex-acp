@@ -1,4 +1,5 @@
 import {describe, expect, it} from "vitest";
+import {toV2SessionUpdates} from "../../AcpV2SessionUpdate";
 import {AcpToolCallRenderer} from "../../tool-calls/AcpToolCallRenderer";
 import {ClientCapabilities} from "../../tool-calls/ClientCapabilities";
 import type {ToolFacts} from "../../tool-calls/ToolFacts";
@@ -72,7 +73,11 @@ function reportsOfEachKind(): Record<string, ToolFacts[]> {
             type: "dynamicToolCall", id: "dyn", tool: "list_apps", namespace: null, status: "completed",
             arguments: {}, contentItems: [{type: "inputText", text: "Done"}], success: true, durationMs: 1,
         } as never)],
-        webSearch: [WebSearchReporter.history({type: "webSearch", id: "web", query: "acp", action: null} as never)],
+        webSearch: [
+            WebSearchReporter.started(search),
+            WebSearchReporter.completed(search),
+            WebSearchReporter.history(search),
+        ],
         imageView: [ImageViewReporter.viewed({type: "imageView", id: "img", path: "/w/a.png"} as never)],
         imageGeneration: [ImageGenerationReporter.whole({
             type: "imageGeneration", id: "gen", status: "completed", revisedPrompt: "A square", result: "AAAA",
@@ -96,6 +101,18 @@ function reportsOfEachKind(): Record<string, ToolFacts[]> {
     };
 }
 
+const search = {
+    type: "webSearch" as const, id: "web", query: "acp", action: null,
+    results: [
+        {url: "https://example.com/protocol", title: "Protocol docs", providerField: true},
+        {url: "https://example.com/other"},
+        {url: "invalid"},
+        {url: "file:///private"},
+        {snippet: "No URL"},
+        null,
+    ],
+};
+
 function render(capabilities: ClientCapabilities): string {
     const renderer = new AcpToolCallRenderer(capabilities);
     const rendered = Object.fromEntries(Object.entries(reportsOfEachKind())
@@ -110,6 +127,14 @@ describe("ACP tool call contract", () => {
 
     it("renders each tool kind for a Zed-like client", async () => {
         await expect(render(ZED)).toMatchFileSnapshot("data/tool-calls-zed.json");
+    });
+
+    it("includes web search results in v2 completion and replay", async () => {
+        const renderer = new AcpToolCallRenderer(ZED);
+        const v2 = [WebSearchReporter.completed(search), WebSearchReporter.history(search)]
+            .flatMap(facts => toV2SessionUpdates(renderer.render(facts)));
+        await expect(JSON.stringify(v2, null, 2) + "\n")
+            .toMatchFileSnapshot("data/web-search-results-v2.json");
     });
 
     it("never sends the pre-contract keys to AIR", () => {

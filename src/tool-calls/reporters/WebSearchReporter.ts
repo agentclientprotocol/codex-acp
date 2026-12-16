@@ -1,3 +1,4 @@
+import type {ToolCallContent} from "@agentclientprotocol/sdk/unstable";
 import type {ThreadItem} from "../../app-server/v2";
 import type {ToolFacts} from "../ToolFacts";
 
@@ -10,13 +11,13 @@ export class WebSearchReporter {
     }
 
     static completed(item: WebSearchItem): ToolFacts {
-        return {...facts(item, "update"), status: "completed"};
+        return {...facts(item, "update"), ...searchOutput(item.results), status: "completed"};
     }
 
     /** The replay of a web search. Every client gets the same `rawInput`. */
     static history(item: WebSearchItem): ToolFacts {
         const {standard: _standard, ...replayed} = facts(item, "start");
-        return {...replayed, kind: "search", status: "completed"};
+        return {...replayed, ...searchOutput(item.results), kind: "search", status: "completed"};
     }
 }
 
@@ -29,6 +30,21 @@ function facts(item: WebSearchItem, report: ToolFacts["report"]): ToolFacts {
         // A live report of a client that is not AIR also names the item.
         standard: {rawInput: {type: item.type, id: item.id, query: item.query, action: item.action}},
     };
+}
+
+function searchOutput(results: WebSearchItem["results"]): Pick<ToolFacts, "result" | "opaqueResult"> {
+    if (results == null) return {};
+    const links: ToolCallContent[] = [];
+    for (const entry of results) {
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry) || typeof entry["url"] !== "string") {
+            continue;
+        }
+        const url = URL.parse(entry["url"]);
+        if (url === null || (url.protocol !== "https:" && url.protocol !== "http:")) continue;
+        const name = typeof entry["title"] === "string" && entry["title"].trim() ? entry["title"] : entry["url"];
+        links.push({type: "content", content: {type: "resource_link", uri: url.href, name}});
+    }
+    return {opaqueResult: {results}, ...(links.length > 0 ? {result: links} : {})};
 }
 
 function webSearchTitle(item: WebSearchItem): string {
