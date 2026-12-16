@@ -3,7 +3,8 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import type {ServerNotification} from "../../app-server";
 import type {ErrorNotification, ReviewStartResponse} from "../../app-server/v2";
 import {createCodexMockTestFixture, createTestModel, type CodexMockTestFixture} from "../acp-test-utils";
-import type {CodexAcpServer, SessionState} from "../../CodexAcpServer";
+import type {SessionState} from "../../CodexAcpServer";
+import {createTurn} from "./v2-prompt-harness";
 
 // Codex answers `review/start` with the parent turn id and reports the review's items, errors and
 // completion under it, but starts (and only accepts `turn/interrupt` for) a reviewer child turn.
@@ -38,22 +39,38 @@ describe("/review turn ids", () => {
         review.send(agentMessageDelta("Looks good."));
         review.send(turnCompleted("completed"));
 
-        const result = await review.prompt;
-        expect(result).toMatchObject({stopReason: "end_turn"});
+        const dump = await review.dump();
         expect(review.sessionState.currentTurnId).toBeNull();
         expect(review.sessionState.interruptTurnId).toBeNull();
-        await expect(review.dump(result)).toMatchFileSnapshot("data/review-turn-completed.json");
+        await expect(dump).toMatchFileSnapshot("data/review-turn-completed.json");
     });
 
-    it("surfaces a review error as agent text, like a normal turn's error", async () => {
-        const review = await startReview();
+    describe.each([
+        {outcome: "error", capabilities: undefined},
+        {outcome: "typed-failure", capabilities: typedFailureCapabilities},
+    ])("$outcome", ({outcome, capabilities}) => {
+        it("reports a failed review under the parent turn", async () => {
+            const review = await startReview(capabilities);
+            review.send(error(overloadedError));
+            review.send(turnCompleted("failed", overloadedError));
 
-        review.send(error(overloadedError));
-        review.send(turnCompleted("failed", overloadedError));
+            const dump = await review.dump();
+            await expect(dump).toMatchFileSnapshot(`data/review-turn-${outcome}.json`);
+        });
 
-        const result = await review.prompt;
-        expect(result).toMatchObject({stopReason: "end_turn"});
-        await expect(review.dump(result)).toMatchFileSnapshot("data/review-turn-error.json");
+        it("ends an unspawned review without failing the next prompt", async () => {
+            const review = await startReview(capabilities, undefined, false, false);
+            // Codex sends nothing after this error: no turn/started and no turn/completed.
+            review.send(error(notGitRepositoryError));
+
+            const dump = await review.dump();
+            expect(review.sessionState.currentTurnId).toBeNull();
+            expect(review.sessionState.interruptTurnId).toBeNull();
+            await expect(dump).toMatchFileSnapshot(`data/review-unspawned-${outcome}.json`);
+
+            const next = await runNextPrompt(review);
+            await expect(next).toMatchFileSnapshot("data/review-unspawned-error-next-prompt.json");
+        });
     });
 
     it("fails the review prompt on a usage limit error", async () => {
@@ -68,29 +85,7 @@ describe("/review turn ids", () => {
         review.send(error(usageLimitError));
         review.send(turnCompleted("failed", usageLimitError));
 
-        const failure = await review.prompt.then(() => null, (err: unknown) => err);
-        expect(failure).toBeInstanceOf(acp.RequestError);
-        expect(failure).toMatchObject({data: {message: "Usage limits were exceeded", codexErrorInfo: "usageLimitExceeded"}});
-    });
-
-    it("returns a typed review failure once, on the prompt response only", async () => {
-        const review = await startReview(typedFailureCapabilities);
-
-        review.send(error(overloadedError));
-        review.send(turnCompleted("failed", overloadedError));
-
-        const result = await review.prompt;
-        expect(result).toMatchObject({
-            stopReason: "end_turn",
-            _meta: {jetbrains: {air: {sessionFailure: {
-                id: `${parentTurnId}:error`,
-                category: "service",
-                severity: "error",
-                title: "Codex is temporarily overloaded.",
-            }}}},
-        });
-        // The terminal failure is not also published as a live session update.
-        await expect(review.dump(result)).toMatchFileSnapshot("data/review-turn-typed-failure.json");
+        await expect(review.prompt).rejects.toMatchObject({code: -32003, message: "Usage limits were exceeded"});
     });
 
     it("interrupts the child turn on session/cancel", async () => {
@@ -151,7 +146,7 @@ describe("/review turn ids", () => {
             expect(turnInterrupt).toHaveBeenNthCalledWith(1, {threadId: sessionId, turnId: parentTurnId});
 
             // The child turn registers between the first (rejected) attempt and the retry.
-            review.send({method: "turn/started", params: {threadId: sessionId, turn: turn(childTurnId, "inProgress")}});
+            review.send({method: "turn/started", params: {threadId: sessionId, turn: createTurn("inProgress", childTurnId)}});
             await review.fixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
 
             await vi.advanceTimersByTimeAsync(25);
@@ -192,48 +187,13 @@ describe("/review turn ids", () => {
         await expect(review.prompt).resolves.toMatchObject({stopReason: "end_turn"});
     });
 
-    it("ends the review prompt when Codex fails before starting the review", async () => {
-        const review = await startReview(undefined, undefined, false, false);
-
-        // Codex sends nothing after this error: no turn/started and no turn/completed.
-        review.send(error(notGitRepositoryError));
-
-        const result = await review.prompt;
-        expect(result).toMatchObject({stopReason: "end_turn"});
-        expect(review.sessionState.currentTurnId).toBeNull();
-        expect(review.sessionState.interruptTurnId).toBeNull();
-        await expect(review.dump(result)).toMatchFileSnapshot("data/review-unspawned-error.json");
-
-        const next = await runNextPrompt(review);
-        expect(next.result).toMatchObject({stopReason: "end_turn"});
-        await expect(next.dump).toMatchFileSnapshot("data/review-unspawned-error-next-prompt.json");
-    });
-
-    it("returns a typed failure when Codex fails before starting the review", async () => {
-        const review = await startReview(typedFailureCapabilities, undefined, false, false);
-
-        review.send(error(notGitRepositoryError));
-
-        const result = await review.prompt;
-        expect(result).toMatchObject({
-            stopReason: "end_turn",
-            _meta: {jetbrains: {air: {sessionFailure: {id: `${parentTurnId}:error`, severity: "error"}}}},
-        });
-        await expect(review.dump(result)).toMatchFileSnapshot("data/review-unspawned-typed-failure.json");
-
-        const next = await runNextPrompt(review);
-        expect(next.result).toMatchObject({stopReason: "end_turn"});
-        await expect(next.dump).toMatchFileSnapshot("data/review-unspawned-typed-failure-next-prompt.json");
-    });
-
     it("still reports the next turn's own fatal error after an unspawned review", async () => {
         const review = await startReview(undefined, undefined, false, false);
         review.send(error(notGitRepositoryError));
-        await review.prompt;
+        await expect(review.prompt).rejects.toMatchObject({code: -32603});
 
         const next = await runNextPrompt(review, notGitRepositoryError);
-        expect(next.result).toMatchObject({stopReason: "end_turn"});
-        await expect(next.dump).toMatchFileSnapshot("data/review-unspawned-error-next-prompt-fails.json");
+        await expect(next).toMatchFileSnapshot("data/review-unspawned-error-next-prompt-fails.json");
     });
 
     it("keeps waiting for turn/completed after a fatal error once the review has started", async () => {
@@ -247,7 +207,7 @@ describe("/review turn ids", () => {
         expect(settled).toBe(false);
 
         review.send(turnCompleted("failed", overloadedError));
-        await expect(review.prompt).resolves.toMatchObject({stopReason: "end_turn"});
+        await expect(review.prompt).rejects.toMatchObject({code: -32603, data: {message: "Codex turn failed."}});
     });
 });
 
@@ -256,15 +216,15 @@ describe("normal turn ids", () => {
         const fixture = createCodexMockTestFixture();
         const agent = fixture.getCodexAcpAgent();
         const sessionState = await createSession(fixture);
-        vi.spyOn(fixture.getCodexAppServerClient(), "turnStart").mockResolvedValue({turn: turn("turn-id", "inProgress")});
+        vi.spyOn(fixture.getCodexAppServerClient(), "turnStart").mockResolvedValue({turn: createTurn("inProgress", "turn-id")});
         const turnInterrupt = vi.spyOn(fixture.getCodexAcpClient(), "turnInterrupt")
             .mockImplementation(async () => {
-                fixture.sendServerNotification({method: "turn/completed", params: {threadId: sessionId, turn: turn("turn-id", "interrupted")}});
+                fixture.sendServerNotification({method: "turn/completed", params: {threadId: sessionId, turn: createTurn("interrupted", "turn-id")}});
             });
 
         const prompt = agent.prompt({sessionId, prompt: [{type: "text", text: "hello"}]});
         await vi.waitFor(() => expect(sessionState.currentTurnId).toBe("turn-id"));
-        fixture.sendServerNotification({method: "turn/started", params: {threadId: sessionId, turn: turn("turn-id", "inProgress")}});
+        fixture.sendServerNotification({method: "turn/started", params: {threadId: sessionId, turn: createTurn("inProgress", "turn-id")}});
         await fixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
         expect(sessionState.interruptTurnId).toBe("turn-id");
 
@@ -280,21 +240,14 @@ async function startReview(
     signal?: AbortSignal,
     childStarted = true,
     enteredReview = true,
-): Promise<{
-    fixture: CodexMockTestFixture,
-    agent: CodexAcpServer,
-    sessionState: SessionState,
-    prompt: Promise<acp.PromptResponse>,
-    send: (notification: ServerNotification) => void,
-    dump: (response: acp.PromptResponse) => string,
-}> {
+) {
     const fixture = createCodexMockTestFixture();
     const agent = fixture.getCodexAcpAgent();
     if (clientCapabilities) {
         await agent.initialize({protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities});
     }
     const sessionState = await createSession(fixture);
-    const reviewStarted: ReviewStartResponse = {reviewThreadId: sessionId, turn: turn(parentTurnId, "inProgress")};
+    const reviewStarted: ReviewStartResponse = {reviewThreadId: sessionId, turn: createTurn("inProgress", parentTurnId)};
     vi.spyOn(fixture.getCodexAppServerClient(), "reviewStart").mockResolvedValue(reviewStarted);
 
     const prompt = agent.prompt({sessionId, prompt: [{type: "text", text: "/review"}]}, signal);
@@ -312,7 +265,7 @@ async function startReview(
         });
     }
     if (enteredReview && childStarted) {
-        send({method: "turn/started", params: {threadId: sessionId, turn: turn(childTurnId, "inProgress")}});
+        send({method: "turn/started", params: {threadId: sessionId, turn: createTurn("inProgress", childTurnId)}});
     }
     await fixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
     return {
@@ -321,13 +274,14 @@ async function startReview(
         sessionState,
         prompt,
         send,
-        dump: (response) => JSON.stringify({
+        async dump(request = prompt) {
+            const response = await request.catch((err: unknown) => err);
             // The command list is published asynchronously after session/new; it is not part of the turn.
-            updates: fixture.getAcpConnectionEvents([])
+            const updates = fixture.getAcpConnectionEvents([])
                 .map(event => event.args[0].update)
-                .filter(update => update?.sessionUpdate !== "available_commands_update"),
-            response,
-        }, null, 2),
+                .filter(update => update?.sessionUpdate !== "available_commands_update");
+            return JSON.stringify({updates, response}, null, 2);
+        },
     };
 }
 
@@ -335,26 +289,27 @@ async function startReview(
 async function runNextPrompt(
     review: Awaited<ReturnType<typeof startReview>>,
     ownError: ErrorNotification["error"] | null = null,
-): Promise<{result: acp.PromptResponse, dump: string}> {
+): Promise<string> {
     const {fixture, agent, sessionState, send} = review;
     fixture.clearAcpConnectionDump();
-    vi.spyOn(fixture.getCodexAppServerClient(), "turnStart").mockResolvedValue({turn: turn("next-turn", "inProgress")});
+    vi.spyOn(fixture.getCodexAppServerClient(), "turnStart").mockResolvedValue({turn: createTurn("inProgress", "next-turn")});
     const prompt = agent.prompt({sessionId, prompt: [{type: "text", text: "hello"}]});
     await vi.waitFor(() => expect(sessionState.currentTurnId).toBe("next-turn"));
-    send({method: "turn/started", params: {threadId: sessionId, turn: turn("next-turn", "inProgress")}});
+    send({method: "turn/started", params: {threadId: sessionId, turn: createTurn("inProgress", "next-turn")}});
+    send({method: "item/completed", params: {threadId: sessionId, turnId: "next-turn", completedAtMs: 0,
+        item: {type: "userMessage", id: "next-user", clientId: null, content: [{type: "text", text: "hello", text_elements: []}]}}});
     send({method: "item/agentMessage/delta", params: {threadId: sessionId, turnId: "next-turn", itemId: "next-message", delta: "Hi."}});
     if (ownError) {
         send({method: "error", params: {threadId: sessionId, turnId: "next-turn", willRetry: false, error: ownError}});
     }
-    send({method: "turn/completed", params: {threadId: sessionId, turn: turn("next-turn", "failed", ownError ?? notGitRepositoryError)}});
-    const result = await prompt;
-    return {result, dump: review.dump(result)};
+    send({method: "turn/completed", params: {threadId: sessionId, turn: createTurn("failed", "next-turn", ownError ?? notGitRepositoryError)}});
+    return review.dump(prompt);
 }
 
 async function createSession(fixture: CodexMockTestFixture): Promise<SessionState> {
     const codexAcpClient = fixture.getCodexAcpClient();
     vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, requiresOpenaiAuth: false});
+    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
     vi.spyOn(codexAcpClient, "newSession").mockResolvedValue({
         sessionId,
         currentModelId: "model-id[medium]",
@@ -368,28 +323,11 @@ async function createSession(fixture: CodexMockTestFixture): Promise<SessionStat
     return fixture.getCodexAcpAgent().getSessionState(sessionId);
 }
 
-function turn(
-    id: string,
-    status: "inProgress" | "completed" | "failed" | "interrupted",
-    turnError: ErrorNotification["error"] | null = null,
-) {
-    return {
-        id,
-        items: [],
-        itemsView: "notLoaded" as const,
-        status,
-        error: turnError,
-        startedAt: null,
-        completedAt: null,
-        durationMs: null,
-    };
-}
-
 function turnCompleted(
     status: "completed" | "failed" | "interrupted",
     turnError: ErrorNotification["error"] | null = null,
 ): ServerNotification {
-    return {method: "turn/completed", params: {threadId: sessionId, turn: turn(parentTurnId, status, turnError)}};
+    return {method: "turn/completed", params: {threadId: sessionId, turn: createTurn(status, parentTurnId, turnError)}};
 }
 
 function error(turnError: ErrorNotification["error"]): ServerNotification {

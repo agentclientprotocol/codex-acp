@@ -1,4 +1,5 @@
 import {describe, expect, it, vi} from "vitest";
+import {deferred} from "../acp-test-utils";
 import {
     createRecoveryFixture,
     defaultAnswer,
@@ -137,6 +138,63 @@ describe("a prompt after session/fork", () => {
         expect(requestsOf(fixture.current(), "thread/unsubscribe")).toEqual([]);
         expect(subscribed).toContain("fork-id");
         await expect(promptWithin(fixture, "fork-id")).resolves.toMatchObject({stopReason: "end_turn"});
+    });
+
+    it.each(["succeeds", "fails", "is closed before failing"] as const)("cleans up a failed fork when the overlapping resume %s", async outcome => {
+        const fixture = createRecoveryFixture();
+        const subscribed = subscribingAppServer(fixture);
+        await initialize(fixture, true);
+        const {sessionId} = await fixture.agent.newSession({cwd: "/work", mcpServers: []});
+        const forkModels = deferred<never>();
+        fixture.answers.set("model/list", () => forkModels.promise);
+        const fork = expect(fixture.agent.forkSession({sessionId, cwd: "/work", mcpServers: []})).rejects.toThrow("fork failed");
+        await vi.waitFor(() => expect(subscribed).toContain("fork-id"));
+        fixture.answers.delete("model/list");
+
+        const resumeReply = deferred<unknown>();
+        fixture.answers.set("thread/resume", () => resumeReply.promise);
+        const resume = fixture.agent.resumeSession({sessionId: "fork-id", cwd: "/work", mcpServers: []});
+        await vi.waitFor(() => expect(requestsOf(fixture.current(), "thread/resume")).toContainEqual(expect.objectContaining({threadId: "fork-id"})));
+        if (outcome === "is closed before failing") await fixture.agent.closeSession({sessionId: "fork-id"});
+        forkModels.reject(new Error("fork failed"));
+        await fork;
+
+        if (outcome === "succeeds") {
+            resumeReply.resolve(defaultAnswer("thread/resume", {threadId: "fork-id"}));
+            await resume;
+            expect(subscribed).toContain("fork-id");
+        } else {
+            const failed = expect(resume).rejects.toThrow();
+            resumeReply.reject(new Error("resume failed"));
+            await failed;
+            expect(subscribed).not.toContain("fork-id");
+        }
+        await fixture.agent.closeSession({sessionId: "fork-id"});
+        expect(requestsOf(fixture.current(), "thread/unsubscribe")).toEqual([{threadId: "fork-id"}]);
+        expect(subscribed).toContain(sessionId);
+    });
+
+    it("releases a failed fork while an archive of the uninstalled session is pending", async () => {
+        const fixture = createRecoveryFixture();
+        const subscribed = subscribingAppServer(fixture);
+        await initialize(fixture, true, {_meta: {jetbrains: {air: {version: 1, capabilities: ["sessionFailure", "sessionIndex"]}}}});
+        const {sessionId} = await fixture.agent.newSession({cwd: "/work", mcpServers: []});
+        const forkModels = deferred<never>();
+        fixture.answers.set("model/list", () => forkModels.promise);
+        const fork = expect(fixture.agent.forkSession({sessionId, cwd: "/work", mcpServers: []})).rejects.toThrow("fork failed");
+        await vi.waitFor(() => expect(subscribed).toContain("fork-id"));
+
+        const archiveReply = deferred<never>();
+        fixture.answers.set("thread/archive", () => archiveReply.promise);
+        const archive = expect(fixture.agent.sessionIndex.setArchived({sessionId: "fork-id"}, true)).rejects.toThrow();
+        await vi.waitFor(() => expect(requestsOf(fixture.current(), "thread/archive")).toHaveLength(1));
+        forkModels.reject(new Error("fork failed"));
+        await fork;
+        archiveReply.reject(new Error("archive failed"));
+        await archive;
+        expect(subscribed).not.toContain("fork-id");
+        expect(subscribed).toContain(sessionId);
+        fixture.agent.sessionIndex.dispose();
     });
 
     it("keeps a load of the fork out while a failed fork gives its subscription back", async () => {

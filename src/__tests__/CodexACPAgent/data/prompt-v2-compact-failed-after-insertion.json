@@ -22,8 +22,23 @@
   },
   {
     "sessionUpdate": {
+      "background": [],
       "state": "running",
       "sessionUpdate": "state_update"
+    }
+  },
+  {
+    "sessionUpdate": {
+      "cursorId": "after:turn-1",
+      "capabilities": {
+        "fork": {}
+      },
+      "anchor": {
+        "messageId": "<messageId>",
+        "position": "after",
+        "type": "user_message"
+      },
+      "sessionUpdate": "cursor_update"
     }
   },
   {
@@ -33,6 +48,7 @@
         "message": "Codex turn failed."
       },
       "stopReason": "error",
+      "background": [],
       "_meta": {
         "quota": {
           "token_count": null,

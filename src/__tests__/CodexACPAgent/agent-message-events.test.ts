@@ -37,6 +37,7 @@ describe("CodexEventHandler - agent message events", () => {
                         id: "commentary-message",
                         text: "",
                         phase: "commentary",
+                        moderation: null,
                         memoryCitation: null,
                         delivery: null,
                         questions: null,
@@ -63,6 +64,7 @@ describe("CodexEventHandler - agent message events", () => {
                         id: "final-message",
                         text: "",
                         phase: "final_answer",
+                        moderation: null,
                         memoryCitation: null,
                         delivery: null,
                         questions: null,
@@ -84,6 +86,103 @@ describe("CodexEventHandler - agent message events", () => {
 
         await expect(mockFixture.getAcpConnectionDump([])).toMatchFileSnapshot(
             "data/agent-message-phases.json"
+        );
+    });
+
+    it("renders streamed Codex file citations as Markdown file links", async () => {
+        const delta = (text: string): ServerNotification => ({
+            method: "item/agentMessage/delta",
+            params: {threadId: sessionId, turnId: "turn-1", itemId: "final-message", delta: text},
+        });
+        const notifications: ServerNotification[] = [
+            delta("The minimum length is 12.\n\n:codex-file"),
+            delta("-citation{path=\"docs/policy.txt\" pur"),
+            delta("pose=\"source\"} and "),
+            delta(":codex-file-citation{path=\"/abs/notes.md:4\"}"),
+            delta(". Literal `:codex-file-citation{path=\"x\"}` stays; an unfinished one is sent at the end: :codex-fi"),
+            {
+                method: "item/completed",
+                params: {
+                    threadId: sessionId,
+                    turnId: "turn-1",
+                    completedAtMs: 10,
+                    item: {
+                        type: "agentMessage",
+                        id: "final-message",
+                        text: "",
+                        phase: "final_answer",
+                        moderation: null,
+                        memoryCitation: null,
+                        delivery: null,
+                        questions: null,
+                    },
+                },
+            },
+        ];
+
+        await setupPromptAndSendNotifications(mockFixture, sessionId, sessionState, notifications);
+
+        await expect(mockFixture.getAcpConnectionDump([])).toMatchFileSnapshot(
+            "data/agent-message-file-citations.json"
+        );
+    });
+
+    it("drops a streamed Codex App heartbeat block at the end of the answer", async () => {
+        const delta = (text: string): ServerNotification => ({
+            method: "item/agentMessage/delta",
+            params: {threadId: sessionId, turnId: "turn-1", itemId: "final-message", delta: text},
+        });
+        const notifications: ServerNotification[] = [
+            delta("Nothing new in :codex-file-citation{path=\"tickets.md\"}.\n\n<heart"),
+            delta("beat>\n<automation_id>daily-work-monitor</automation_id>\n<decision>NOT"),
+            delta("IFY</decision>\n<message>Today's monitor is complete.</message>\n</heartbeat>"),
+            {
+                method: "item/completed",
+                params: {
+                    threadId: sessionId,
+                    turnId: "turn-1",
+                    completedAtMs: 10,
+                    item: {
+                        type: "agentMessage",
+                        id: "final-message",
+                        text: "",
+                        phase: "final_answer",
+                        moderation: null,
+                        memoryCitation: null,
+                        delivery: null,
+                        questions: null,
+                    },
+                },
+            },
+        ];
+
+        await setupPromptAndSendNotifications(mockFixture, sessionId, sessionState, notifications);
+
+        await expect(mockFixture.getAcpConnectionDump([])).toMatchFileSnapshot(
+            "data/agent-message-heartbeat.json"
+        );
+    });
+
+    it("sends an agent message that arrives whole, without deltas", async () => {
+        const item = {
+            type: "agentMessage" as const,
+            id: "call-question",
+            text: "Which environment? See :codex-file-citation{path=\"docs/envs.md\"}\n- Staging\n- Production",
+            phase: "final_answer" as const,
+            moderation: null,
+            memoryCitation: null,
+            delivery: "async" as const,
+            questions: [{title: "Which environment? See :codex-file-citation{path=\"docs/envs.md\"}", options: ["Staging", "Production"]}],
+        };
+        const notifications: ServerNotification[] = [
+            {method: "item/started", params: {threadId: sessionId, turnId: "turn-1", startedAtMs: 0, item}},
+            {method: "item/completed", params: {threadId: sessionId, turnId: "turn-1", completedAtMs: 0, item}},
+        ];
+
+        await setupPromptAndSendNotifications(mockFixture, sessionId, sessionState, notifications);
+
+        await expect(mockFixture.getAcpConnectionDump([])).toMatchFileSnapshot(
+            "data/agent-message-without-deltas.json"
         );
     });
 });

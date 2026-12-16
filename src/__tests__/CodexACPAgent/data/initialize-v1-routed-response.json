@@ -7,9 +7,11 @@
   },
   "agentCapabilities": {
     "auth": {
-      "logout": {}
+      "logout": {},
+      "status": {}
     },
     "providers": {},
+    "quota": {},
     "loadSession": true,
     "promptCapabilities": {
       "embeddedContext": true,
@@ -21,12 +23,13 @@
       "close": {},
       "delete": {},
       "fork": {},
+      "options": {},
+      "title": {},
       "additionalDirectories": {},
-      "subagents": {},
       "systemPrompt": {}
     },
     "mcpCapabilities": {
-      "acp": false,
+      "acp": true,
       "http": true,
       "sse": false
     },
@@ -64,6 +67,9 @@
   ],
   "_meta": {
     "steering": {
+      "supported": true
+    },
+    "sessionRead": {
       "supported": true
     }
   }

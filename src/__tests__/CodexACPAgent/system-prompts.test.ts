@@ -1,6 +1,6 @@
 import {afterEach, describe, expect, it, vi} from "vitest";
 import {
-    codexResponse, connectSession, createThread, createTurn, cwd, sessionId, settle,
+    codexResponse, connectSession, createThread, createTurn, cwd, sessionId, settle, stateUpdates,
     type PromptSession,
     createReplacementCodexAcpClient,
 } from "./v2-prompt-harness";
@@ -76,7 +76,9 @@ describe.each([1, 2] as const)("client system prompts over ACP v%s", (version) =
         await client.request("session/resume", {sessionId, cwd, mcpServers: [], systemPrompt: prompt("New")});
         expect(calls.map(call => call.method)).toEqual(["thread/read", "thread/unsubscribe", "thread/resume"]);
         expect(calls.at(-1)?.params.developerInstructions).toBe("AIR instructions\n\nNew");
+        expect(calls.at(-1)?.params).not.toHaveProperty("modelProvider");
         expect(client.agent.getSessionState(sessionId).instructions?.text).toBe("New");
+        if (version === 2) expect(stateUpdates(client.transcript).at(-1)).toEqual({state: "idle"});
         expect(client.turnInterruptCalls()).toEqual([]);
     });
 
@@ -117,6 +119,7 @@ describe.each([1, 2] as const)("client system prompts over ACP v%s", (version) =
         {mode: "override", content: [{type: "text", text: "x"}]},
         {mode: "_custom", content: [{type: "text", text: "x"}]},
         {mode: "append", content: [{type: "image", data: "", mimeType: "image/png"}]},
+        {mode: "append", content: []},
     ])("rejects unsupported system prompts before any lifecycle operation", async (systemPrompt) => {
         const {calls} = await connect();
         for (const method of ["session/new", "session/resume", "session/fork", ...(version === 1 ? ["session/load"] : [])]) {
@@ -133,6 +136,15 @@ describe.each([1, 2] as const)("client system prompts over ACP v%s", (version) =
             .rejects.toMatchObject({code: -32602});
         expect(calls).toEqual([]);
         expect(client.turnInterruptCalls()).toEqual([]);
+    });
+
+    it("keeps the session attached if Codex cannot check its status for an instruction change", async () => {
+        const {calls} = await connect();
+        client.setCodexResponse("thread/read", async () => { throw new Error("Thread metadata unavailable"); });
+        await expect(client.request("session/resume", {sessionId, cwd, mcpServers: [], systemPrompt: prompt("New")}))
+            .rejects.toMatchObject({code: -32603});
+        expect(calls).toEqual([]);
+        expect(client.agent.getSessionState(sessionId).instructions).toBeUndefined();
     });
 
     it("rejects changes to an unmaterialized session without detaching it", async () => {
@@ -156,13 +168,15 @@ describe.each([1, 2] as const)("client system prompts over ACP v%s", (version) =
         expect(client.agent.getSessionState(sessionId).instructions).toBeUndefined();
     });
 
-    it("clears the client addition with empty content without clearing AIR instructions", async () => {
+    it("rejects an empty prompt without clearing existing client or AIR instructions", async () => {
         const {calls} = await connect();
         await client.request("session/new", {cwd, mcpServers: [], systemPrompt: prompt("Old"), ...air});
         calls.length = 0;
-        await client.request("session/resume", {sessionId, cwd, mcpServers: [], systemPrompt: {mode: "append", content: []}});
-        expect(calls.at(-1)?.params.developerInstructions).toBe("AIR instructions");
-        expect(client.agent.getSessionState(sessionId).instructions?.text).toBe("");
+        await expect(client.request("session/resume", {sessionId, cwd, mcpServers: [], systemPrompt: {mode: "append", content: []}}))
+            .rejects.toMatchObject({code: -32602});
+        expect(calls).toEqual([]);
+        expect(client.agent.getSessionState(sessionId).instructions?.text).toBe("Old");
+        expect(client.agent.getSessionState(sessionId).instructions?.airInstructions).toBe("AIR instructions");
     });
 
     it("checks materialization rather than trusting a planned rollout path", async () => {

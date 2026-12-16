@@ -5,7 +5,9 @@ import {createCodexMockTestFixture, createTestModel} from "../acp-test-utils";
 function messageTurn(id: string): Turn {
     return {
         id,
-        items: [{type: "userMessage", id: `${id}-input`, clientId: null, content: [{type: "text", text: `Question ${id}`, text_elements: []}]}, {type: "agentMessage", id: `${id}-message`, text: `Answer ${id}`, phase: "final_answer", memoryCitation: null, delivery: null, questions: null}],
+        items: [{type: "userMessage", id: `${id}-input`, clientId: null, content: [{type: "text", text: `Question ${id}`, text_elements: []}]}, {type: "agentMessage", id: `${id}-message`, text: `Answer ${id}`, phase: "final_answer", moderation: null, memoryCitation: null, delivery: null, questions: null}],
+        clientTurnId: null,
+        rootTurnId: null,
         itemsView: "full",
         status: "completed",
         error: null,
@@ -93,7 +95,6 @@ describe("paginated thread history", () => {
         const appServer = fixture.getCodexAppServerClient();
         const client = fixture.getCodexAcpClient();
         const stored = ["first", "second", "new-after-resume"].map(messageTurn);
-        vi.spyOn(appServer, "skillsExtraRootsSet").mockResolvedValue(undefined);
         vi.spyOn(appServer, "listSkills").mockResolvedValue({data: []});
         vi.spyOn(appServer, "listModels").mockResolvedValue({data: [createTestModel({id: "gpt-5"})], nextCursor: null});
         vi.spyOn(appServer, "threadResume").mockResolvedValue({
@@ -115,7 +116,8 @@ describe("paginated thread history", () => {
         expect(loaded.thread.turns).toEqual([]);
         expect(await collect(loaded.history)).toEqual(expectedIds);
         expect(loaded.thread.name).toBe(mode === "paginated" ? "Resume metadata" : "Later metadata");
-        expect(read.mock.calls).toEqual(mode === "paginated" ? [] : [
+        expect(read.mock.calls[0]).toEqual([{threadId: "history", includeTurns: false}]);
+        expect(read.mock.calls.slice(1)).toEqual(mode === "paginated" ? [] : [
             [{threadId: "history"}],
             [{threadId: "history", includeTurns: true}],
         ]);
@@ -182,6 +184,15 @@ describe("paginated thread history", () => {
         expect(end.done).toBe(true);
         // The second page holds the boundary item, so the third page is never requested.
         expect(requestedPages()).toEqual(["desc:item:message-4", "asc:start", "asc:asc:3"]);
+    });
+
+    it("rejects an empty item page for a resume cursor", async () => {
+        const fixture = createCodexMockTestFixture();
+        const appServer = fixture.getCodexAppServerClient();
+        vi.spyOn(appServer, "threadItemsList").mockImplementation(itemStore([]));
+
+        await expect(collect(appServer.threadItemPages("history", {lastItemCursor: "item:removed"})))
+            .rejects.toThrow("Codex returned no thread history item for the resume cursor");
     });
 
     it("pages the items of one large turn", async () => {

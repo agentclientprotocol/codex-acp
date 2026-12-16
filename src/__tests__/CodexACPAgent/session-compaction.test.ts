@@ -351,7 +351,7 @@ describe("session compaction", () => {
         const appServer = fixture.getCodexAppServerClient();
         const model = createTestModel();
         vi.spyOn(client, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-        vi.spyOn(client, "getAccount").mockResolvedValue({account: null, requiresOpenaiAuth: false});
+        vi.spyOn(client, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
         vi.spyOn(client, "listSkills").mockResolvedValue({data: []});
         vi.spyOn(appServer, "listModels").mockResolvedValue({data: [model], nextCursor: null});
         const thread = createThread([
@@ -443,6 +443,7 @@ async function createFixture(clientCapabilities: acp.ClientCapabilities = compac
             true,
             new ACPSessionConnection(fixture.getAcpConnection(), sessionId),
             () => {},
+            () => ({currentModel: null, availableModels: []}),
         );
     }
     vi.spyOn(agent, "getSessionState").mockReturnValue(sessionState);
@@ -492,6 +493,8 @@ async function createNativeChildFixture() {
                 startedAtMs: 0,
                 item: {
                     type: "subAgentActivity",
+                    model: null,
+                    reasoningEffort: null,
                     id: "activity-compaction-child",
                     kind: "started",
                     agentThreadId: childSessionId,
@@ -526,6 +529,8 @@ function nativeChildActivityStarted(threadId: string): ServerNotification {
             startedAtMs: 0,
             item: {
                 type: "subAgentActivity",
+                model: null,
+                reasoningEffort: null,
                 id: `activity-${threadId}`,
                 kind: "started",
                 agentThreadId: threadId,
@@ -578,6 +583,8 @@ function createTurn(status: Turn["status"]): Turn {
     return {
         id: turnId,
         items: [],
+        clientTurnId: null,
+        rootTurnId: null,
         itemsView: "full",
         status,
         error: null,
@@ -588,7 +595,7 @@ function createTurn(status: Turn["status"]): Turn {
 }
 
 function agentMessage(id: string, text: string): ThreadItem {
-    return {type: "agentMessage", id, text, phase: null, memoryCitation: null, delivery: null, questions: null};
+    return {type: "agentMessage", id, text, phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null};
 }
 
 function createThread(items: ThreadItem[]): Thread {

@@ -104,17 +104,72 @@ describe('tool calls and messages over ACP v2', () => {
             .toMatchFileSnapshot('data/tool-calls-and-messages-v2-message-ids.json');
     });
 
-    it('sends a tool call create as a tool_call_update upsert and passes later updates through', async () => {
+    it('renders Codex file citations split across deltas as Markdown file links', async () => {
+        const client = await connectSession();
+        closeClient = () => client.connection.close();
+        await startTurn(client);
+
+        const emitDelta = (delta: string) => client.emit({
+            method: "item/agentMessage/delta",
+            params: {threadId: sessionId, turnId, itemId: "item-agent", delta},
+        });
+        emitDelta("See :codex-file-cita");
+        emitDelta("tion{path=\"src/a.ts\" purpose=\"source\"}. Unfinished: :codex-fi");
+        client.emit(itemCompleted({
+            type: "agentMessage",
+            id: "item-agent",
+            text: "",
+            phase: null,
+            moderation: null,
+            memoryCitation: null,
+            delivery: null,
+            questions: null,
+        }));
+        await finishTurn(client);
+
+        await expect(dump(updatesTagged(client, "agent_message_chunk")))
+            .toMatchFileSnapshot('data/tool-calls-and-messages-v2-file-citations.json');
+    });
+
+    it('sends an agent message that arrives whole, without deltas', async () => {
+        const client = await connectSession();
+        closeClient = () => client.connection.close();
+        await startTurn(client);
+
+        const item: ThreadItem = {
+            type: "agentMessage",
+            id: "call-question",
+            text: "Which environment?\n- Staging\n- Production",
+            phase: "final_answer",
+            moderation: null,
+            memoryCitation: null,
+            delivery: "async",
+            questions: [{title: "Which environment?", options: ["Staging", "Production"]}],
+        };
+        client.emit(itemStarted(item));
+        client.emit(itemCompleted(item));
+        await finishTurn(client);
+
+        await expect(dump(updatesTagged(client, "agent_message_chunk")))
+            .toMatchFileSnapshot('data/tool-calls-and-messages-v2-without-deltas.json');
+    });
+
+    it('upserts tools first seen at start or completion and passes later updates through', async () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
         await startTurn(client);
 
         client.emit(itemStarted(commandItem("item-read", [readAction])));
         client.emit(itemCompleted(commandItem("item-read", [readAction], "completed")));
+        client.emit(itemCompleted({
+            type: "mcpToolCall", id: "item-mcp", server: "team-docs", tool: "search__issues", status: "completed",
+            arguments: {query: "ACP"}, environmentId: null, appContext: null, mcpAppUi: null, readOnlyHint: null,
+            pluginId: null, result: {content: [], structuredContent: null, _meta: null}, error: null, durationMs: null,
+        }));
         await finishTurn(client);
 
         const updates = updatesTagged(client, "tool_call", "tool_call_update");
-        expect(updates.map(update => update.sessionUpdate)).toEqual(["tool_call_update", "tool_call_update"]);
+        expect(updates.map(update => update.sessionUpdate)).toEqual(["tool_call_update", "tool_call_update", "tool_call_update"]);
         await expect(dump(updates)).toMatchFileSnapshot('data/tool-calls-and-messages-v2-tool-call-upsert.json');
     });
 
@@ -142,7 +197,7 @@ describe('tool calls and messages over ACP v2', () => {
     it('flags unknown unprefixed session update tags and v1-only shapes', () => {
         const violations = [
             {sessionUpdate: "_vendor/custom", value: 1},
-            {sessionUpdate: "subagent_spawned", subagentSessionId: "child"},
+            {sessionUpdate: "vendor_unknown", value: 1},
             {sessionUpdate: "tool_call", toolCallId: "call-1", title: "Run tests"},
             {sessionUpdate: "agent_message_chunk", content: {type: "text", text: "no id"}},
             {sessionUpdate: "agent_message_chunk", messageId: "", content: {type: "text", text: "empty id"}},
@@ -156,7 +211,7 @@ describe('tool calls and messages over ACP v2', () => {
 
         expect(violations).toEqual([
             ["_vendor/custom", null],
-            ["subagent_spawned", "unknown unprefixed sessionUpdate 'subagent_spawned'"],
+            ["vendor_unknown", "unknown unprefixed sessionUpdate 'vendor_unknown'"],
             ["tool_call", "unknown unprefixed sessionUpdate 'tool_call'"],
             ["agent_message_chunk", expect.stringContaining("'agent_message_chunk' does not match its v2 schema")],
             ["agent_message_chunk", "'agent_message_chunk' has an empty messageId"],

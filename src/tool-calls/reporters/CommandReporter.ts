@@ -36,6 +36,12 @@ export class CommandReporter {
     /** Commands that already sent output or stdin chunks to a client that is not AIR. */
     private readonly standardStreamedCommands = new Set<string>();
 
+    /** Resume may reannounce a live terminal without replaying its original command start. */
+    observeTerminal(itemId: string): void {
+        this.nonTerminalCommands.delete(itemId);
+        this.terminalCommands.add(itemId);
+    }
+
     started(item: CommandItem): ToolFacts {
         if (commandUsesTerminal(item)) {
             this.nonTerminalCommands.delete(item.id);
@@ -47,6 +53,18 @@ export class CommandReporter {
         this.streamedCommands.delete(item.id);
         this.standardStreamedCommands.delete(item.id);
         return startFacts(item);
+    }
+
+    /** Replay restores classification without forgetting bytes that already streamed live. */
+    restore(item: CommandItem): void {
+        if (item.status === "inProgress") {
+            if (!this.terminalCommands.has(item.id) && !this.nonTerminalCommands.has(item.id)) this.started(item);
+        } else {
+            this.nonTerminalCommands.delete(item.id);
+            this.terminalCommands.delete(item.id);
+            this.streamedCommands.delete(item.id);
+            this.standardStreamedCommands.delete(item.id);
+        }
     }
 
     /** A chunk of command output. AIR gets the output of a read, search or list command at the end. */
@@ -128,7 +146,10 @@ export class CommandReporter {
             standard: {
                 kind: "execute",
                 status: "pending",
-                title: network ? `${network.protocol} network access to ${network.host}` : permissionTitle(actions),
+                // Zed uses the title as the command label, including when merging an approval into a started call.
+                title: network
+                    ? `${network.protocol} network access to ${network.host}`
+                    : started ? startedCommandTitle(params, actions) : input.command ?? permissionTitle(actions),
                 locations: [...new Set([
                     ...actionPaths(actions),
                     ...permissionProfilePaths(params.additionalPermissions),

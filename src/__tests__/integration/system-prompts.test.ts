@@ -66,13 +66,16 @@ describeIntegration("integration: client system prompts", () => {
         async function run(sessionId: string, text: string) {
             const before = mock.requests.length;
             const updateStart = updates.length;
-            // Title generation may make a second request after the first prompt of a session.
-            mock.enqueue(textResponse("Done"), textResponse("System prompt test"));
+            mock.enqueue(textResponse("Done"));
             const response = await request("session/prompt", {sessionId, prompt: [{type: "text", text}]});
             if (version === 2) {
+                // Resume also sends an idle snapshot, which may arrive after its response.
+                // Only a terminal update with a stop reason completes this prompt.
                 await vi.waitFor(() => {
-                    expect(updates.slice(updateStart).some(entry => entry.sessionId === sessionId
-                        && entry.update.sessionUpdate === "state_update" && entry.update.state === "idle"), stderr).toBe(true);
+                    const completed = updates.slice(updateStart).find(entry => entry.sessionId === sessionId
+                        && entry.update.sessionUpdate === "state_update" && entry.update.state === "idle"
+                        && entry.update.stopReason !== undefined);
+                    expect(completed?.update.stopReason, stderr).toBe("end_turn");
                 }, {timeout: 10_000});
             } else {
                 expect(response.stopReason, stderr).toBe("end_turn");
@@ -93,7 +96,7 @@ describeIntegration("integration: client system prompts", () => {
         try {
             const initialized = await request("initialize", version === 1 ? {
                 protocolVersion: 1, clientInfo: {name: "prompt-test", version: "1"},
-                clientCapabilities: {auth: {_meta: {gateway: true}}},
+                clientCapabilities: {auth: {_meta: {gateway: true}}, session: {cursors: {}}},
             } : {
                 protocolVersion: 2, info: {name: "prompt-test", version: "1"},
                 capabilities: {auth: {_meta: {gateway: true}}},
@@ -120,11 +123,26 @@ describeIntegration("integration: client system prompts", () => {
             await run(sessionId, "/compact");
             await expectInstructions(sessionId, "UPDATED_CLIENT_INSTRUCTIONS", "ORIGINAL_CLIENT_INSTRUCTIONS");
 
+            const sourceCursors = new Set(updates
+                .filter(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "cursor_update")
+                .map(entry => entry.update.cursorId));
+            const forkBoundary = updates.length;
             const fork = await request("session/fork", {
                 sessionId, cwd, mcpServers: [], systemPrompt: systemPrompt("FORK_CLIENT_INSTRUCTIONS"),
             });
+            expect(updates.slice(forkBoundary).filter(entry => entry.sessionId === fork.sessionId)
+                .some(({update}) => ["user_message_chunk", "agent_message_chunk", "cursor_update"].includes(update.sessionUpdate))).toBe(false);
             await run(fork.sessionId, "/compact");
             await expectInstructions(fork.sessionId, "FORK_CLIENT_INSTRUCTIONS", "UPDATED_CLIENT_INSTRUCTIONS");
+
+            const replayStart = updates.length;
+            await request(version === 1 ? "session/load" : "session/resume", {sessionId: fork.sessionId, cwd, mcpServers: [],
+                ...(version === 2 ? {replayFrom: {type: "start"}} : {})});
+            const copiedCursor = updates.slice(replayStart).find(entry => entry.sessionId === fork.sessionId
+                && entry.update.sessionUpdate === "cursor_update" && sourceCursors.has(entry.update.cursorId))?.update.cursorId;
+            expect(copiedCursor).toBeDefined();
+            const refork = await request("session/fork", {sessionId: fork.sessionId, cwd, mcpServers: [], cursorId: copiedCursor});
+            await request("session/close", {sessionId: refork.sessionId});
 
             await request(version === 1 ? "session/load" : "session/resume", {
                 sessionId, cwd, mcpServers: [], systemPrompt: systemPrompt("REPLAY_CLIENT_INSTRUCTIONS"),

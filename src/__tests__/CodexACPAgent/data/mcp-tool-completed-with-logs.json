@@ -7,7 +7,7 @@
         "sessionUpdate": "tool_call",
         "toolCallId": "call-id",
         "kind": "execute",
-        "title": "mcp.ijproxy.read_file",
+        "title": "ijproxy: read_file",
         "status": "in_progress",
         "rawInput": {
           "server": "ijproxy",

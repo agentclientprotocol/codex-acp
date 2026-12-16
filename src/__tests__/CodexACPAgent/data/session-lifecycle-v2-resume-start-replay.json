@@ -2,6 +2,36 @@
   "response": {
     "configOptions": [
       {
+        "currentValue": "gpt-5",
+        "options": [
+          {
+            "value": "gpt-5",
+            "name": "5",
+            "description": "gpt-5 model"
+          }
+        ],
+        "type": "select",
+        "configId": "model",
+        "name": "Model",
+        "description": "Model Codex uses for the session",
+        "category": "model"
+      },
+      {
+        "currentValue": "medium",
+        "options": [
+          {
+            "value": "medium",
+            "name": "Medium",
+            "description": "Balanced"
+          }
+        ],
+        "type": "select",
+        "configId": "reasoning_effort",
+        "name": "Reasoning effort",
+        "description": "How much reasoning effort the model should use",
+        "category": "thought_level"
+      },
+      {
         "currentValue": "agent",
         "options": [
           {
@@ -49,43 +79,14 @@
         "name": "Collaboration mode",
         "description": "How Codex collaborates for subsequent turns",
         "category": "collaboration_mode"
-      },
-      {
-        "currentValue": "gpt-5",
-        "options": [
-          {
-            "value": "gpt-5",
-            "name": "5",
-            "description": "gpt-5 model"
-          }
-        ],
-        "type": "select",
-        "configId": "model",
-        "name": "Model",
-        "description": "Model Codex uses for the session",
-        "category": "model"
-      },
-      {
-        "currentValue": "medium",
-        "options": [
-          {
-            "value": "medium",
-            "name": "Medium",
-            "description": "Balanced"
-          }
-        ],
-        "type": "select",
-        "configId": "reasoning_effort",
-        "name": "Reasoning effort",
-        "description": "How much reasoning effort the model should use",
-        "category": "thought_level"
       }
     ],
     "availableCommands": [
       {
         "name": "plan",
         "description": "Turn plan mode on.",
-        "input": null
+        "input": null,
+        "type": "command"
       },
       {
         "name": "mcp",
@@ -93,17 +94,20 @@
         "input": {
           "hint": "[reconnect]",
           "type": "text"
-        }
+        },
+        "type": "command"
       },
       {
         "name": "skills",
         "description": "List available skills.",
-        "input": null
+        "input": null,
+        "type": "command"
       },
       {
         "name": "status",
         "description": "Display session configuration and token usage.",
-        "input": null
+        "input": null,
+        "type": "command"
       },
       {
         "name": "review",
@@ -111,7 +115,8 @@
         "input": {
           "hint": "optional review instructions",
           "type": "text"
-        }
+        },
+        "type": "command"
       },
       {
         "name": "review-branch",
@@ -119,7 +124,8 @@
         "input": {
           "hint": "branch name",
           "type": "text"
-        }
+        },
+        "type": "command"
       },
       {
         "name": "review-commit",
@@ -127,12 +133,14 @@
         "input": {
           "hint": "commit sha",
           "type": "text"
-        }
+        },
+        "type": "command"
       },
       {
         "name": "compact",
         "description": "Summarize conversation to avoid hitting the context limit.",
-        "input": null
+        "input": null,
+        "type": "command"
       },
       {
         "name": "goal",
@@ -140,7 +148,8 @@
         "input": {
           "hint": "[<objective>|clear|pause|resume]",
           "type": "text"
-        }
+        },
+        "type": "command"
       },
       {
         "name": "rename",
@@ -148,12 +157,14 @@
         "input": {
           "hint": "new name",
           "type": "text"
-        }
+        },
+        "type": "command"
       },
       {
         "name": "logout",
         "description": "Sign out of Codex. This option is available when you are logged in via ChatGPT.",
-        "input": null
+        "input": null,
+        "type": "command"
       }
     ]
   },
@@ -166,6 +177,14 @@
           "features": {
             "cwd_relative_turn_diffs": false
           },
+          "skills": {
+            "config": [
+              {
+                "name": "visualize:visualize",
+                "enabled": false
+              }
+            ]
+          },
           "projects": {
             "/workspace": {
               "trust_level": "trusted"
@@ -173,7 +192,9 @@
           }
         },
         "cwd": "/workspace",
-        "modelProvider": "openai",
+        "runtimeWorkspaceRoots": [
+          "/workspace"
+        ],
         "threadId": "thread-1"
       }
     }
@@ -182,15 +203,9 @@
     {
       "sessionId": "thread-1",
       "update": {
-        "title": "Inserted via session/prompt",
-        "sessionUpdate": "session_info_update"
-      }
-    },
-    {
-      "sessionId": "thread-1",
-      "update": {
         "messageId": "client-user-1",
         "content": [],
+        "_meta": null,
         "sessionUpdate": "user_message"
       }
     },
@@ -210,6 +225,7 @@
       "update": {
         "messageId": "item-user-2",
         "content": [],
+        "_meta": null,
         "sessionUpdate": "user_message"
       }
     },
@@ -229,6 +245,7 @@
       "update": {
         "messageId": "item-agent-1",
         "content": [],
+        "_meta": null,
         "sessionUpdate": "agent_message"
       }
     },
@@ -249,6 +266,7 @@
         "terminalId": "item-cmd-1",
         "command": "ls",
         "cwd": "/workspace",
+        "_meta": null,
         "sessionUpdate": "terminal_update"
       }
     },
@@ -256,6 +274,7 @@
       "sessionId": "thread-1",
       "update": {
         "toolCallId": "item-cmd-1",
+        "name": null,
         "title": "ls",
         "kind": "execute",
         "status": "completed",
@@ -265,10 +284,14 @@
             "type": "terminal"
           }
         ],
+        "locations": null,
         "rawInput": {
           "command": "ls",
           "cwd": "/workspace"
         },
+        "rawOutput": null,
+        "capabilities": null,
+        "_meta": null,
         "sessionUpdate": "tool_call_update"
       }
     },
@@ -277,7 +300,7 @@
       "update": {
         "terminalId": "item-cmd-1",
         "output": {
-          "data": "UkVBRE1FLm1kCg=="
+          "data": "UkVBRE1FLm1kDQo="
         },
         "exitStatus": {
           "exitCode": 0,
@@ -289,6 +312,56 @@
     {
       "sessionId": "thread-1",
       "update": {
+        "cursorId": "after:turn-1",
+        "capabilities": {
+          "fork": {}
+        },
+        "anchor": {
+          "toolCallId": "item-cmd-1",
+          "position": "after",
+          "type": "tool_call"
+        },
+        "sessionUpdate": "cursor_update"
+      }
+    },
+    {
+      "sessionId": "thread-1",
+      "update": {
+        "sessionUpdate": "replay_complete"
+      }
+    },
+    {
+      "sessionId": "thread-1",
+      "update": {
+        "title": "Inserted via session/prompt",
+        "sessionUpdate": "session_info_update"
+      }
+    },
+    {
+      "sessionId": "thread-1",
+      "update": {
+        "title": "Inserted via session/prompt",
+        "_meta": null,
+        "sessionUpdate": "session_info_update"
+      }
+    },
+    {
+      "sessionId": "thread-1",
+      "update": {
+        "_meta": {
+          "codex": {
+            "threadStatus": {
+              "type": "idle"
+            }
+          }
+        },
+        "sessionUpdate": "session_info_update"
+      }
+    },
+    {
+      "sessionId": "thread-1",
+      "update": {
+        "background": [],
         "state": "idle",
         "sessionUpdate": "state_update"
       }

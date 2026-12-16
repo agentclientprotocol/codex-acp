@@ -2,8 +2,7 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import type {AcpClientConnection} from "../ACPSessionConnection";
 import type {CodexAcpClient} from "../CodexAcpClient";
 import {logger} from "../Logger";
-import {sanitizeMcpServerName} from "../McpServerName";
-import {type AcpMcpServer, getMcpServerName} from "../McpServerConfig";
+import {type AcpMcpServer, codexMcpServerName} from "../McpServerConfig";
 import {settledWithin} from "../StdUtils";
 import {AcpToolCallRenderer} from "../tool-calls/AcpToolCallRenderer";
 import type {ClientCapabilities} from "../tool-calls/ClientCapabilities";
@@ -27,6 +26,8 @@ export interface McpSessionStartupOptions {
     awaitTimeoutMs?: number | undefined;
     /** The requested servers that the Codex config already defines. Nothing waits for them, and the report shows them. */
     skippedServers?: Array<string> | undefined;
+    /** Servers that failed before reaching Codex, such as an unavailable bridge listener. */
+    failures?: McpStartupResult["failed"] | undefined;
 }
 
 /**
@@ -51,6 +52,7 @@ export class McpSessionStartup {
         signIn: McpServerSignIn,
         capabilities: () => ClientCapabilities,
         isSessionOpen: (sessionId: string) => boolean,
+        private readonly waitForSessionSetup: (sessionId: string, signal: AbortSignal) => Promise<void> | null = () => null,
     ) {
         this.connection = connection;
         this.codexAcpClient = codexAcpClient;
@@ -71,7 +73,7 @@ export class McpSessionStartup {
         afterVersion: number,
         options: McpSessionStartupOptions,
     ): Promise<void> | null {
-        const pendingStartup = this.createPendingSession(sessionId, mcpServers, afterVersion, options.skippedServers ?? []);
+        const pendingStartup = this.createPendingSession(sessionId, mcpServers, afterVersion, options.skippedServers ?? [], options.failures ?? []);
         if (options.publish) {
             this.pendingSessions.set(sessionId, pendingStartup);
         }
@@ -93,6 +95,10 @@ export class McpSessionStartup {
     close(sessionId: string): void {
         this.pendingSessions.get(sessionId)?.abort.abort();
         this.pendingSessions.delete(sessionId);
+    }
+
+    dispose(): void {
+        for (const sessionId of this.pendingSessions.keys()) this.close(sessionId);
     }
 
     isPending(sessionId: string): boolean {
@@ -122,15 +128,17 @@ export class McpSessionStartup {
         mcpServers: Array<AcpMcpServer>,
         afterVersion: number,
         skippedServers: Array<string>,
+        failures: McpStartupResult["failed"],
     ): PendingMcpStartupSession {
-        const requestedServers = new Set(getRequestedMcpServerNames(mcpServers)
+        const requestedServers = new Set(mcpServers.map(codexMcpServerName)
             .filter(server => !skippedServers.includes(server)));
+        const failedNames = new Set(failures.map(failure => failure.server));
         const abort = new AbortController();
         const startup = this.runWithProcessCheck(() => this.codexAcpClient().awaitMcpServerStartup(
-            Array.from(requestedServers),
+            [...requestedServers].filter(name => !failedNames.has(name)),
             afterVersion,
             {threadId: sessionId, signal: abort.signal},
-        ));
+        )).then(result => ({...result, failed: [...failures, ...result.failed]}));
         // An abort can reject the startup before a caller awaits it.
         void startup.catch(() => {});
         return {requestedServers, skippedServers, startup, abort};
@@ -144,6 +152,8 @@ export class McpSessionStartup {
 
         try {
             const mcpStartup = await pendingStartup.startup;
+            const setup = this.waitForSessionSetup(sessionId, pendingStartup.abort.signal);
+            if (setup) await setup;
             if (!this.isSessionOpen(sessionId)
                 || this.pendingSessions.get(sessionId) !== pendingStartup) {
                 return;
@@ -201,10 +211,6 @@ export class McpSessionStartup {
             });
         }
     }
-}
-
-export function getRequestedMcpServerNames(mcpServers: Array<AcpMcpServer>): Array<string> {
-    return Array.from(new Set(mcpServers.map(server => sanitizeMcpServerName(getMcpServerName(server)))));
 }
 
 const MCP_STARTUP_AWAIT_TIMEOUT_META_KEY = "mcpStartupAwaitTimeoutMs";

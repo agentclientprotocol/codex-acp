@@ -11,12 +11,12 @@ import {
 import {logger} from "../../Logger";
 import type {AcpClientConnection} from "../../ACPSessionConnection";
 import {CodexCommands, type CommandHandleResult} from "../../CodexCommands";
+import {createTurn} from "./v2-prompt-harness";
 
 const configuredAuthFailureCases: Array<{
     name: string;
     turnError: ErrorNotification["error"];
     sessionOverrides?: Partial<SessionState>;
-    expectedData: unknown;
 }> = [
     {
         name: "rejected API key",
@@ -30,10 +30,6 @@ const configuredAuthFailureCases: Array<{
             additionalDetails: null,
             misalignment: null,
         },
-        expectedData: {
-            message: "API key was rejected",
-            codexErrorInfo: "unauthorized",
-        },
     },
     {
         name: "usage limit exceeded",
@@ -42,10 +38,6 @@ const configuredAuthFailureCases: Array<{
             codexErrorInfo: "usageLimitExceeded",
             additionalDetails: null,
             misalignment: null,
-        },
-        expectedData: {
-            message: "Usage limits were exceeded",
-            codexErrorInfo: "usageLimitExceeded",
         },
     },
     {
@@ -60,15 +52,6 @@ const configuredAuthFailureCases: Array<{
             additionalDetails: "HTTP status 401",
             misalignment: null,
         },
-        expectedData: {
-            message: "HTTP status 401",
-            codexErrorInfo: {
-                responseStreamDisconnected: {
-                    httpStatusCode: 401,
-                },
-            },
-            additionalDetails: "HTTP status 401",
-        },
     },
 ];
 
@@ -79,6 +62,22 @@ const typedFailureCapabilities: acp.ClientCapabilities = {
 const modelRefusalMessage = "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.";
 const modelRefusalEnvelope = JSON.stringify({
     type: "error", status: 400, error: {type: "invalid_request_error", message: modelRefusalMessage},
+});
+
+// The 400 that an LLM gateway returns when the provider can't decrypt reasoning from an earlier turn.
+const invalidEncryptedContentGatewayError = JSON.stringify({
+    error: {
+        message: "Provider returned error",
+        code: 400,
+        metadata: {
+            raw: JSON.stringify({error: {
+                message: "The encrypted content for item rs_1 could not be verified. Reason: Encrypted content could not be decrypted or parsed.",
+                type: "invalid_request_error", param: null, code: "invalid_encrypted_content",
+            }}, null, 2),
+            provider_name: "Azure", is_byok: false, provider_error_code: "invalid_encrypted_content",
+        },
+    },
+    user_id: "org_1",
 });
 
 describe("CodexEventHandler - auth error events", () => {
@@ -127,7 +126,17 @@ describe("CodexEventHandler - auth error events", () => {
         expect(notification.params.error.additionalDetails).toBe("raw provider diagnostics");
     });
 
-    it("reads the legacy error text and keeps the raw request error diagnostics", async () => {
+    it("keeps the transcript when an untyped v1 error precedes the turn/start response", async () => {
+        const {result, updates} = await runPromptWithError(createTestSessionState(), {
+            message: modelRefusalEnvelope, codexErrorInfo: "badRequest", additionalDetails: null, misalignment: null,
+        }, false, undefined, "turn-id", true);
+        expect(result).toMatchObject({code: -32603, data: {codexErrorInfo: "badRequest"}});
+        expect(updates).toEqual([expect.objectContaining({
+            sessionUpdate: "agent_message_chunk", content: {type: "text", text: `${modelRefusalMessage}\n\n`},
+        })]);
+    });
+
+    it("returns the readable quota error and sends it as agent text", async () => {
         const {result, updates} = await runPromptWithError(createTestSessionState({
             sessionId: "legacy-service-envelope", account: {type: "apiKey"},
         }), {
@@ -136,7 +145,36 @@ describe("CodexEventHandler - auth error events", () => {
         expect(updates).toEqual([expect.objectContaining({
             sessionUpdate: "agent_message_chunk", content: {type: "text", text: `${modelRefusalMessage}\n\n`},
         })]);
-        expect(result).toMatchObject({data: {message: modelRefusalEnvelope, codexErrorInfo: "usageLimitExceeded"}});
+        expect(result).toMatchObject({code: -32003, message: modelRefusalMessage});
+        expect(result).not.toHaveProperty("data.message");
+    });
+
+    it.each([
+        {name: "legacy error text", capabilities: undefined},
+        {name: "typed failure", capabilities: typedFailureCapabilities},
+    ])("explains encrypted content from another provider in the $name", async ({capabilities}) => {
+        const {result, updates} = await runPromptWithError(createTestSessionState({
+            sessionId: "encrypted-content-session", account: {type: "apiKey"},
+        }), {
+            message: invalidEncryptedContentGatewayError, codexErrorInfo: "badRequest", additionalDetails: null, misalignment: null,
+        }, false, capabilities);
+        await expect(JSON.stringify({result, updates}, null, 2)).toMatchFileSnapshot(
+            `data/invalid-encrypted-content-v1-${capabilities ? "typed-failure" : "legacy"}.json`,
+        );
+    });
+
+    it.each([
+        {name: "legacy error text", capabilities: undefined},
+        {name: "typed failure", capabilities: typedFailureCapabilities},
+    ])("explains an unreachable ChatGPT backend as a connection failure in the $name", async ({capabilities}) => {
+        const {result, updates} = await runPromptWithError(createTestSessionState({
+            sessionId: "workspace-routing-session", account: {type: "chatgpt", email: "user@example.com", planType: "plus", workspaceName: null},
+        }), {
+            message: "workspace routing discovery failed", codexErrorInfo: "other", additionalDetails: null, misalignment: null,
+        }, false, capabilities);
+        await expect(JSON.stringify({result, updates}, null, 2)).toMatchFileSnapshot(
+            `data/workspace-routing-failed-v1-${capabilities ? "typed-failure" : "legacy"}.json`,
+        );
     });
 
     it.each([
@@ -262,12 +300,11 @@ describe("CodexEventHandler - auth error events", () => {
         }), {
             message: "Reconnecting... 1/5",
             codexErrorInfo: {responseStreamDisconnected: {httpStatusCode: null}},
-            additionalDetails: "secret retry details",
+            additionalDetails: "  stream disconnected before completion: idle timeout waiting for websocket\n",
             misalignment: null,
         }, true, typedFailureCapabilities);
 
         expect(result).toMatchObject({stopReason: "end_turn"});
-        expect(JSON.stringify(updates)).not.toContain("secret retry details");
         expect(updates).toEqual([{
             sessionUpdate: "session_info_update",
             _meta: {
@@ -280,6 +317,7 @@ describe("CodexEventHandler - auth error events", () => {
                             category: "connection",
                             severity: "warning",
                             title: "Reconnecting... 1/5",
+                            details: "stream disconnected before completion: idle timeout waiting for websocket",
                             actions: [],
                         },
                     },
@@ -288,19 +326,18 @@ describe("CodexEventHandler - auth error events", () => {
         }]);
     });
 
-    it("publishes a safe rate-limit diagnostic while Codex retries HTTP 429", async () => {
+    it("publishes a rate-limit warning with its cause while Codex retries HTTP 429", async () => {
         const {result, updates} = await runPromptWithError(createTestSessionState({
             sessionId: "typed-rate-limit-retry-session",
             account: { type: "apiKey" },
         }), {
             message: "Rate limit reached. Please try again later.",
             codexErrorInfo: {responseStreamDisconnected: {httpStatusCode: 429}},
-            additionalDetails: "secret rate-limit details",
+            additionalDetails: "HTTP 429 Too Many Requests",
             misalignment: null,
         }, true, typedFailureCapabilities);
 
         expect(result).toMatchObject({stopReason: "end_turn"});
-        expect(JSON.stringify(updates)).not.toContain("secret rate-limit details");
         expect(updates).toEqual([{
             sessionUpdate: "session_info_update",
             _meta: {
@@ -313,6 +350,7 @@ describe("CodexEventHandler - auth error events", () => {
                             category: "limit",
                             severity: "warning",
                             title: "Rate limit reached. Please try again later.",
+                            details: "HTTP 429 Too Many Requests",
                             actions: [],
                         },
                     },
@@ -414,7 +452,7 @@ describe("CodexEventHandler - auth error events", () => {
             misalignment: null,
         }, false, {_meta: {jetbrains: {air: {version, capabilities: ["sessionFailure"]}}}} as acp.ClientCapabilities);
 
-        expect(result).toMatchObject({stopReason: "end_turn"});
+        expect(result).toMatchObject({code: -32603});
         expect(JSON.stringify(result)).not.toContain("sessionFailure");
         expect(updates).toEqual([expect.objectContaining({sessionUpdate: "agent_message_chunk"})]);
     });
@@ -449,9 +487,8 @@ describe("CodexEventHandler - auth error events", () => {
             misalignment: null,
         }, false, typedFailureCapabilities);
 
-        expect(result).toMatchObject({
-            _meta: {jetbrains: {air: {sessionFailure: {category}}}},
-        });
+        const meta = {_meta: {jetbrains: {air: {sessionFailure: {category}}}}};
+        expect(result).toMatchObject(codexErrorInfo === "usageLimitExceeded" ? {code: -32003, data: meta} : meta);
         expect(updates).toEqual([]);
     });
 
@@ -637,7 +674,7 @@ describe("CodexEventHandler - auth error events", () => {
                 error: {
                     message: "Reconnecting... 1/5",
                     codexErrorInfo: {responseStreamDisconnected: {httpStatusCode: null}},
-                    additionalDetails: "secret retry detail",
+                    additionalDetails: "idle timeout waiting for websocket",
                     misalignment: null,
                 },
             },
@@ -657,6 +694,7 @@ describe("CodexEventHandler - auth error events", () => {
                             category: "connection",
                             severity: "warning",
                             title: "Reconnecting... 1/5",
+                            details: "idle timeout waiting for websocket",
                             actions: [],
                         },
                     },
@@ -664,7 +702,6 @@ describe("CodexEventHandler - auth error events", () => {
             },
         }]);
         expect(sessionState.sessionFailure).toMatchObject({id: "completed-turn:error", severity: "warning"});
-        expect(JSON.stringify(updates)).not.toContain("secret retry detail");
     });
 
     it("drains a terminal error that arrives during a local slash command", async () => {
@@ -786,7 +823,7 @@ describe("CodexEventHandler - auth error events", () => {
         }, false, typedFailureCapabilities);
 
         expect(result).toMatchObject({
-            _meta: {jetbrains: {air: {sessionFailure: {category: "limit", actions: []}}}},
+            code: -32003, data: {_meta: {jetbrains: {air: {sessionFailure: {category: "limit", actions: []}}}}},
         });
     });
 
@@ -897,8 +934,8 @@ describe("CodexEventHandler - auth error events", () => {
     });
 
     it.each(configuredAuthFailureCases)(
-        "returns InternalError with details for $name when auth is configured",
-        async ({turnError, sessionOverrides, expectedData}) => {
+        "returns the ACP failure for $name when auth is configured",
+        async ({turnError, sessionOverrides}) => {
             const {result: error} = await runPromptWithError(createTestSessionState({
                 sessionId: "authenticated-session",
                 account: { type: "apiKey" },
@@ -906,7 +943,7 @@ describe("CodexEventHandler - auth error events", () => {
             }), turnError);
 
             if (turnError.codexErrorInfo === "usageLimitExceeded") {
-                expect(error).toMatchObject({code: -32603, message: "Internal error", data: expectedData});
+                expect(error).toMatchObject({code: -32003, message: turnError.message});
             } else {
                 expect(error).toMatchObject({code: -32000, message: "Authentication required"});
                 expect(JSON.stringify(error)).not.toContain(turnError.message);
@@ -916,7 +953,7 @@ describe("CodexEventHandler - auth error events", () => {
 });
 
 describe("CodexEventHandler - usage limit text", () => {
-    it("sends the message as agent text and fails the prompt, as origin/main does", async () => {
+    it("sends the message as agent text and fails the prompt with Quota exceeded", async () => {
         const {result, updates} = await runPromptWithError(createTestSessionState({
             sessionId: "limited-session",
             account: {type: "apiKey"},
@@ -927,7 +964,7 @@ describe("CodexEventHandler - usage limit text", () => {
             misalignment: null,
         });
 
-        expect(result).toMatchObject({data: {message: "Usage limits were exceeded"}});
+        expect(result).toMatchObject({code: -32003, message: "Usage limits were exceeded"});
         expect(JSON.stringify(updates)).toContain("Usage limits were exceeded");
     });
 });
@@ -968,7 +1005,7 @@ async function runPromptWithError(
         expect(turnStartSpy).toHaveBeenCalled();
     });
 
-    const errorNotification = {
+    mockFixture.sendServerNotification({
         method: "error",
         params: {
             threadId: sessionState.sessionId,
@@ -976,16 +1013,13 @@ async function runPromptWithError(
             willRetry,
             error: turnError,
         },
-    } as const;
+    });
     if (errorBeforeTurnStarts) {
-        mockFixture.sendServerNotification(errorNotification);
         await new Promise(resolve => setImmediate(resolve));
         turnStarted.resolve({turn: createTurn("inProgress", activeTurnId)});
         await vi.waitFor(() => {
             expect(sessionState.currentTurnId).toBe(activeTurnId);
         });
-    } else {
-        mockFixture.sendServerNotification(errorNotification);
     }
 
     const completedNotification: TurnCompletedNotification = {
@@ -997,14 +1031,8 @@ async function runPromptWithError(
     mockFixture.sendServerNotification({method: "turn/completed", params: completedNotification});
     turnCompleted.resolve(completedNotification);
 
-    let result: unknown;
-    try {
-        result = await promptPromise;
-    } catch (error) {
-        result = error;
-    }
     return {
-        result,
+        result: await promptPromise.catch((error: unknown) => error),
         updates: mockFixture.getAcpConnectionEvents([]).map(event => event.args[0].update),
     };
 }
@@ -1038,34 +1066,12 @@ async function runPromptWithCompletedTurn(
     });
     vi.spyOn(codexAcpAgent, "getSessionState").mockReturnValue(sessionState);
 
-    let result: unknown;
-    try {
-        result = await codexAcpAgent.prompt({
-            sessionId: sessionState.sessionId,
-            prompt: [{type: "text", text: "retry"}],
-        });
-    } catch (error) {
-        result = error;
-    }
+    const result = await codexAcpAgent.prompt({
+        sessionId: sessionState.sessionId,
+        prompt: [{type: "text", text: "retry"}],
+    }).catch((error: unknown) => error);
     return {
         result,
         updates: mockFixture.getAcpConnectionEvents([]).map(event => event.args[0].update),
-    };
-}
-
-function createTurn(
-    status: "inProgress" | "completed" | "failed",
-    id = "turn-id",
-    error: ErrorNotification["error"] | null = null,
-) {
-    return {
-        id,
-        items: [],
-        itemsView: "notLoaded" as const,
-        status,
-        error,
-        startedAt: null,
-        completedAt: null,
-        durationMs: null,
     };
 }

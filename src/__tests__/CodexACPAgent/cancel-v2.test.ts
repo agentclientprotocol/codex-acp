@@ -2,10 +2,13 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import {CommandExecutionApprovalRequest} from '../../CodexAppServerClient';
 import type {CommandExecutionRequestApprovalParams} from '../../app-server/v2';
+import {deferred} from '../acp-test-utils';
 import {
     connectSession,
+    commandExecutionItem,
     createTurn,
     userMessageItem,
+    itemStarted,
     itemCompleted,
     turnStarted,
     turnCompleted,
@@ -19,14 +22,6 @@ import {
     type PromptSession,
 } from './v2-prompt-harness';
 import {expectConformingV2SessionUpdates} from './v2-session-update-guard';
-
-function deferred<T>(): {promise: Promise<T>; resolve: (value: T) => void} {
-    let resolve!: (value: T) => void;
-    const promise = new Promise<T>((innerResolve) => {
-        resolve = innerResolve;
-    });
-    return {promise, resolve};
-}
 
 function commandApprovalParams(): CommandExecutionRequestApprovalParams {
     return {
@@ -63,6 +58,29 @@ describe('session/cancel and session/close over ACP v2', () => {
         expectConformingV2SessionUpdates();
     });
 
+    it.each([1, 2] as const)('cancels a local command on v%i while its Codex read is pending', async version => {
+        const client = await connectSession(version);
+        closeClient = () => client.connection.close();
+        const read = deferred<unknown>();
+        const readRates = vi.fn(() => read.promise);
+        client.setCodexResponse("account/rateLimits/read", readRates);
+        const reply = client.sendPrompt([{type: "text", text: "/status"}]);
+        await vi.waitFor(() => expect(readRates).toHaveBeenCalledOnce());
+        await client.cancel();
+        if (version === 1) {
+            await expect(reply).resolves.toMatchObject({stopReason: "cancelled"});
+        } else {
+            await expect(reply).resolves.toHaveProperty("messageId");
+            await vi.waitFor(() => expect(stateUpdates(client.transcript, true)).toEqual([
+                {state: "running"}, {state: "idle", stopReason: "cancelled"},
+            ]));
+        }
+        read.resolve({rateLimits: {limitId: "codex", primary: null, secondary: null}});
+        await settle();
+        expect(client.scopedUpdates.some(({update}) => update.sessionUpdate === "agent_message_chunk")).toBe(false);
+        expect(client.turnInterruptCalls()).toEqual([]);
+    });
+
     it('cancels a running prompt with exactly one idle/cancelled', async () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
@@ -73,14 +91,77 @@ describe('session/cancel and session/close over ACP v2', () => {
         client.emit(itemCompleted(userMessageItem(client.turnStartParams[0]!["clientUserMessageId"] as string)));
         await response;
 
+        client.emit(itemStarted(commandExecutionItem("unfinished")));
         await client.cancel();
         client.emit(turnFinished("interrupted"));
         await client.promptRunFinished();
         await settle();
 
         expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "cancelled"}]);
+        const failedTool = client.transcript.findIndex(entry => "sessionUpdate" in entry
+            && entry.sessionUpdate.sessionUpdate === "tool_call_update" && entry.sessionUpdate.status === "failed");
+        const idle = client.transcript.findIndex(entry => "sessionUpdate" in entry
+            && entry.sessionUpdate.sessionUpdate === "state_update" && entry.sessionUpdate.state === "idle");
+        expect(failedTool).toBeGreaterThanOrEqual(0);
+        expect(idle).toBeGreaterThan(failedTool);
         await expect(dump(client.transcript, client.turnStartParams[0]!["clientUserMessageId"] as string))
             .toMatchFileSnapshot('data/cancel-v2-running-prompt.json');
+    });
+
+    it('preserves child approvals across foreground Stop and ends descendant work on Close', async () => {
+        const permission = deferred<acpV2.RequestPermissionResponse>();
+        const descendantPermission = deferred<acpV2.RequestPermissionResponse>();
+        let permissionSignal: AbortSignal | undefined;
+        let descendantSignal: AbortSignal | undefined;
+        let optionId = "";
+        const client = await connectSession(2, {onRequestPermission: (request, signal) => {
+            if (request.sessionId === `${sessionId}:subagent:descendant`) {
+                descendantSignal = signal;
+                return descendantPermission.promise;
+            }
+            optionId = request.options[0]!.optionId;
+            permissionSignal = signal;
+            return permission.promise;
+        }});
+        closeClient = () => client.connection.close();
+        const {response, clientUserMessageId} = await startRunningPrompt(client);
+        client.emit(itemCompleted(userMessageItem(clientUserMessageId)));
+        await response;
+        client.emit(itemStarted({type: "subAgentActivity", id: "spawn-worker", kind: "started", agentThreadId: "worker",
+            agentPath: "/root/worker", model: null, reasoningEffort: null}));
+        client.emit({method: "turn/started", params: {threadId: "worker", turn: createTurn("inProgress", "worker-turn")}});
+        client.emit(itemStarted({type: "subAgentActivity", id: "spawn-descendant", kind: "started", agentThreadId: "descendant",
+            agentPath: "/root/worker/descendant", model: null, reasoningEffort: null}));
+        client.emit({method: "turn/started", params: {threadId: "descendant", turn: createTurn("inProgress", "descendant-turn")}});
+        client.emit(turnCompleted());
+        await client.promptRunFinished();
+        client.emit(turnStarted("unrelated-turn"));
+        await client.waitForNotifications();
+        const approval = client.triggerApproval(CommandExecutionApprovalRequest.method, {
+            ...commandApprovalParams(), threadId: "worker", turnId: "worker-turn",
+        });
+        const descendantApproval = client.triggerApproval(CommandExecutionApprovalRequest.method, {
+            ...commandApprovalParams(), threadId: "descendant", turnId: "descendant-turn",
+        });
+        try {
+            await vi.waitFor(() => expect(permissionSignal).toBeDefined());
+            await vi.waitFor(() => expect(descendantSignal).toBeDefined());
+            await client.cancel();
+            await vi.waitFor(() => expect(client.turnInterruptCalls()).toEqual([{threadId: sessionId, turnId: "unrelated-turn"}]));
+            client.emit(turnFinished("interrupted", "unrelated-turn"));
+            await client.waitForNotifications();
+            expect(permissionSignal!.aborted).toBe(false);
+            expect(descendantSignal!.aborted).toBe(false);
+            permission.resolve({outcome: {outcome: "selected", optionId}});
+            await expect(approval).resolves.toEqual({decision: "accept"});
+            await client.request("session/close", {sessionId});
+            expect(client.turnInterruptCalls()).toContainEqual({threadId: "worker", turnId: "worker-turn"});
+            expect(client.turnInterruptCalls()).toContainEqual({threadId: "descendant", turnId: "descendant-turn"});
+            await expect(descendantApproval).resolves.toEqual({decision: "cancel"});
+        } finally {
+            permission.resolve({outcome: {outcome: "cancelled"}});
+            descendantPermission.resolve({outcome: {outcome: "cancelled"}});
+        }
     });
 
     it('drops queued prompts with -32800 on cancel, and lets a later prompt run normally', async () => {
@@ -94,8 +175,8 @@ describe('session/cancel and session/close over ACP v2', () => {
         await first;
 
         // B and C queue behind the running turn: nothing about them is observable yet.
-        const second = client.sendPrompt([{type: "text", text: "Two"}]);
-        const third = client.sendPrompt([{type: "text", text: "Three"}]);
+        const second = client.sendPrompt([{type: "text", text: "/status"}]);
+        const third = client.sendPrompt([{type: "text", text: "/plan"}]);
         await settle();
         expect(client.turnStartParams).toHaveLength(1);
 
@@ -107,7 +188,7 @@ describe('session/cancel and session/close over ACP v2', () => {
         await client.promptRunFinished();
         await settle();
 
-        // Neither B ("Two") nor C ("Three") ever reached `turn/start` or sent a user message.
+        // Neither queued command reaches Codex or sends a user message.
         expect(client.turnStartParams).toHaveLength(1);
         const userMessageTexts = client.transcript.flatMap(entry => {
             if (!("sessionUpdate" in entry) || entry.sessionUpdate.sessionUpdate !== "user_message_chunk") {
@@ -116,7 +197,7 @@ describe('session/cancel and session/close over ACP v2', () => {
             const content = entry.sessionUpdate.content as {type: string, text?: string};
             return content.type === "text" ? [content.text] : [];
         });
-        expect(userMessageTexts).not.toEqual(expect.arrayContaining(["Two", "Three"]));
+        expect(userMessageTexts).not.toEqual(expect.arrayContaining(["/status", "/plan"]));
         expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "cancelled"}]);
 
         // The queue is empty afterwards: a fresh prompt runs like normal, not as if still queued.
@@ -136,6 +217,56 @@ describe('session/cancel and session/close over ACP v2', () => {
         ]);
     });
 
+    it.each(["ack-before-end", "end-before-ack", "late-no-active"] as const)(
+        "does not cancel a later prompt while an older interrupt is pending (%s)", async ordering => {
+            const client = await connectSession();
+            closeClient = () => client.connection.close();
+            const interrupting = deferred<void>();
+            const release = deferred<void>();
+            const cancel = vi.spyOn(client.agent, "cancel");
+            let interrupts = 0;
+            client.setCodexResponse("turn/interrupt", async () => {
+                if (++interrupts === 1) {
+                    interrupting.resolve();
+                    await release.promise;
+                    if (ordering === "late-no-active") throw new Error("no active turn to interrupt");
+                }
+                return {};
+            });
+            try {
+                const first = client.sendPrompt([{type: "text", text: "First"}]);
+                await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
+                client.emit(turnStarted());
+                client.emit(itemCompleted(userMessageItem(client.turnStartParams[0]!["clientUserMessageId"] as string)));
+                await first;
+                const beforeCancel = client.sendPrompt([{type: "text", text: "/status"}]);
+                await settle();
+                await client.cancel();
+                await interrupting.promise;
+                await expect(beforeCancel).rejects.toMatchObject({code: -32800});
+                const afterCancel = client.sendPrompt([{type: "text", text: "After cancellation"}]);
+                await settle();
+                expect(client.turnStartParams).toHaveLength(1);
+                if (ordering === "ack-before-end") release.resolve();
+                client.emit(turnFinished("interrupted"));
+                await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(2));
+                client.emit(turnStarted("turn-2"));
+                const messageId = client.turnStartParams[1]!["clientUserMessageId"] as string;
+                client.emit(itemCompleted(userMessageItem(messageId, "After cancellation"), "turn-2"));
+                await expect(afterCancel).resolves.toEqual(expect.objectContaining({messageId}));
+                release.resolve();
+                await cancel.mock.results[0]!.value;
+                expect(client.turnInterruptCalls()).toEqual([{threadId: sessionId, turnId}]);
+                client.emit(turnCompleted("turn-2"));
+                await client.promptRunFinished(1);
+                await settle();
+                expect(stateUpdates(client.transcript).at(-1)).toEqual({state: "idle", stopReason: "end_turn"});
+            } finally {
+                release.resolve();
+            }
+        },
+    );
+
     it('drops a queued prompt with -32800 on session/close', async () => {
         const client = await connectSession();
         closeClient = null; // closeSession below already tears the session down.
@@ -146,7 +277,7 @@ describe('session/cancel and session/close over ACP v2', () => {
         client.emit(itemCompleted(userMessageItem(client.turnStartParams[0]!["clientUserMessageId"] as string)));
         await first;
 
-        const second = client.sendPrompt([{type: "text", text: "Two"}]);
+        const second = client.sendPrompt([{type: "text", text: "/status"}]);
         await settle();
         expect(client.turnStartParams).toHaveLength(1);
 
@@ -201,8 +332,8 @@ describe('session/cancel and session/close over ACP v2', () => {
 
         // B and C both queue behind the running turn.
         const controllerB = new AbortController();
-        const second = client.sendPrompt([{type: "text", text: "Two"}], controllerB.signal);
-        const third = client.sendPrompt([{type: "text", text: "Three"}]);
+        const second = client.sendPrompt([{type: "text", text: "/status"}], controllerB.signal);
+        const third = client.sendPrompt([{type: "text", text: "/plan"}]);
         await settle();
         expect(client.turnStartParams).toHaveLength(1);
 
@@ -216,15 +347,10 @@ describe('session/cancel and session/close over ACP v2', () => {
         await client.promptRunFinished();
         await settle();
 
-        // C still runs once A finishes: dropping B did not disturb its FIFO slot.
-        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(2));
-        client.emit(turnStarted("turn-2"));
-        client.emit(itemCompleted(userMessageItem(client.turnStartParams[1]!["clientUserMessageId"] as string, "Three"), "turn-2"));
-        const {messageId} = await third;
-        expect(messageId).toBe(client.turnStartParams[1]!["clientUserMessageId"]);
-        client.emit({method: "turn/completed", params: {threadId: "thread-1", turn: createTurn("completed", "turn-2")}});
+        await third;
         await client.promptRunFinished(1);
         await settle();
+        expect(client.turnStartParams).toHaveLength(1);
 
         const userMessageTexts = client.transcript.flatMap(entry => {
             if (!("sessionUpdate" in entry) || entry.sessionUpdate.sessionUpdate !== "user_message_chunk") {
@@ -233,15 +359,15 @@ describe('session/cancel and session/close over ACP v2', () => {
             const content = entry.sessionUpdate.content as {type: string, text?: string};
             return content.type === "text" ? [content.text] : [];
         });
-        expect(userMessageTexts).not.toEqual(expect.arrayContaining(["Two"]));
-        expect(userMessageTexts).toEqual(expect.arrayContaining(["One", "Three"]));
+        expect(userMessageTexts).not.toEqual(expect.arrayContaining(["/status"]));
+        expect(userMessageTexts).toEqual(expect.arrayContaining(["One", "/plan"]));
         expect(stateUpdates(client.transcript)).toEqual([
             {state: "running"}, {state: "idle", stopReason: "end_turn"},
             {state: "running"}, {state: "idle", stopReason: "end_turn"},
         ]);
     });
 
-    it('interrupts and drops a started-but-not-inserted prompt on `$/cancel_request`', async () => {
+    it.each([false, true])('interrupts dispatched work but answers from actual insertion on `$/cancel_request` (landed: %s)', async landed => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
 
@@ -255,18 +381,21 @@ describe('session/cancel and session/close over ACP v2', () => {
             {threadId: "thread-1", turnId: "turn-1"},
         ]));
 
-        await expect(response).rejects.toMatchObject({code: -32800});
+        const messageId = client.turnStartParams[0]!["clientUserMessageId"] as string;
+        if (landed) client.emit(itemCompleted(userMessageItem(messageId)));
         client.emit(turnFinished("interrupted"));
+        if (landed) await expect(response).resolves.toMatchObject({messageId});
+        else await expect(response).rejects.toMatchObject({code: -32800});
         await client.promptRunFinished();
         await settle();
 
         expect(client.transcript.some(entry => "sessionUpdate" in entry && entry.sessionUpdate.sessionUpdate === "user_message_chunk"))
-            .toBe(false);
-        // The accepted turn started work, even though cancellation prevented insertion.
+            .toBe(landed);
+        // The accepted turn started work whether or not cancellation prevented insertion.
         expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "cancelled"}]);
     });
 
-    it('does not interrupt an adopted turn on `$/cancel_request`, but still drops the pending request', async () => {
+    it.each(["before", "after"])('does not interrupt an adopted turn when `$/cancel_request` arrives %s turn/start answers', async order => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
 
@@ -276,24 +405,28 @@ describe('session/cancel and session/close over ACP v2', () => {
         expect(stateUpdates(client.transcript)).toEqual([{state: "running"}]);
 
         const start = client.transcript.length;
-        client.setTurnStart(async () => ({turn: createTurn("inProgress", "goal-turn")}));
+        const startReply = deferred<void>();
+        if (order === "after") startReply.resolve();
+        client.setTurnStart(async () => {
+            await startReply.promise;
+            return {turn: createTurn("inProgress", "goal-turn")};
+        });
         const controller = new AbortController();
         const response = client.sendPrompt([{type: "text", text: "Hello"}], controller.signal);
         await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
 
         controller.abort();
-        await expect(response).rejects.toMatchObject({code: -32800});
-        await settle();
-        // The adopted turn belongs to someone else (the goal continuation): a per-request cancel
-        // must not touch it.
-        expect(client.turnInterruptCalls()).toEqual([]);
+        await client.request("session/list", {});
+        startReply.resolve();
 
         // The goal turn finishes normally on its own, unaffected by the dropped request.
         client.emit(turnFinished("completed", "goal-turn"));
+        await expect(response).rejects.toMatchObject({code: -32800});
         await client.promptRunFinished();
         await settle();
 
         const transcript = client.transcript.slice(start);
+        expect(client.turnInterruptCalls()).toEqual([]);
         expect(transcript.some(entry => "sessionUpdate" in entry && entry.sessionUpdate.sessionUpdate === "user_message_chunk"))
             .toBe(false);
         // This prompt claimed ownership of the adopted turn, so it alone reports the matching
@@ -345,8 +478,7 @@ describe('session/cancel and session/close over ACP v2', () => {
         await client.cancel();
         await vi.waitFor(() => expect(capturedSignal!.aborted).toBe(true));
 
-        // A conforming client answers `cancelled` once it has seen `session/cancel`.
-        permission.resolve({outcome: {outcome: "cancelled"}});
+        // Cancellation stops the wait even if the client never answers the withdrawn request.
         expect(await approvalPromise).toEqual({decision: "cancel"});
 
         client.emit(itemCompleted(userMessageItem(clientUserMessageId)));
@@ -355,6 +487,9 @@ describe('session/cancel and session/close over ACP v2', () => {
         await client.promptRunFinished();
         await settle();
 
+        // A late approval cannot resume the cancelled work.
+        permission.resolve({outcome: {outcome: "selected", optionId: "accept"}});
+        await settle();
         // Withdrawing the interaction does not resume cancelled foreground work.
         const transcript = client.transcript.slice(start);
         expect(stateUpdates(transcript)).toEqual([
@@ -396,8 +531,8 @@ describe('session/cancel and session/close over ACP v2', () => {
         await client.cancel();
         await vi.waitFor(() => expect(capturedSignal!.aborted).toBe(true));
 
-        permission.resolve({outcome: {outcome: "cancelled"}});
         await client.promptRunFinished(1);
+        permission.resolve({outcome: {outcome: "selected", optionId: "accept"}});
         await settle();
 
         // No implementation turn is started once the review is cancelled.

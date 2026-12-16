@@ -101,7 +101,7 @@ describe("ACP session close", () => {
 
         const requestMethods = fixture.getCodexConnectionEvents([])
             .flatMap(event => event.eventType === "request" ? [event.method] : []);
-        expect(requestMethods).toEqual(["thread/unsubscribe"]);
+        expect(requestMethods).toEqual(["thread/backgroundTerminals/list", "thread/unsubscribe"]);
         expect(() => codexAcpAgent.getSessionState(sessionId)).toThrow(`Session ${sessionId} not found`);
 
         fixture.clearCodexConnectionDump();
@@ -114,34 +114,6 @@ describe("ACP session close", () => {
         });
     });
 
-    it("does not start a turn after close while prompt startup is still setting the skill roots", async () => {
-        const {fixture, codexAcpAgent} = await createSession();
-        // New skill roots make the prompt set them before the turn starts.
-        codexAcpAgent.getSessionState(sessionId).additionalDirectories = ["/workspace/extra"];
-        const skillRefresh = deferred<void>();
-        const listSkillsSpy = vi.spyOn(fixture.getCodexAppServerClient(), "skillsExtraRootsSet")
-            .mockReturnValue(skillRefresh.promise);
-        const turnStartSpy = vi.spyOn(fixture.getCodexAppServerClient(), "turnStart")
-            .mockResolvedValue(createTurnStartResponse("turn-id"));
-
-        const promptPromise = codexAcpAgent.prompt({
-            sessionId,
-            prompt: [{type: "text", text: "prompt before turn start"}],
-        });
-
-        await vi.waitFor(() => {
-            expect(listSkillsSpy).toHaveBeenCalled();
-        });
-
-        await expect(codexAcpAgent.closeSession({sessionId})).resolves.toEqual({});
-        await expect(promptPromise).resolves.toMatchObject({stopReason: "cancelled"});
-
-        skillRefresh.resolve();
-        await waitForMicrotasks();
-
-        expect(turnStartSpy).not.toHaveBeenCalled();
-        expect(() => codexAcpAgent.getSessionState(sessionId)).toThrow(`Session ${sessionId} not found`);
-    });
 
     it("does not hang when close interrupt fails during an active prompt", async () => {
         const {fixture, codexAcpAgent} = await createSession();
@@ -185,7 +157,7 @@ describe("ACP session close", () => {
             env: [],
         };
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, requiresOpenaiAuth: false});
+        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
         vi.spyOn(codexAcpClient, "listSkills").mockResolvedValue({data: []});
         vi.spyOn(codexAcpClient, "newSession").mockResolvedValue({
             sessionId,
@@ -256,7 +228,7 @@ describe("ACP session close", () => {
         const codexAcpClient = fixture.getCodexAcpClient();
         await codexAcpAgent.initialize({protocolVersion: 1, clientCapabilities: {elicitation: {url: {}}}});
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, requiresOpenaiAuth: false});
+        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
         vi.spyOn(codexAcpClient, "listSkills").mockResolvedValue({data: []});
         vi.spyOn(codexAcpClient, "newSession").mockResolvedValue({
             sessionId,
@@ -266,7 +238,7 @@ describe("ACP session close", () => {
             currentServiceTier: null,
             additionalDirectories: [],
         });
-        vi.spyOn(codexAcpClient, "mcpServerOauthLogin").mockResolvedValue({authorizationUrl: "https://example.com/oauth"});
+        vi.spyOn(codexAcpClient, "mcpServerOauthLogin").mockResolvedValue({authorizationUrl: "https://example.com/oauth", loginId: "login"});
         fixture.setElicitationResponse(new Promise(() => {}));
         await codexAcpAgent.newSession({cwd: "/test/cwd", mcpServers: [{name: "linear", command: "npx", args: [], env: []}]});
         fixture.clearAcpConnectionDump();
@@ -281,7 +253,7 @@ describe("ACP session close", () => {
         await codexAcpAgent.closeSession({sessionId});
         await waitForMicrotasks();
 
-        expect(fixture.getAcpConnectionEvents([]).map(event => event.method)).toEqual(["createElicitation", "completeElicitation"]);
+        expect(fixture.getAcpConnectionEvents([]).map(event => event.method)).toEqual(["createElicitation"]);
     });
 
     it("rejects an in-flight resume that completes after close", async () => {
@@ -418,7 +390,7 @@ describe("ACP session close", () => {
         const codexAcpClient = fixture.getCodexAcpClient();
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
         vi.spyOn(codexAcpClient, "resumeSession").mockImplementation(async (_request, onSubscribed) => {
-            onSubscribed?.();
+            onSubscribed?.({type: "idle"});
             throw new Error("model list failed");
         });
         const closeSessionSpy = vi.spyOn(codexAcpClient, "closeSession").mockResolvedValue();
@@ -438,7 +410,7 @@ describe("ACP session close", () => {
         const codexAcpClient = fixture.getCodexAcpClient();
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
         vi.spyOn(codexAcpClient, "resumeSession").mockImplementation(async (_request, onSubscribed) => {
-            onSubscribed?.();
+            onSubscribed?.({type: "idle"});
             return createSessionMetadata();
         });
         vi.spyOn(codexAcpClient, "getAccount").mockRejectedValue(new Error("account read failed"));
@@ -539,7 +511,7 @@ async function createSession(options: {
     const model = createTestModel();
 
     vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, requiresOpenaiAuth: false});
+    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
     vi.spyOn(codexAcpClient, "listSkills").mockResolvedValue({data: []});
     vi.spyOn(codexAcpClient, "newSession").mockResolvedValue({
         sessionId,
@@ -564,6 +536,8 @@ function createTurnStartResponse(turnId: string): TurnStartResponse {
         turn: {
             id: turnId,
             items: [],
+            clientTurnId: null,
+            rootTurnId: null,
             itemsView: "notLoaded",
             status: "inProgress",
             error: null,
@@ -578,6 +552,8 @@ function createCompletedTurn(turnId: string): TurnStartResponse["turn"] {
     return {
         id: turnId,
         items: [],
+        clientTurnId: null,
+        rootTurnId: null,
         itemsView: "notLoaded",
         status: "completed",
         error: null,

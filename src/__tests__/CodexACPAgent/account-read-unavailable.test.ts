@@ -1,4 +1,5 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
+import {RequestError} from "@agentclientprotocol/sdk/unstable";
 import {ResponseError} from "vscode-jsonrpc/node";
 import {
     createCodexMockTestFixture,
@@ -251,7 +252,7 @@ describe("CodexACPAgent - an unavailable account read", () => {
             await initialize(fixture);
 
             await loadAfterGrace(fixture);
-            read.resolve({account: null, requiresOpenaiAuth: true});
+            read.resolve({account: null, userId: null, requiresOpenaiAuth: true});
             await drainScheduledWork();
 
             expect(authStatusUpdates(fixture)).toEqual([NONE_STATUS]);
@@ -352,7 +353,7 @@ describe("CodexACPAgent - an unavailable account read", () => {
             const agent = fixture.getCodexAcpAgent();
 
             await loadAfterGrace(fixture);
-            agent.handleAccountUpdated({authMode: "apikey", planType: null});
+            agent.handleAccountUpdated({authMode: "apikey", planType: null, reason: null});
             await drainScheduledWork();
             read.resolve(SIGNED_IN);
             await drainScheduledWork();
@@ -390,7 +391,10 @@ describe("CodexACPAgent - an unavailable account read", () => {
         await initialize(fixture);
 
         await expect(fixture.getCodexAcpAgent().loadSession({sessionId: SESSION_ID, cwd: "/test/project", mcpServers: []}))
-            .rejects.toThrow("workspace routing discovery unauthorized (401)");
+            .rejects.toMatchObject({
+                code: RequestError.authRequired().code,
+                message: "Authentication required: workspace routing discovery unauthorized (401)",
+            });
     });
 
     it("keeps the sessions and pushes nothing when an auth refresh read is unavailable", async () => {
@@ -424,7 +428,7 @@ describe("CodexACPAgent - an unavailable account read", () => {
         await initialize(fixture);
         const agent = fixture.getCodexAcpAgent();
 
-        agent.handleAccountUpdated({authMode: null, planType: null});
+        agent.handleAccountUpdated({authMode: null, planType: null, reason: null});
         await drainScheduledWork();
         await agent.newSession({cwd: "/test/project", mcpServers: []});
 
@@ -479,14 +483,17 @@ describe("CodexACPAgent - an unavailable account read", () => {
         });
     });
 
-    it("fails the load with the error of a refused token, as before", async () => {
+    it("fails the load with auth_required when the read finds a revoked token", async () => {
         const fixture = fixtureWithSession();
         const appServer = fixture.getCodexAppServerClient();
-        appServer.accountRead = vi.fn().mockRejectedValue(new ResponseError(-32603, "workspace routing discovery unauthorized (401)"));
+        appServer.accountRead = vi.fn().mockRejectedValue(unauthorized());
         await initialize(fixture);
 
         await expect(fixture.getCodexAcpAgent().loadSession({sessionId: SESSION_ID, cwd: "/test/project", mcpServers: []}))
-            .rejects.toThrow("workspace routing discovery unauthorized (401)");
+            .rejects.toMatchObject({
+                code: RequestError.authRequired().code,
+                message: "Authentication required: workspace routing discovery unauthorized (401)",
+            });
         // The read of `initialize` pushes the none status. The load pushes nothing more.
         expect(authStatusUpdates(fixture)).toEqual([NONE_STATUS]);
         expect(appServer.accountLogout).not.toHaveBeenCalled();

@@ -4,6 +4,7 @@
     "update": {
       "messageId": "reviewer-reasoning",
       "content": [],
+      "_meta": null,
       "sessionUpdate": "agent_thought"
     }
   },
@@ -23,6 +24,7 @@
     "update": {
       "messageId": "review-entered",
       "content": [],
+      "_meta": null,
       "sessionUpdate": "agent_message"
     }
   },
@@ -42,6 +44,7 @@
     "update": {
       "messageId": "review-exited",
       "content": [],
+      "_meta": null,
       "sessionUpdate": "agent_message"
     }
   },
@@ -50,7 +53,7 @@
     "update": {
       "messageId": "review-exited",
       "content": {
-        "text": "Exited review mode: Looks good",
+        "text": "Exited review mode.",
         "type": "text"
       },
       "sessionUpdate": "agent_message_chunk"
@@ -61,6 +64,7 @@
     "update": {
       "messageId": "review-summary",
       "content": [],
+      "_meta": null,
       "sessionUpdate": "agent_message"
     }
   },
@@ -91,6 +95,7 @@
     "update": {
       "messageId": "ordinary-reply",
       "content": [],
+      "_meta": null,
       "sessionUpdate": "agent_message"
     }
   },
@@ -110,6 +115,7 @@
     "update": {
       "messageId": "review2-entered",
       "content": [],
+      "_meta": null,
       "sessionUpdate": "agent_message"
     }
   },
@@ -129,6 +135,7 @@
     "update": {
       "messageId": "review2-exited",
       "content": [],
+      "_meta": null,
       "sessionUpdate": "agent_message"
     }
   },
@@ -148,6 +155,7 @@
     "update": {
       "messageId": "review2-summary",
       "content": [],
+      "_meta": null,
       "sessionUpdate": "agent_message"
     }
   },
@@ -157,6 +165,106 @@
       "messageId": "review2-summary",
       "content": {
         "text": "Second review complete.",
+        "type": "text"
+      },
+      "sessionUpdate": "agent_message_chunk"
+    }
+  },
+  {
+    "sessionId": "thread-1",
+    "update": {
+      "messageId": "legacy-exit",
+      "content": [],
+      "_meta": null,
+      "sessionUpdate": "agent_message"
+    }
+  },
+  {
+    "sessionId": "thread-1",
+    "update": {
+      "messageId": "legacy-exit",
+      "content": {
+        "text": "Exited review mode: Earlier finding.",
+        "type": "text"
+      },
+      "sessionUpdate": "agent_message_chunk"
+    }
+  },
+  {
+    "sessionId": "thread-1",
+    "update": {
+      "messageId": "later-reply",
+      "content": [],
+      "_meta": null,
+      "sessionUpdate": "agent_message"
+    }
+  },
+  {
+    "sessionId": "thread-1",
+    "update": {
+      "messageId": "later-reply",
+      "content": {
+        "text": "Earlier finding.",
+        "type": "text"
+      },
+      "sessionUpdate": "agent_message_chunk"
+    }
+  },
+  {
+    "sessionId": "thread-1",
+    "update": {
+      "messageId": "interrupted-exit",
+      "content": [],
+      "_meta": null,
+      "sessionUpdate": "agent_message"
+    }
+  },
+  {
+    "sessionId": "thread-1",
+    "update": {
+      "messageId": "interrupted-exit",
+      "content": {
+        "text": "Exited review mode.",
+        "type": "text"
+      },
+      "sessionUpdate": "agent_message_chunk"
+    }
+  },
+  {
+    "sessionId": "thread-1",
+    "update": {
+      "messageId": "interrupted-reply",
+      "content": [],
+      "_meta": null,
+      "sessionUpdate": "agent_message"
+    }
+  },
+  {
+    "sessionId": "thread-1",
+    "update": {
+      "messageId": "interrupted-reply",
+      "content": {
+        "text": "Review was interrupted. Please re-run /review and wait for it to complete.",
+        "type": "text"
+      },
+      "sessionUpdate": "agent_message_chunk"
+    }
+  },
+  {
+    "sessionId": "thread-1",
+    "update": {
+      "messageId": "last-exit",
+      "content": [],
+      "_meta": null,
+      "sessionUpdate": "agent_message"
+    }
+  },
+  {
+    "sessionId": "thread-1",
+    "update": {
+      "messageId": "last-exit",
+      "content": {
+        "text": "Exited review mode: Final finding.",
         "type": "text"
       },
       "sessionUpdate": "agent_message_chunk"

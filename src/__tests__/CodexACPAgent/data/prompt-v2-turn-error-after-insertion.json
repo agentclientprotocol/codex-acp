@@ -13,15 +13,9 @@
               "text_elements": []
             }
           ],
-          "approvalPolicy": "on-request",
-          "approvalsReviewer": "auto_review",
-          "sandboxPolicy": {
-            "type": "workspaceWrite",
-            "writableRoots": [],
-            "networkAccess": false,
-            "excludeTmpdirEnvVar": false,
-            "excludeSlashTmp": false
-          },
+          "runtimeWorkspaceRoots": [
+            "/workspace"
+          ],
           "summary": "auto",
           "effort": "medium",
           "model": "gpt-5",
@@ -34,6 +28,7 @@
       },
       {
         "sessionUpdate": {
+          "background": [],
           "state": "running",
           "sessionUpdate": "state_update"
         }
@@ -78,10 +73,11 @@
       {
         "sessionUpdate": {
           "error": {
-            "code": -32603,
+            "code": -32003,
             "message": "You've hit your usage limit."
           },
           "stopReason": "error",
+          "background": [],
           "_meta": {
             "quota": {
               "token_count": null,
@@ -108,15 +104,9 @@
               "text_elements": []
             }
           ],
-          "approvalPolicy": "on-request",
-          "approvalsReviewer": "auto_review",
-          "sandboxPolicy": {
-            "type": "workspaceWrite",
-            "writableRoots": [],
-            "networkAccess": false,
-            "excludeTmpdirEnvVar": false,
-            "excludeSlashTmp": false
-          },
+          "runtimeWorkspaceRoots": [
+            "/workspace"
+          ],
           "summary": "auto",
           "effort": "medium",
           "model": "gpt-5",
@@ -129,6 +119,7 @@
       },
       {
         "sessionUpdate": {
+          "background": [],
           "state": "running",
           "sessionUpdate": "state_update"
         }
@@ -147,6 +138,20 @@
             "type": "text"
           },
           "sessionUpdate": "user_message_chunk"
+        }
+      },
+      {
+        "sessionUpdate": {
+          "cursorId": "before:turn-2",
+          "capabilities": {
+            "fork": {}
+          },
+          "anchor": {
+            "messageId": "<messageId>",
+            "position": "before",
+            "type": "user_message"
+          },
+          "sessionUpdate": "cursor_update"
         }
       },
       {
@@ -177,6 +182,7 @@
             "message": "Authentication required"
           },
           "stopReason": "error",
+          "background": [],
           "_meta": {
             "quota": {
               "token_count": null,
