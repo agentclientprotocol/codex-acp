@@ -130,6 +130,38 @@ describe('session/request_permission over ACP v2', () => {
         await finishTurn();
     });
 
+    it('waits on the running command while presenting stdin approval under its own ID', async () => {
+        const requests: acpV2.RequestPermissionRequest[] = [];
+        const client = await connectSession(2, {
+            onRequestPermission: async request => {
+                requests.push(request);
+                return {outcome: {outcome: "selected", optionId: "allow_once"}};
+            },
+        });
+        closeClient = () => client.connection.close();
+        const {finishTurn} = await startRunningPrompt(client);
+        const command = commandExecutionItem("cmd-item-1");
+        client.emit(itemStarted(command));
+        await settle();
+        const start = client.transcript.length;
+
+        const response = await client.triggerApproval(CommandExecutionApprovalRequest.method, commandApprovalParams({
+            kind: "writeStdin",
+            approvalId: "stdin-approval",
+        }));
+
+        expect(response).toEqual({decision: "accept"});
+        expect(requests).toEqual([expect.objectContaining({
+            subject: {type: "tool_call", toolCall: expect.objectContaining({
+                toolCallId: "stdin-approval", name: "write_stdin", status: "pending",
+            })},
+        })]);
+        expect(stateUpdates(client.transcript.slice(start))).toEqual([{state: "requires_action"}]);
+
+        client.emit(itemCompleted(commandExecutionItem(command.id, "completed")));
+        await finishTurn();
+    });
+
     it('reports blocked state when every foreground item waits, even with a running background terminal', async () => {
         const answers = new Map<string, () => void>();
         const client = await connectSession(2, {

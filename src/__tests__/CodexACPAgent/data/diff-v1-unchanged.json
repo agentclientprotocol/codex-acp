@@ -2,6 +2,7 @@
   {
     "toolCallId": "item-v1",
     "title": "Editing files",
+    "name": "apply_patch",
     "kind": "edit",
     "status": "in_progress",
     "content": [

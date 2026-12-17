@@ -1,6 +1,7 @@
 [
   {
     "toolCallId": "item-add",
+    "name": "apply_patch",
     "title": "Editing files",
     "kind": "edit",
     "status": "in_progress",

@@ -1,8 +1,8 @@
 import type {ThreadItem} from "../../app-server/v2";
-import type {ToolFacts} from "../ToolFacts";
+import type {PermissionToolFacts, ToolFacts} from "../ToolFacts";
 import {toTerminalToolStatus, toToolStatus} from "./ToolStatus";
 
-type McpToolCallItem = ThreadItem & {type: "mcpToolCall"};
+export type McpToolCallItem = ThreadItem & {type: "mcpToolCall"};
 
 /**
  * Reports a Codex MCP tool call.
@@ -12,6 +12,10 @@ type McpToolCallItem = ThreadItem & {type: "mcpToolCall"};
 export class McpToolReporter {
     static started(item: McpToolCallItem): ToolFacts {
         return {...facts(item, "start"), kind: "execute", status: toToolStatus(item.status)};
+    }
+
+    static permission(item: McpToolCallItem): PermissionToolFacts {
+        return {...mcpIdentity(item), kind: "execute", status: "pending"};
     }
 
     static completed(item: McpToolCallItem): ToolFacts {
@@ -25,13 +29,19 @@ export class McpToolReporter {
 }
 
 function facts(item: McpToolCallItem, report: ToolFacts["report"]): ToolFacts {
-    const {id, server, tool, result, error} = item;
+    const {server, tool, result, error} = item;
     return {
-        toolCallId: id,
+        ...mcpIdentity(item),
         report,
         title: `${server}: ${tool}`,
-        mcp: true,
-        input: {server, tool, arguments: item.arguments},
         ...(result === null && error === null ? {} : {opaqueResult: {result, error}}),
+    };
+}
+
+function mcpIdentity(item: McpToolCallItem): Pick<ToolFacts, "toolCallId" | "input" | "mcp"> {
+    return {
+        toolCallId: item.id,
+        mcp: true,
+        input: {server: item.server, tool: item.tool, arguments: item.arguments},
     };
 }

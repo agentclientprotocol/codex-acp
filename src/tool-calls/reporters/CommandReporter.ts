@@ -134,7 +134,7 @@ export class CommandReporter {
         ];
         return {
             toolCallId: params.itemId,
-            ...(name === undefined ? {} : {name}),
+            name: name ?? (params.kind === "writeStdin" ? "write_stdin" : "exec_command"),
             ...(started ? {} : {kind: "execute" as const, status: "pending" as const}),
             title: network
                 ? `${network.protocol} network access to ${network.host}`
@@ -178,13 +178,12 @@ export function commandUsesTerminal(item: CommandItem): boolean {
 }
 
 function startFacts({id, source, status, command, commandActions, cwd}: CommandItem): ToolFacts {
-    const name = commandToolName(source);
     const action = commandActionFacts(commandActions, command);
     return {
         toolCallId: id,
         report: "start",
         status: toToolStatus(status),
-        ...(name === undefined ? {} : {name}),
+        name: commandToolName(source),
         ...action,
         ...(action.kind === "execute" ? {input: {command, cwd}, terminal: {cwd}} : {}),
     };

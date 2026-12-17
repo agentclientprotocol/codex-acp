@@ -6,6 +6,7 @@
       "update": {
         "sessionUpdate": "tool_call",
         "toolCallId": "file-change-raw",
+        "name": "apply_patch",
         "kind": "edit",
         "title": "Editing files",
         "status": "completed",
