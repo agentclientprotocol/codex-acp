@@ -93,6 +93,7 @@ function turnCompleted(threadId: string): ServerNotification {
             turn: {
                 id: `turn-${threadId}`,
                 items: [],
+                clientTurnId: null,
                 rootTurnId: null,
                 itemsView: "full",
                 status: "completed",
@@ -117,6 +118,7 @@ describe("PermissionLifecycleContext", () => {
                 turn: {
                     id: "turn-1",
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "full",
                     status: "completed",

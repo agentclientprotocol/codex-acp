@@ -20,6 +20,11 @@
               "kind": "add"
             }
           }
+        ],
+        "locations": [
+          {
+            "path": "/test/project/RawFile.kt"
+          }
         ]
       }
     }

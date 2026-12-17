@@ -30,6 +30,7 @@ export class AcpV2Connection {
     private readonly foreground = new Map<string, AcpV2ForegroundState>();
     private readonly background = new Map<string, Map<string, BackgroundItem>>();
     private readonly synchronizing = new Set<string>();
+    private readonly unknownTerminalInventories = new Set<string>();
     private readonly sessionInfo = new Map<string, AcpV2SessionInfo>();
     private readonly terminalsEndingInCR = new Map<string, Set<string>>();
     private sessionDelivery: AcpClientDelivery | null = null;
@@ -155,7 +156,8 @@ export class AcpV2Connection {
 
     private backgroundFor(sessionId: string): acpV2.BackgroundWork[] | null {
         // A resume must reannounce current entities before its snapshot lists them.
-        return this.synchronizing.has(sessionId) ? null : [...this.background.get(sessionId)?.values() ?? []];
+        if (this.synchronizing.has(sessionId) || this.unknownTerminalInventories.has(sessionId)) return null;
+        return [...this.background.get(sessionId)?.values() ?? []];
     }
 
     setBackgroundSync(sessionIds: Iterable<string>, syncing: boolean): void {
@@ -169,8 +171,11 @@ export class AcpV2Connection {
         return this.background.get(sessionId)?.has(backgroundKey(item)) === true;
     }
 
-    hasBackgroundWork(sessionId: string): boolean {
-        return (this.background.get(sessionId)?.size ?? 0) > 0;
+    async setTerminalInventoryKnown(sessionId: string, known: boolean): Promise<void> {
+        if (this.sessionDelivery && !this.sessionDelivery.canPublishSession(sessionId)) return;
+        if (known) this.unknownTerminalInventories.delete(sessionId);
+        else this.unknownTerminalInventories.add(sessionId);
+        if (!this.synchronizing.has(sessionId)) await this.foregroundFor(sessionId).snapshot();
     }
 
     isForegroundIdle(sessionId: string): boolean {
@@ -185,11 +190,14 @@ export class AcpV2Connection {
         if (present) {
             if (items) items.set(key, item);
             else this.background.set(sessionId, new Map([[key, item]]));
+            if (item.type === "terminal") await this.foregroundFor(sessionId).completeItem(item.terminalId);
         } else {
             items?.delete(key);
             if (items?.size === 0) this.background.delete(sessionId);
         }
-        if (!this.synchronizing.has(sessionId)) await this.foregroundFor(sessionId).snapshot();
+        if (!this.synchronizing.has(sessionId) && !this.unknownTerminalInventories.has(sessionId)) {
+            await this.foregroundFor(sessionId).snapshot();
+        }
     }
 
     resetSessionInfo(sessionId: string, metadata: Record<string, unknown> | null): void {
@@ -218,8 +226,8 @@ export class AcpV2Connection {
         return this.foregroundFor(sessionId).completeItem(itemId);
     }
 
-    restoreForegroundState(sessionId: string, running: boolean | "unknown"): void {
-        this.foregroundFor(sessionId, running).restore(running);
+    restoreForegroundState(sessionId: string, running: boolean | "unknown"): boolean {
+        return this.foregroundFor(sessionId, running).restore(running);
     }
 
     forgetSession(sessionId: string): void {
@@ -227,6 +235,7 @@ export class AcpV2Connection {
         this.terminalsEndingInCR.delete(sessionId);
         this.background.delete(sessionId);
         this.synchronizing.delete(sessionId);
+        this.unknownTerminalInventories.delete(sessionId);
         this.sessionInfo.get(sessionId)?.dispose();
         this.sessionInfo.delete(sessionId);
     }
@@ -450,16 +459,16 @@ export class ACPSessionConnection {
         return this.v2Connection?.hasBackgroundItem(this.sessionId, item) ?? false;
     }
 
-    hasBackgroundWork(): boolean {
-        return this.v2Connection?.hasBackgroundWork(this.sessionId) ?? false;
-    }
-
     isForegroundIdle(): boolean {
         return this.v2Connection?.isForegroundIdle(this.sessionId) ?? false;
     }
 
     setBackgroundSync(syncing: boolean): void {
         this.v2Connection?.setBackgroundSync([this.sessionId], syncing);
+    }
+
+    async setTerminalInventoryKnown(known: boolean): Promise<void> {
+        await this.v2Connection?.setTerminalInventoryKnown(this.sessionId, known);
     }
 
     updateTerminal(terminal: acpV2.TerminalUpdate): Promise<void> {

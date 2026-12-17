@@ -161,6 +161,48 @@ describe.each([1, 2] as const)("ACP v%s auth request lifetime", version => {
         }
     });
 
+    it.each(["chat-gpt", "chat-gpt-device-code"] as const)("replaces a pending %s login with a new login", async firstMethodId => {
+        const uiSignals: AbortSignal[] = [];
+        const h = await connectSession(version, {
+            clientCapabilities: capabilities,
+            v1ClientCapabilities: capabilities,
+            // Leave every dialog open, as a client does while the user has not finished signing in.
+            onElicitation: (_request, signal) => {
+                uiSignals.push(signal);
+                return new Promise(resolve => signal.addEventListener("abort", () => resolve({action: "cancel"}), {once: true}));
+            },
+        });
+        let starts = 0;
+        const cancel = vi.fn(async () => ({status: "canceled"}));
+        h.setCodexResponse("account/login/start", async params => {
+            const loginId = `login-${++starts}`;
+            return (params as {type: string}).type === "chatgpt" ? {type: "chatgpt", loginId, authUrl: "https://example.com/auth"} : loginResponse(loginId);
+        });
+        h.setCodexResponse("account/login/cancel", cancel);
+        vi.mocked(open).mockClear();
+        try {
+            const first = h.request(method, {methodId: firstMethodId});
+            void first.catch(() => {});
+            await vi.waitFor(() => expect(firstMethodId === "chat-gpt" ? vi.mocked(open).mock.calls : uiSignals).toHaveLength(1));
+            const second = h.request(method, {methodId: "chat-gpt-device-code"});
+            await expect(first).rejects.toMatchObject({code: -32000});
+            expect(cancel).toHaveBeenCalledWith({loginId: "login-1"});
+            await vi.waitFor(() => expect(starts).toBe(2));
+            if (firstMethodId === "chat-gpt-device-code") {
+                expect(uiSignals[0]?.aborted).toBe(true);
+                const withdrawn = h.wireMessages.findIndex(frame => "method" in frame && frame.method === "$/cancel_request");
+                const rejected = h.wireMessages.findIndex(frame => "error" in frame && frame.error.code === -32000);
+                expect(withdrawn).toBeGreaterThanOrEqual(0);
+                expect(withdrawn).toBeLessThan(rejected);
+            }
+            await vi.waitFor(() => expect(uiSignals).toHaveLength(firstMethodId === "chat-gpt" ? 1 : 2));
+            complete(h, "login-2");
+            await expect(second).resolves.toEqual({});
+        } finally {
+            h.connection.close();
+        }
+    });
+
     it("drains a cancelled API-key completion before starting another login", async () => {
         const h = await connectSession(version);
         let starts = 0;

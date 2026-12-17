@@ -508,7 +508,7 @@ Moved to: /test/project/NewFile.kt`,
         ]);
     });
 
-    it('sends no diff for a change whose text is larger than the limit', async () => {
+    it('reports both file locations when only the smaller diff fits', async () => {
         const text = 'x'.repeat(DIFF_PATCH_MAX_BYTES + 1);
         const update = await createFileChangeUpdate({
             type: 'fileChange',
@@ -521,6 +521,7 @@ Moved to: /test/project/NewFile.kt`,
         }, true);
 
         if (update.sessionUpdate !== 'tool_call') throw new Error('Expected a tool call');
+        expect(update.locations).toEqual([{path: '/w/big.txt'}, {path: '/w/small.txt'}]);
         expect(update.content?.map(content => content.type === 'diff' ? content.path : null)).toEqual(['/w/small.txt']);
     });
 

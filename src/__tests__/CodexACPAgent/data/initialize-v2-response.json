@@ -29,7 +29,8 @@
         "authStatus": {}
       }
     },
-    "providers": {}
+    "providers": {},
+    "quota": {}
   },
   "authMethods": [
     {
@@ -92,7 +93,9 @@
           "sessionFailure",
           "agentFileChangeReport",
           "customInstructions",
-          "recommendedValue"
+          "recommendedValue",
+          "modelList",
+          "knownModels"
         ]
       }
     }

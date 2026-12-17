@@ -5,13 +5,14 @@ import {logger} from "./Logger";
 import type {CursorTurn} from "./SessionCursors";
 
 /**
- * `_session/rewind` (AIR to agent): removes a user message and everything after it from the context
- * of the same session. The position is a session cursor, see `SessionCursors.ts`: the one before the
- * user message to drop. Codex cuts whole turns with `thread/revert`, which persists the cut.
+ * `session/rewind` and `_session/rewind` (AIR to agent): remove a user message and everything after it from
+ * the context of the same session. The position is a session cursor, see `SessionCursors.ts`: the one before
+ * the user message to drop. Codex cuts whole turns with `thread/revert`, which persists the cut.
  *
- * `rewound: true` means that the cut is live and persisted. `rewound: false` means that nothing
- * changed. Every `thread/revert` call, even a failing one, reloads the thread: that interrupts a
- * running turn and kills the background terminals. So the refusals are decided before the call.
+ * Every `thread/revert` call, even a failing one, reloads the thread: that interrupts a running turn and
+ * kills the background terminals. So what stops a rewind is decided before the call. `session/rewind` ends
+ * that work first, the native subagents too, and fails when it cannot. `_session/rewind` answers `rewound: false`, which means
+ * that nothing changed. `rewound: true` means that the cut is live and persisted.
  */
 export const SESSION_REWIND_METHOD = "_session/rewind";
 
@@ -41,6 +42,11 @@ export type SessionRewindDependencies = {
     /** A native subagent runs. */
     hasRunningSubagents(): boolean;
     resolveCursorTurn(cursorId: string): Promise<CursorTurn>;
+    /**
+     * `session/rewind` only: stops the native subagents and the background terminals, and reports their end.
+     * Without it they refuse the rewind.
+     */
+    stopBackgroundWork?: () => Promise<void>;
     /** Throws when the session is closed or replaced: nothing may be reverted for it. Called with no await before `thread/revert`. */
     assertSessionHeld(): void;
     /** The cut is done: the session state follows the cut. The notifications of the reload are drained after it, by the caller. */
@@ -56,18 +62,21 @@ export async function rewindSession(
     request: SessionRewindRequest,
     dependencies: SessionRewindDependencies,
 ): Promise<SessionRewindResponse> {
-    const {codexClient, threadId} = dependencies;
+    const {codexClient, threadId, stopBackgroundWork} = dependencies;
     // Codex starts turns on its own, such as a goal continuation. The caller checked its own work before it awaited.
     if (dependencies.isCodexTurnRunning()) return {rewound: false, reason: "busy"};
     if (!dependencies.rewindable) {
         throw RequestError.invalidParams({cursorId: request.cursorId}, `Session ${request.sessionId} cannot be rewound: Codex keeps its history in a form that thread/revert does not take. Use a cursor with the rewind capability`);
     }
-    if (dependencies.hasRunningSubagents() || await hasBackgroundTerminals(codexClient, threadId)) {
+    if (!stopBackgroundWork && (dependencies.hasRunningSubagents() || await hasBackgroundTerminals(codexClient, threadId))) {
         return {rewound: false, reason: "backgroundWork"};
     }
     const {turnId} = await dependencies.resolveCursorTurn(request.cursorId);
+    // After the cursor resolved: a request that fails for its cursor stops no background work.
+    await stopBackgroundWork?.();
     // A turn can start during the awaits above. Nothing may await between this check and the call.
     if (dependencies.isCodexTurnRunning()) return {rewound: false, reason: "busy"};
+    // Also a subagent that `stopBackgroundWork` could not stop.
     if (dependencies.hasRunningSubagents()) return {rewound: false, reason: "backgroundWork"};
     dependencies.assertSessionHeld();
     try {
@@ -82,6 +91,18 @@ export async function rewindSession(
     }
     await dependencies.rewound(request.cursorId);
     return {rewound: true};
+}
+
+/** What `session/rewind` fails with where `_session/rewind` answers `reason`. The session is as it was, and a retry can succeed. */
+export function rewindRefusedError(sessionId: string, reason: SessionRewindReason): RequestError {
+    switch (reason) {
+        case "busy":
+            return RequestError.internalError({sessionId}, `Session ${sessionId} was not rewound: Codex started a turn on its own. Try again when the turn ends`);
+        case "backgroundWork":
+            return RequestError.internalError({sessionId}, `Session ${sessionId} was not rewound: a subagent did not stop. Try again`);
+        case "providerRefused":
+            return RequestError.internalError({sessionId}, `Session ${sessionId} was not rewound: Codex refused thread/revert. Try again`);
+    }
 }
 
 async function hasBackgroundTerminals(codexClient: SessionRewindDependencies["codexClient"], threadId: string): Promise<boolean> {

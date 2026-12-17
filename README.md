@@ -9,7 +9,8 @@ Use [OpenAI Codex](https://github.com/openai/codex) from [Agent Client Protocol]
 ## Features
 
 - ChatGPT, API key, and client-provided custom gateway authentication.
-- Preview and select model, reasoning effort, fast mode, approval, sandbox mode, and configured [Codex permission profiles](docs/permission-profiles.md) through [session options](docs/session-options.md).
+- Connection-wide [account quotas and spend limits](docs/account-quota.md) in ACP v1 and v2.
+- Preview and select model, reasoning effort, speed (Standard, Fast, or Ultrafast), approval, sandbox mode, and configured [Codex permission profiles](docs/permission-profiles.md) through [session options](docs/session-options.md).
 - Concrete recommended model and reasoning-effort values through the opt-in [AIR recommended config values](docs/air-extensions.md#recommended-config-values) capability.
 - Text prompts, embedded context, images, resource links, and additional workspace directories.
 - Shell command, file change, [permission request](docs/air-extensions.md#permission-presentation), MCP tool call, terminal output, reasoning, [plan](docs/plans.md), web search, image generation, image view, token usage, and review events.
@@ -18,7 +19,7 @@ Use [OpenAI Codex](https://github.com/openai/codex) from [Agent Client Protocol]
 - For AIR, one tool call shape with each fact in one field, as the [tool call contract](docs/air-extensions.md#tool-call-contract) defines. Other clients keep the earlier fields.
 - [Native ACP subagent sessions](docs/subagent-sessions.md) with separate child histories and permissions. ACP v2 selects the standard route without capability negotiation.
 - [Session cursors](docs/session-cursors.md): `cursor_update` positions and `session/fork` at a cursor.
-- Editing a user message in place with [`_session/rewind`](docs/air-extensions.md#session-rewind) for AIR.
+- Editing a user message in place with [`session/rewind`](docs/session-rewind.md) in ACP v1 and v2, and with [`_session/rewind`](docs/air-extensions.md#session-rewind) for AIR.
 - Mid-turn input through the [_session/steering extension](docs/steering.md), with an opt-in host-owned fallback when no turn can accept it.
 - Read-only session history replay through [`_session/read`](docs/session-read.md), without acquiring the Codex writer lock or opening the session.
 - [Async Codex questions](docs/async-questions.md) as non-blocking form elicitations, with answers steered into the turn that asked them.
@@ -26,8 +27,10 @@ Use [OpenAI Codex](https://github.com/openai/codex) from [Agent Client Protocol]
 - Session-scoped long-running goals in AIR through the [goal extension](docs/air-extensions.md#goal).
 - Typed warnings and errors through the opt-in [AIR session failure extension](docs/air-extensions.md#session-failure).
 - All AIR extensions, capabilities, and `_meta` keys: [AIR extensions](docs/air-extensions.md).
+- For AIR, the [model list](docs/model-list.md) of an API key source: which models a session offers, in which order, and as which Codex model.
 - A per-turn [agent file-change report](docs/air-extensions.md#agent-file-change-report) after capability negotiation.
 - Client-provided MCP servers over stdio, HTTP, or the existing ACP connection ([MCP-over-ACP](docs/mcp-over-acp.md)).
+- [Skills of additional directories](docs/additional-directory-skills.md): each session gets the skills of the directories it was created with.
 - Slash commands: `/status`, `/mcp` (with `/mcp reconnect`), `/skills`, `/goal`, `/review`, `/review-branch`, `/review-commit`, `/compact`, and `/logout`, as well as configured skills.
 
 ## Installation
@@ -69,7 +72,11 @@ The adapter advertises ACP auth methods during initialization. Clients can authe
 - API key via `CODEX_API_KEY` or `OPENAI_API_KEY`.
 - A custom OpenAI-compatible gateway, when the client opts in to the gateway auth capability.
 
+See [authentication](docs/authentication.md) for each method's flow and outcomes.
+
 Clients can [query authentication status](docs/auth-status.md) before starting a session.
+
+A chat stays on the model provider it was created with. Resuming it on another provider fails with a [typed error](docs/session-model-provider.md).
 
 ## Runtime options
 

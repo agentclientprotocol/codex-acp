@@ -92,6 +92,12 @@ this update even when the response returns the same cursor. A quiet poll repeats
 title so a client can retry after losing a response. On v1 the replayed title
 is part of the transcript, so a rename can invalidate its cursor.
 
+The `disconnected` state of an unfinished native subagent session is also current state. A read
+sends it after the history and the cursor, for each such state that the saved cursor does not have.
+It does not change the history prefix, so a later root item does not invalidate a saved cursor.
+The outcome of the last turn of a standard subagent is part of the transcript, so a new turn
+of that child can invalidate a saved cursor.
+
 Earlier adapters can ignore `replayFrom` and return `{}` after a full replay. If a request
 with a saved cursor returns `{}`, replace the transcript with the full replay and clear
 the saved cursor. A cursor-aware adapter either succeeds with `cursorId` or returns an
@@ -102,13 +108,16 @@ by its final result, the adapter can return `invalid_cursor`. Read from `start` 
 the old transcript only after the new read succeeds. On a cancelled or failed read,
 discard staged updates and keep the last committed cursor.
 
-For a cached paginated session with a persisted latest item and no recorded subagent
-activity or pending items, a quiet poll checks thread metadata and the
-newest persisted item without paging through history. This relies on Codex's paginated store
+For a cached paginated session with a persisted latest item and no pending items, a quiet
+poll checks thread metadata and the newest persisted item without paging through history.
+For each recorded subagent that the replay read, it also checks the metadata, the newest
+item and the newest turn of the child. A replay that reads the stored messages between standard subagent
+sessions gives no such checkpoint. This relies on Codex's paginated store
 writing each completed item once. The adapter compares ordinary replayed
 updates on a cache miss, after a restart, or when the storage checks detect a change.
 A new or changed view is checked a second time before delivery so a rewind during paging
-cannot silently combine old and new messages.
+cannot silently combine old and new messages. The adapter skips this second check when the
+thread metadata and the newest persisted item are the same after the read as before it.
 
 ## Outcomes and errors
 

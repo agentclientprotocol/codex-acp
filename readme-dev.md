@@ -6,7 +6,7 @@ Set `CODEX_PATH` to run a different Codex binary; versions other than the one sp
 - `CODEX_API_KEY` - API key used when the API-key auth method is selected. Takes precedence over `OPENAI_API_KEY`.
 - `OPENAI_API_KEY` - fallback API key used when the API-key auth method is selected.
 - `CODEX_PATH` - run a specific Codex executable instead of the bundled package dependency.
-- `CODEX_CONFIG` - JSON object merged into the Codex session config. `hooks` move to App Server startup (`-c hooks=...`) for AIR review; Codex rejects malformed hooks at startup and `initialize` reports its error.
+- `CODEX_CONFIG` - JSON object merged into the Codex session config. The adapter passes `projects` and `hooks` to the app-server at startup so workspace discovery can use the configured trust decisions and AIR can review hooks. Codex reports invalid project trust levels and malformed hooks through `initialize`.
 - `MODEL_PROVIDER` - model provider to pass to Codex for new sessions.
 - `DEFAULT_AUTH_REQUEST` - ACP auth request JSON used when Codex requires authentication.
 - `INITIAL_AGENT_MODE` - initial mode id: `read-only`, `workspace-write`, `agent`, `agent-full-access`, or `permission-profile:<profile-id>`. See [permission profile selection](docs/permission-profiles.md).
@@ -149,14 +149,20 @@ The adapter restarts the Codex app-server when it dies (for example, killed for 
   client starts a new session. A provider restart still completes for the agent and the other sessions.
   A `providers/set` with the routing (base URL, API type, headers) that the last `providers/set` applied does not
   restart the app-server: it waits for a provider update in flight and succeeds. After a failed provider update it
-  restarts again.
+  restarts again, and so does a new model list revision whose model catalog changes.
 - The app-server starts with the provider of the routing as `-c model_provider=…` and `-c model_providers.<id>=…`
   overrides, for that process only; the user's `config.toml` is not changed. The provider is the gateway of
   `providers/set` or of the `gateway` auth method, else `MODEL_PROVIDER`, else `model_provider` of `CODEX_CONFIG`.
   Header values go in `CODEX_ACP_PROVIDER_HEADER_<n>` environment variables through `env_http_headers`, so that they
   are not in the process arguments. Codex 0.166 and later refuse input for a thread whose provider is not the one of
-  its app-server, so a `providers/set`, `providers/disable` or `authenticate` that changes the provider restarts the
-  app-server even when no session is open.
+  its app-server, so a `providers/set`, `providers/disable` or `authenticate` that changes the provider or the model
+  catalog restarts the app-server even when no session is open.
+- Every thread that the adapter starts for a `providers/set` or `gateway` auth gateway, the title thread included,
+  gets `features.unbounded_connection_retries = false`.
+  Codex otherwise retries a refused connection to the gateway without a limit ("Reconnecting... waiting for network"),
+  and the prompt never ends. With the bounded retries the turn fails after `stream_max_retries` attempts (about 25
+  seconds by default) with "Connection failed: error sending request", and the next prompt connects again. The
+  feature in `CODEX_CONFIG` takes precedence.
 - After `CODEX_ACP_APP_SERVER_CRASH_LIMIT` crashes in the crash window the adapter stops restarting it and says so,
   with the stderr of the last crash.
   A session that the app-server died opening twice in 30 minutes is not opened again for the rest of that time, so
@@ -177,7 +183,8 @@ The v2 chain registers: `initialize`, `session/new|list|close|delete|resume` (v2
 into `session/resume` with `replayFrom`), `session/set_config_option`, `session/set_title`, `session/cancel`,
 `auth/login|logout|status`, `session/prompt` (plus `$/cancel_request`), `session/fork`, `terminal/cancel`, and
 `providers/list|set|disable`. Unstable extension methods on top of that: `_session/steering`,
-`_session/goal` (set/pause/resume/clear), `_session/async_task/stop`, and the AIR session index
+`_session/goal` (set/pause/resume/clear), `_session/async_task/stop`, `_providers/models` (see
+[Known models](docs/known-models.md)), and the AIR session index
 requests (`_session/rename`, `_session/archive|unarchive`, `_session/list/subscribe|unsubscribe`).
 `session/fork` drops the
 v1 `modes` field (v2 removed the modes API in favor of config options), and forked sessions do not
@@ -339,6 +346,10 @@ narrowed. A failed listing (network error, a status other than 2xx or 4xx, malfo
 `invalid_params`. A listing that finishes after a newer `providers/set` or `providers/disable` was applied is
 dropped. The `gateway` auth method and providers from
 the Codex config are not listed.
+
+For AIR, the listing can carry a model list (`x_air` of version 1). The models are then the ones of the model list,
+and the app-server starts with a model catalog for them (`-c model_catalog_json=<file>`). Contract:
+[Model list](docs/model-list.md).
 
 #### Known gaps
 

@@ -13,15 +13,9 @@
               "text_elements": []
             }
           ],
-          "approvalPolicy": "on-request",
-          "approvalsReviewer": "auto_review",
-          "sandboxPolicy": {
-            "type": "workspaceWrite",
-            "writableRoots": [],
-            "networkAccess": false,
-            "excludeTmpdirEnvVar": false,
-            "excludeSlashTmp": false
-          },
+          "runtimeWorkspaceRoots": [
+            "/workspace"
+          ],
           "summary": "auto",
           "effort": "medium",
           "model": "gpt-5",
@@ -79,7 +73,7 @@
       {
         "sessionUpdate": {
           "error": {
-            "code": -32603,
+            "code": -32003,
             "message": "You've hit your usage limit."
           },
           "stopReason": "error",
@@ -110,15 +104,9 @@
               "text_elements": []
             }
           ],
-          "approvalPolicy": "on-request",
-          "approvalsReviewer": "auto_review",
-          "sandboxPolicy": {
-            "type": "workspaceWrite",
-            "writableRoots": [],
-            "networkAccess": false,
-            "excludeTmpdirEnvVar": false,
-            "excludeSlashTmp": false
-          },
+          "runtimeWorkspaceRoots": [
+            "/workspace"
+          ],
           "summary": "auto",
           "effort": "medium",
           "model": "gpt-5",

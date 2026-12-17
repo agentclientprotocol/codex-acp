@@ -3,9 +3,9 @@ import type {AvailableCommand} from "@agentclientprotocol/sdk/unstable";
 import {ACPSessionConnection, type AcpClientConnection} from "./ACPSessionConnection";
 import {AIR_COMMAND_ACTION_KEY, AIR_SKILL_PATH_KEY, airOnlyMeta} from "./AirExtension";
 import type {CodexAcpClient} from "./CodexAcpClient";
-import type {RateLimitSnapshot, ReviewTarget, SkillsListEntry, SkillsListParams, TurnCompletedNotification} from "./app-server/v2";
+import type {RateLimitSnapshot, ReviewTarget, SkillsListEntry, SpendControlUnit, TurnCompletedNotification} from "./app-server/v2";
 import type {SessionState} from "./CodexAcpServer";
-import {createRateLimitsMap, type RateLimitsMap} from "./RateLimitsMap";
+import {formatRateLimitWindow, type RateLimitsMap} from "./RateLimitsMap";
 import type {TokenCount} from "./TokenCount";
 import {logger} from "./Logger";
 import {MCP_COMMAND_INPUT_HINT, McpCommand} from "./mcp/McpCommand";
@@ -76,6 +76,7 @@ export class CodexCommands {
         runWithProcessCheck: <T>(operation: () => Promise<T>) => Promise<T>,
         onLogout: LogoutHandler,
         mcpServerSignIn: McpServerSignIn,
+        private readonly readRateLimits: () => Promise<RateLimitsMap>,
     ) {
         this.connection = connection;
         this.codexAcpClient = codexAcpClient;
@@ -140,7 +141,7 @@ export class CodexCommands {
     private async loadCommands(sessionState: SessionState): Promise<{revision: number; commands: AvailableCommand[]}> {
         const revision = (this.publishRevisions.get(sessionState) ?? 0) + 1;
         this.publishRevisions.set(sessionState, revision);
-        const skillsResponse = await this.runWithProcessCheck(() => this.codexAcpClient.listSkills(this.createSkillsListParams(sessionState)));
+        const skillsResponse = await this.runWithProcessCheck(() => this.codexAcpClient.listSessionSkills(sessionState));
         const commands = this.buildAvailableCommands(
             skillsResponse?.data ?? [],
             sessionState.clientCapabilities.airClient,
@@ -186,12 +187,6 @@ export class CodexCommands {
                 logger.error(`Failed to publish available commands for session ${sessionState.sessionId}`, err);
             }
         }
-    }
-
-    private createSkillsListParams(sessionState: SessionState): SkillsListParams {
-        return {
-            cwds: [sessionState.cwd, ...sessionState.additionalDirectories],
-        };
     }
 
     private buildAvailableCommands(skillsEntries: SkillsListEntry[], airClient: boolean): AvailableCommand[] {
@@ -364,6 +359,11 @@ export class CodexCommands {
         if (commandName.startsWith("$")) return { handled: false };
 
         const sessionId = sessionState.sessionId;
+        const sendReply = async (text: string) => {
+            if (options.signal?.aborted) return;
+            const session = new ACPSessionConnection(this.connection, sessionId);
+            await session.update(createAgentTextMessageChunk(text));
+        };
         switch (commandName) {
             case "plan": {
                 if (command.rest.length > 0) {
@@ -417,10 +417,8 @@ export class CodexCommands {
                 return { handled: true, turnCompleted };
             }
             case "status": {
-                await this.refreshRateLimits(sessionState);
-                const session = new ACPSessionConnection(this.connection, sessionId);
-                const message = this.buildStatusMessage(sessionState);
-                await session.update(createAgentTextMessageChunk(message));
+                await this.refreshRateLimits(sessionState, options.signal);
+                await sendReply(this.buildStatusMessage(sessionState));
                 return { handled: true };
             }
             case "rename": {
@@ -436,12 +434,11 @@ export class CodexCommands {
             case "logout": {
                 await this.runWithProcessCheck(() => this.codexAcpClient.logout());
                 await this.onLogout();
-                const session = new ACPSessionConnection(this.connection, sessionId);
-                await session.update(createAgentTextMessageChunk("Logged out from Codex account."));
+                await sendReply("Logged out from Codex account.");
                 return { handled: true };
             }
             case "skills": {
-                const response = await this.runWithProcessCheck(() => this.codexAcpClient.listSkills(this.createSkillsListParams(sessionState)));
+                const response = await this.runWithProcessCheck(() => this.codexAcpClient.listSessionSkills(sessionState));
                 const skills = (response?.data ?? []).flatMap(entry => entry.skills);
                 const lines = skills.map(skill => {
                     const description = skill.shortDescription ?? skill.description ?? "";
@@ -450,17 +447,12 @@ export class CodexCommands {
                 const text = lines.length > 0
                     ? ["Available skills:", ...lines].join("\n")
                     : "No skills configured.";
-                const session = new ACPSessionConnection(this.connection, sessionId);
-                await session.update(createAgentTextMessageChunk(text));
+                await sendReply(text);
                 return { handled: true };
             }
             case "mcp": {
                 const text = await this.mcpCommand.run(command.rest, sessionState, options.signal);
-                if (text === null) {
-                    return { handled: true };
-                }
-                const session = new ACPSessionConnection(this.connection, sessionId);
-                await session.update(createAgentTextMessageChunk(text));
+                if (text !== null) await sendReply(text);
                 return { handled: true };
             }
             default:
@@ -590,7 +582,7 @@ export class CodexCommands {
         const lines = [
             `**Model:** ${sessionState.currentModelId}`,
             `**Directory:** ${sessionState.cwd}`,
-            `**Approval:** ${agentMode.approvalPolicy}`,
+            `**Approval:** ${sessionState.restoredPermissions?.approvalPolicy ?? agentMode.approvalPolicy}`,
             permissionLine,
             `**Account:** ${accountText}`,
             `**Session:** \`${sessionState.sessionId}\``,
@@ -603,12 +595,10 @@ export class CodexCommands {
         return lines.join("  \n");
     }
 
-    private async refreshRateLimits(sessionState: SessionState): Promise<void> {
+    private async refreshRateLimits(sessionState: SessionState, signal?: AbortSignal): Promise<void> {
         try {
-            const response = await this.runWithProcessCheck(() => this.codexAcpClient.getRateLimits());
-            if (response) {
-                sessionState.rateLimits = createRateLimitsMap(response);
-            }
+            const rates = await this.readRateLimits();
+            if (!signal?.aborted) sessionState.rateLimits = rates;
         } catch (err) {
             logger.error(`Failed to refresh rate limits for session ${sessionState.sessionId}`, err);
         }
@@ -673,17 +663,11 @@ export class CodexCommands {
         const lines: string[] = [];
         const prefix = limitName ? `${limitName} ` : "";
 
-        if (rateLimits.primary) {
-            const percentLeft = Math.round(100 - rateLimits.primary.usedPercent);
-            const resetText = this.formatResetTime(rateLimits.primary.resetsAt);
-            const label = this.formatWindowLabel(rateLimits.primary.windowDurationMins);
-            lines.push(`**${prefix}${label}:** ${percentLeft}% left${resetText}`);
-        }
-
-        if (rateLimits.secondary) {
-            const percentLeft = Math.round(100 - rateLimits.secondary.usedPercent);
-            const resetText = this.formatResetTime(rateLimits.secondary.resetsAt);
-            const label = this.formatWindowLabel(rateLimits.secondary.windowDurationMins);
+        for (const window of [rateLimits.primary, rateLimits.secondary]) {
+            if (!window) continue;
+            const percentLeft = Math.round(100 - window.usedPercent);
+            const resetText = this.formatResetTime(window.resetsAt);
+            const label = formatRateLimitWindow(window.windowDurationMins)?.label ?? "Limit";
             lines.push(`**${prefix}${label}:** ${percentLeft}% left${resetText}`);
         }
 
@@ -697,14 +681,16 @@ export class CodexCommands {
 
         if (rateLimits.individualLimit) {
             const limit = rateLimits.individualLimit;
-            const used = this.formatCreditAmount(limit.used);
-            const total = this.formatCreditAmount(limit.limit);
+            const unit = limit.unit ?? "credit";
+            const used = this.formatSpendAmount(limit.used, unit);
+            const total = this.formatSpendAmount(limit.limit, unit);
             if (used !== null && total !== null) {
                 const percentLeft = Math.round(Math.min(100, Math.max(0, limit.remainingPercent)));
                 const resetDate = new Date(limit.resetsAt * 1000)
                     .toLocaleDateString("en-US", {month: "short", day: "numeric"});
+                const units = unit === "credit" ? " credits" : "";
                 lines.push(
-                    `**${prefix}individual spend limit:** ${percentLeft}% left (${used} of ${total} credits used; resets ${resetDate})`,
+                    `**${prefix}individual spend limit:** ${percentLeft}% left (${used} of ${total}${units} used; resets ${resetDate})`,
                 );
             }
         }
@@ -712,7 +698,7 @@ export class CodexCommands {
         return lines;
     }
 
-    private formatCreditAmount(raw: string): string | null {
+    private formatSpendAmount(raw: string, unit: SpendControlUnit): string | null {
         const trimmed = raw.trim();
         if (trimmed.length === 0) {
             return null;
@@ -721,25 +707,10 @@ export class CodexCommands {
         if (!Number.isFinite(value) || value < 0) {
             return null;
         }
+        if (unit === "usd") {
+            return value.toLocaleString("en-US", {style: "currency", currency: "USD"});
+        }
         return Math.round(value).toLocaleString("en-US");
-    }
-
-    private formatWindowLabel(windowDurationMins: number | null): string {
-        if (windowDurationMins === null) {
-            return "Limit";
-        }
-        if (windowDurationMins < 60) {
-            return `${windowDurationMins}m limit`;
-        }
-        if (windowDurationMins < 1440) {
-            const hours = Math.round(windowDurationMins / 60);
-            return `${hours}h limit`;
-        }
-        if (windowDurationMins < 10080) {
-            const days = Math.round(windowDurationMins / 1440);
-            return `${days}d limit`;
-        }
-        return "Weekly limit";
     }
 
     private formatResetTime(resetsAt: number | null): string {

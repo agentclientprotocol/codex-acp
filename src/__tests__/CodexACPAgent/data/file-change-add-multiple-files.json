@@ -29,6 +29,14 @@
               "kind": "add"
             }
           }
+        ],
+        "locations": [
+          {
+            "path": "/test/project/FileA.kt"
+          },
+          {
+            "path": "/test/project/FileB.kt"
+          }
         ]
       }
     }

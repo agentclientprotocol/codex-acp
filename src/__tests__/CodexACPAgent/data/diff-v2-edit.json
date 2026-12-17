@@ -23,6 +23,11 @@
         "type": "diff"
       }
     ],
+    "locations": [
+      {
+        "path": "/workspace/edit.ts"
+      }
+    ],
     "sessionUpdate": "tool_call_update"
   },
   {
