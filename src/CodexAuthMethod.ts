@@ -1,7 +1,7 @@
 
 import type {AuthenticateRequest, AuthMethod, ClientCapabilities} from "@agentclientprotocol/sdk/unstable";
 import type * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
-import {clientSupportsUrlElicitation} from "./ElicitationCapabilities";
+import {clientSupportsRemoteBrowserAuth, clientSupportsUrlElicitation} from "./ElicitationCapabilities";
 
 export const CODEX_API_KEY_ENV_VAR = "CODEX_API_KEY";
 export const OPENAI_API_KEY_ENV_VAR = "OPENAI_API_KEY";
@@ -71,7 +71,7 @@ export interface GatewayAuthRequest extends AuthenticateRequest {
 
 export function getCodexAuthMethods(clientCapabilities?: ClientCapabilities | null, env: NodeJS.ProcessEnv = process.env): AuthMethod[] {
     const authMethods: AuthMethod[] = [ApiKeyAuthMethod];
-    if (!env["NO_BROWSER"]) {
+    if (!env["NO_BROWSER"] || clientSupportsRemoteBrowserAuth(clientCapabilities)) {
         authMethods.push(ChatGptAuthMethod);
     }
     if (clientSupportsUrlElicitation(clientCapabilities)) {

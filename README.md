@@ -67,7 +67,7 @@ npx -y @agentclientprotocol/codex-acp@preview
 
 The adapter advertises ACP auth methods during initialization. Clients can authenticate with:
 
-- ChatGPT login. Set `NO_BROWSER=1` to hide this method in remote or browserless environments.
+- ChatGPT login. `NO_BROWSER=1` hides local browser login; clients with remote browser authentication support can still offer it.
 - API key via `CODEX_API_KEY` or `OPENAI_API_KEY`.
 - A custom OpenAI-compatible gateway, when the client opts in to the gateway auth capability.
 
@@ -86,7 +86,7 @@ A chat stays on the model provider it was created with. Resuming it on another p
 - `MODEL_PROVIDER` - model provider to pass to Codex for new sessions.
 - `DEFAULT_AUTH_REQUEST` - ACP auth request JSON used when Codex requires authentication.
 - `INITIAL_AGENT_MODE` - initial mode id: `read-only`, `workspace-write`, `agent`, `agent-full-access`, or `permission-profile:<profile-id>`.
-- `NO_BROWSER` - hide browser-based ChatGPT auth when set.
+- `NO_BROWSER` - hide browser-based ChatGPT auth unless the client supports remote browser authentication.
 - `APP_SERVER_LOGS` - directory for adapter logs.
 
 ## Development
