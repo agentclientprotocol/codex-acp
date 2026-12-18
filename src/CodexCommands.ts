@@ -468,7 +468,7 @@ export class CodexCommands {
     ): Promise<TurnCompletedNotification> {
         options.onTurnStartPending?.();
         return await this.runWithProcessCheck(() => this.codexAcpClient.runReview(
-            sessionState.sessionId,
+            sessionState,
             target,
             (turnId, threadId) => {
                 this.handleCommandTurnStarted(sessionState, options, turnId, threadId);
@@ -496,7 +496,7 @@ export class CodexCommands {
             case "resume":
                 options.onTurnStartPending?.();
                 return this.createGoalCommandResult(await this.runWithProcessCheck(() => this.codexAcpClient.resumeGoal(
-                    sessionId,
+                    sessionState,
                     (turnId) => {
                         this.handleCommandTurnStarted(sessionState, options, turnId, sessionId);
                     },
@@ -516,7 +516,7 @@ export class CodexCommands {
 
         options.onTurnStartPending?.();
         return this.createGoalCommandResult(await this.runWithProcessCheck(() => this.codexAcpClient.setGoal(
-            sessionId,
+            sessionState,
             argument,
             (turnId) => {
                 this.handleCommandTurnStarted(sessionState, options, turnId, sessionId);

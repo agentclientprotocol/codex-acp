@@ -456,7 +456,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         expect(logoutSpy).toHaveBeenCalledWith({});
     });
 
-    it('gives thread start the skill roots of the additional directories, without a skill reload', async () => {
+    it('reads the additional directories from legacy meta roots, without a skill reload', async () => {
         const mockFixture = createCodexMockTestFixture();
         const codexAcpClient = mockFixture.getCodexAcpClient();
         const codexAppServerClient = mockFixture.getCodexAppServerClient();
@@ -496,7 +496,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             nextCursor: null
         });
 
-        await codexAcpClient.newSession({
+        const session = await codexAcpClient.newSession({
             cwd: "/workspace",
             mcpServers: [],
             _meta: {
@@ -504,10 +504,8 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             }
         });
 
-        expect(threadStartSpy.mock.calls[0]![0].selectedCapabilityRoots).toEqual([
-            {id: "additional-directory-0", location: {type: "environment", environmentId: "local", path: "/skills/one/.agents/skills"}},
-            {id: "additional-directory-1", location: {type: "environment", environmentId: "local", path: "/skills/two/.agents/skills"}},
-        ]);
+        expect(session.additionalDirectories).toEqual(["/skills/one", "/skills/two"]);
+        expect(threadStartSpy.mock.calls[0]![0].runtimeWorkspaceRoots).toEqual(["/workspace", "/skills/one", "/skills/two"]);
         expect(listSkillsSpy).not.toHaveBeenCalled();
     });
 
@@ -599,9 +597,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         expect(listSkillsSpy).not.toHaveBeenCalled();
 
         const threadStartRequest = threadStartSpy.mock.calls[0]![0];
-        expect(threadStartRequest.selectedCapabilityRoots).toEqual([
-            {id: "additional-directory-0", location: {type: "environment", environmentId: "local", path: "/workspace/extra/.agents/skills"}},
-        ]);
         expect(threadStartRequest.config?.["projects"]).toEqual({
             "/workspace": {trust_level: "trusted"},
             "/workspace/extra": {trust_level: "trusted"},
@@ -3338,9 +3333,9 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             action: "clear",
         })).resolves.toEqual({});
 
-        expect(setGoalSpy).toHaveBeenCalledWith("session-id", "Replace the objective");
+        expect(setGoalSpy).toHaveBeenCalledWith(sessionState, "Replace the objective");
         expect(setStatusSpy).toHaveBeenNthCalledWith(1, "session-id", "paused");
-        expect(resumeGoalSpy).toHaveBeenCalledWith("session-id", undefined, expect.any(Function));
+        expect(resumeGoalSpy).toHaveBeenCalledWith(sessionState, undefined, expect.any(Function));
         expect(clearGoalSpy).toHaveBeenCalledWith("session-id");
         expect(getGoalSpy).not.toHaveBeenCalled();
         expect(turnStartSpy).not.toHaveBeenCalled();
@@ -3398,7 +3393,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             action: "set",
             objective: goal.objective,
         })).resolves.toEqual({});
-        expect(setGoalSpy).toHaveBeenCalledWith("session-id", goal.objective);
+        expect(setGoalSpy).toHaveBeenCalledWith(sessionState, goal.objective);
         expect(turnStartSpy).toHaveBeenCalledTimes(1);
 
         activeTurnCompleted.resolve({
@@ -3486,7 +3481,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             action: "resume",
         })).resolves.toEqual({});
 
-        expect(resumeGoalSpy).toHaveBeenCalledWith("session-id", undefined, expect.any(Function));
+        expect(resumeGoalSpy).toHaveBeenCalledWith(sessionState, undefined, expect.any(Function));
         expect(turnStartSpy).not.toHaveBeenCalled();
     });
 

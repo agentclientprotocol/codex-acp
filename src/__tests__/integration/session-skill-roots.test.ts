@@ -16,7 +16,9 @@ const SKILLS = ["view-skill-a", "view-skill-b"];
 function writeSkill(directory: string, name: string): void {
     const skill = join(directory, ".agents", "skills", name);
     mkdirSync(skill, {recursive: true});
-    writeFileSync(join(skill, "SKILL.md"), `---\nname: ${name}\ndescription: Marker skill ${name}.\n---\nBody of ${name}.\n`);
+    // Codex cuts the body of some skills to 8,000 bytes. The end of the body shows whether a turn gets all of it.
+    const filler = `Instructions of ${name}.\n`.repeat(500);
+    writeFileSync(join(skill, "SKILL.md"), `---\nname: ${name}\ndescription: Marker skill ${name}.\n---\n${filler}End of ${name}.\n`);
 }
 
 /** Starts codex-acp, which starts its own `codex app-server`, and signs it in to the mock model provider. */
@@ -110,20 +112,26 @@ describeIntegration("integration: skills of additional directories", () => {
             const [turnA, turnB] = await Promise.all([adapter.prompt(a, "Turn of A"), adapter.prompt(b, "Turn of B")]);
             expect(skillsIn(turnA.modelRequest)).toEqual(["view-skill-a"]);
             expect(skillsIn(turnB.modelRequest)).toEqual(["view-skill-b"]);
-            expect((await adapter.prompt(a, "$view-skill-a use it")).modelRequest).toContain("Body of view-skill-a.");
+            const mention = await adapter.prompt(a, "$view-skill-a use it");
+            expect(mention.modelRequest).toContain("End of view-skill-a.");
+            expect(mention.modelRequest).not.toContain("exceeded the main prompt context limit");
             expect(skillsIn((await adapter.prompt(a, "/skills")).shown)).toEqual(["view-skill-a"]);
 
-            // A fork keeps the roots of its source, whatever directories it gets.
+            // A fork gets the skills of the directories of its own request.
             const fork = await adapter.request("session/fork", {sessionId: a, cwd: cwdA, additionalDirectories: [viewB], mcpServers: []});
-            expect(skillsIn((await adapter.prompt(fork.sessionId, "Turn of the fork")).modelRequest)).toEqual(["view-skill-a"]);
-            expect(skillsIn((await adapter.prompt(fork.sessionId, "/skills")).shown)).toEqual(["view-skill-a"]);
+            const forkTurn = await adapter.prompt(fork.sessionId, "$view-skill-b in the fork");
+            expect(forkTurn.modelRequest).toContain("End of view-skill-b.");
+            expect(skillsIn((await adapter.prompt(fork.sessionId, "/skills")).shown)).toEqual(["view-skill-b"]);
+            // The source session keeps its own skills.
+            expect((await adapter.prompt(a, "$view-skill-a again")).modelRequest).toContain("End of view-skill-a.");
 
-            // A new adapter process resumes the thread with the roots it was created with.
+            // A new adapter process resumes the thread with the directories of the resume request.
             await adapter.stop();
             adapter = await startAdapter(version, codexHome, mock);
-            await adapter.request("session/resume", {sessionId: a, cwd: cwdA, additionalDirectories: [viewB], mcpServers: []});
-            expect(skillsIn((await adapter.prompt(a, "Turn of A after a restart")).modelRequest)).toEqual(["view-skill-a"]);
-            expect(skillsIn((await adapter.prompt(a, "/skills")).shown)).toEqual(["view-skill-a"]);
+            await adapter.request("session/resume", {sessionId: b, cwd: cwdB, additionalDirectories: [viewA], mcpServers: []});
+            const resumed = await adapter.prompt(b, "$view-skill-a after a restart");
+            expect(resumed.modelRequest).toContain("End of view-skill-a.");
+            expect(skillsIn((await adapter.prompt(b, "/skills")).shown)).toEqual(["view-skill-a"]);
         } finally {
             await adapter.stop();
             await mock.close();
