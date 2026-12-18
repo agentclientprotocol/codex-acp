@@ -5,6 +5,7 @@ import {isThreadNotMaterializedError} from "./CodexThreadErrors";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
 import {McpOauthCompletions} from "./mcp/McpOauthCompletions";
 import {McpStartupTracker} from "./mcp/McpStartupTracker";
+import {SkillRootsGate} from "./SkillRoots";
 import type {
     ClientRequest,
     InitializeParams,
@@ -46,7 +47,7 @@ import type {
     PermissionProfileListResponse,
     ReviewStartParams,
     ReviewStartResponse,
-    SelectedCapabilityRoot,
+    SkillsExtraRootsSetParams,
     SkillsListParams,
     SkillsListResponse,
     ThreadGoal,
@@ -216,6 +217,7 @@ export class CodexAppServerClient {
     private readonly threadSettings = new Map<string, ThreadSettings>();
     private readonly staleTurnIds = new Map<string, Set<string>>();
     private readonly runningTurnIds = new Map<string, string>();
+    private readonly skillRoots = new SkillRootsGate(roots => this.skillsExtraRootsSet({extraRoots: roots}));
     private readonly leakedReviewErrors = new Map<string, {error: TurnError, failedTurnIds: Set<string>}>();
     /** Ends the notification waits below when the connection is gone, see {@link waitWhileConnected}. */
     readonly connectionLoss: ConnectionLoss;
@@ -356,14 +358,25 @@ export class CodexAppServerClient {
         return await this.sendRequest({ method: "turn/start", params: params });
     }
 
-    async runTurn(params: ExperimentalTurnStartParams, onTurnStarted?: (turnId: string) => void): Promise<TurnCompletedNotification> {
+    /**
+     * Sets the skill roots for a turn that Codex starts after the request that asks for it, like a review or a goal.
+     * Another session's turn can set other roots before Codex builds that turn.
+     */
+    async useSkillRoots(skillRoots: string[]): Promise<void> {
+        await this.skillRoots.start(skillRoots, async () => {});
+    }
+
+    /** Runs a turn. With `skillRoots`, the turn gets these skill roots of additional directories and only these. */
+    async runTurn(params: ExperimentalTurnStartParams, onTurnStarted?: (turnId: string) => void, skillRoots?: string[]): Promise<TurnCompletedNotification> {
         const capturedCompletions: Array<TurnCompletedNotification> = [];
         const releaseCapture = this.captureTurnCompletions(params.threadId, (event) => {
             capturedCompletions.push(event);
         });
 
         try {
-            const turnStarted = await this.turnStart(params);
+            const turnStarted = skillRoots
+                ? await this.skillRoots.start(skillRoots, () => this.turnStart(params))
+                : await this.turnStart(params);
             onTurnStarted?.(turnStarted.turn.id);
             const earlyCompletion = capturedCompletions.find(event => event.turn.id === turnStarted.turn.id);
             releaseCapture();
@@ -1075,6 +1088,10 @@ export class CodexAppServerClient {
         return await this.sendRequest({ method: "permissionProfile/list", params });
     }
 
+    private async skillsExtraRootsSet(params: SkillsExtraRootsSetParams): Promise<void> {
+        await this.sendRequest({ method: "skills/extraRoots/set", params });
+    }
+
     async listSkills(params: SkillsListParams): Promise<SkillsListResponse> {
         return await this.sendRequest({ method: "skills/list", params });
     }
@@ -1497,9 +1514,7 @@ type ExperimentalPermissionParams = {
     runtimeWorkspaceRoots?: string[] | null;
 };
 
-export type ExperimentalThreadStartParams = ThreadStartParams & ExperimentalPermissionParams & {
-    selectedCapabilityRoots?: SelectedCapabilityRoot[] | null;
-};
+export type ExperimentalThreadStartParams = ThreadStartParams & ExperimentalPermissionParams;
 export type ExperimentalThreadResumeParams = ThreadResumeParams & ExperimentalPermissionParams;
 export type ExperimentalTurnStartParams = TurnStartParams & ExperimentalPermissionParams;
 

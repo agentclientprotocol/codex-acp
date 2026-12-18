@@ -1,35 +1,20 @@
 import * as path from "node:path";
 import {realpath} from "node:fs/promises";
-import {fileURLToPath} from "node:url";
-import {openRollout, readRollout, type CodexRollout} from "./CodexRollout";
-import type {SelectedCapabilityRoot, SkillsListEntry} from "./app-server/v2";
-import {recordOrNull} from "./permissions/json";
-import {LineSplitter} from "./StdUtils";
-import {logger} from "./Logger";
+import type {SkillsListEntry} from "./app-server/v2";
 
 /**
  * Skill roots of a session's additional directories: `<dir>/.agents/skills` for each `<dir>`.
  *
- * They go to Codex as the experimental `selectedCapabilityRoots` of `thread/start`, which binds them to one thread.
- * `skills/extraRoots/set` would share one list among all sessions of the app-server process.
- * Codex keeps the roots of a thread for good: resume restores them, a fork copies them, and neither takes new ones.
- * Codex has no request that returns them, so they are remembered here or read from the thread's rollout.
+ * They go to Codex with `skills/extraRoots/set`, which sets one list for the whole app-server process.
+ * {@link SkillRootsGate} keeps the turns of each session to its own roots.
+ * The per-thread `selectedCapabilityRoots` of `thread/start` would isolate them in Codex itself,
+ * but Codex cuts an invoked skill from such a root to 8,000 bytes.
  */
 
 const SKILLS_DIRECTORY = path.join(".agents", "skills");
-// Codex's id of the environment of the app-server's own machine.
-const LOCAL_ENVIRONMENT_ID = "local";
 
 export function skillRootsOf(directories: string[]): string[] {
     return directories.map(directory => path.join(directory, SKILLS_DIRECTORY));
-}
-
-export function selectedCapabilityRoots(roots: string[]): SelectedCapabilityRoot[] {
-    // Codex shows the id to the model in the `skill://` address of each skill.
-    return roots.map((root, index) => ({
-        id: `additional-directory-${index}`,
-        location: {type: "environment", environmentId: LOCAL_ENVIRONMENT_ID, path: root},
-    }));
 }
 
 /** The directory whose `skills/list` finds the skills of `root`, or null for a root of another layout. */
@@ -52,58 +37,52 @@ export async function onlySkillsInRoots(entries: SkillsListEntry[], roots: strin
     return entries.map(entry => ({...entry, skills: entry.skills.filter(skill => inRoots(skill.path))}));
 }
 
-export class ThreadSkillRoots {
-    // The roots of a thread never change, so a stored value never goes stale.
-    private readonly roots = new Map<string, string[]>();
+type Waiter = {key: string; roots: string[]; admit: (admission: {rootsSet: Promise<void>}) => void};
 
-    /** Stores the roots of a thread started here. Its rollout is written only with the first turn. */
-    remember(threadId: string, roots: string[]): void {
-        this.roots.set(threadId, roots);
-    }
+/**
+ * Starts each turn with the skill roots of its session in the app-server's one `extraRoots` list.
+ *
+ * Codex reads the list when it builds a turn, before it answers the request that starts the turn. So a start sets
+ * the list and sends its request while no start with other roots runs. Starts with the same roots run together,
+ * and the list is set only when the roots change. Turns that Codex starts by itself get the roots set last.
+ */
+export class SkillRootsGate {
+    // A new app-server has no extra roots. Null after a failed set: the next start sets the roots again.
+    private key: string | null = JSON.stringify([]);
+    private rootsSet: Promise<void> = Promise.resolve();
+    private running = 0;
+    private readonly waiting: Waiter[] = [];
 
-    /** The stored roots of the thread, or null when they were not stored or read yet. */
-    known(threadId: string): string[] | null {
-        return this.roots.get(threadId) ?? null;
-    }
+    constructor(private readonly setRoots: (roots: string[]) => Promise<void>) {}
 
-    /** Reads the roots that Codex saved in the rollout, and stores them. None when the rollout cannot be read. */
-    async readSaved(threadId: string, rolloutPath: string): Promise<string[]> {
-        let rollout: CodexRollout | undefined;
+    async start<T>(roots: string[], send: () => Promise<T>): Promise<T> {
+        const {rootsSet} = await new Promise<{rootsSet: Promise<void>}>(admit => {
+            this.waiting.push({key: JSON.stringify(roots), roots, admit});
+            this.admit();
+        });
         try {
-            rollout = await openRollout(rolloutPath);
-            const roots = await readSessionMetaRoots(rollout, threadId);
-            this.roots.set(threadId, roots);
-            return roots;
-        } catch (error) {
-            // A remote store may have no local rollout. The next read tries again.
-            logger.log("Could not read the skill roots of the thread", {threadId, error});
-            return [];
+            await rootsSet;
+            return await send();
         } finally {
-            await rollout?.file.close().catch(() => {});
+            this.running--;
+            this.admit();
         }
     }
-}
 
-async function readSessionMetaRoots(rollout: CodexRollout, threadId: string): Promise<string[]> {
-    // The first line of a rollout is the `session_meta` of its thread.
-    let firstLine: string | null = null;
-    const lines = new LineSplitter(line => firstLine ??= line);
-    for await (const chunk of readRollout(rollout)) {
-        lines.push(chunk);
-        if (firstLine !== null) break;
+    private admit(): void {
+        // In order of arrival, so that starts with the current roots cannot hold back other roots for good.
+        for (let next = this.waiting[0]; next !== undefined; next = this.waiting[0]) {
+            if (next.key !== this.key) {
+                if (this.running > 0) return;
+                this.key = next.key;
+                this.rootsSet = this.setRoots(next.roots).catch(error => {
+                    this.key = null;
+                    throw error;
+                });
+            }
+            this.waiting.shift();
+            this.running++;
+            next.admit({rootsSet: this.rootsSet});
+        }
     }
-    lines.end();
-    const record = recordOrNull(firstLine === null ? null : JSON.parse(firstLine));
-    const meta = recordOrNull(record?.["payload"]);
-    if (record?.["type"] !== "session_meta" || meta?.["id"] !== threadId) return [];
-    const roots = meta["selected_capability_roots"];
-    if (!Array.isArray(roots)) return [];
-    return roots.flatMap(root => {
-        const location = recordOrNull(recordOrNull(root)?.["location"]);
-        const uri = location?.["path"];
-        if (location?.["type"] !== "environment" || location["environmentId"] !== LOCAL_ENVIRONMENT_ID
-            || typeof uri !== "string") return [];
-        // Codex saves the path as a `file://` URI.
-        return [uri.startsWith("file:") ? fileURLToPath(uri) : uri];
-    });
 }

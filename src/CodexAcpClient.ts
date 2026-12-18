@@ -78,7 +78,7 @@ import {isRewindableThread} from "./SessionRewind";
 import {forkSession as runForkSession, type SessionForkDependencies} from "./SessionFork";
 import type {SessionMetadata, SessionMetadataWithThread, SessionOptionMetadata} from "./SessionMetadata";
 import {StoredSessionSettings} from "./StoredSessionSettings";
-import {onlySkillsInRoots, selectedCapabilityRoots, skillRootDirectory, skillRootsOf, ThreadSkillRoots} from "./SkillRoots";
+import {onlySkillsInRoots, skillRootDirectory, skillRootsOf} from "./SkillRoots";
 import {isArchivedRolloutPath} from "./SessionIndexMutations";
 import {runAccountLogin} from "./CodexAccountLogin";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
@@ -181,6 +181,9 @@ const SUPPORTED_GATEWAY_PROTOCOLS: Record<acp.LlmProtocol, WireApi> = {
     openai: "responses",
 };
 
+/** A session whose additional directories give the skill roots of the turns that a request starts. */
+type SessionSkillDirectories = {sessionId: string; additionalDirectories: string[]};
+
 /**
  * API for accessing the Codex App Server using ACP requests.
  * Converts ACP requests into corresponding app-server operations.
@@ -201,7 +204,6 @@ export class CodexAcpClient {
     private readonly sessionNotificationQueues = new Map<string, Promise<void>>();
     private readonly subagents: CodexSubagentSubscriptions;
     private readonly storedSessionSettings = new StoredSessionSettings();
-    private readonly threadSkillRoots = new ThreadSkillRoots();
     private configPath: string | null = null;
     private initializing: Promise<void> | null = null;
     private verifiedMcpBridge?: McpOverAcpToHttp;
@@ -1088,7 +1090,6 @@ export class CodexAcpClient {
         const instructions = await this.resolveSessionInstructions(request, undefined, true);
         const additionalDirectories = readAdditionalDirectories(request);
         const developerInstructions = instructions?.developerInstructions;
-        const skillRoots = skillRootsOf(additionalDirectories);
 
         const {config, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata} =
             await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
@@ -1101,9 +1102,7 @@ export class CodexAcpClient {
             modelProvider: this.getModelProvider(),
             cwd: request.cwd,
             ...(developerInstructions !== undefined && {developerInstructions}),
-            ...(skillRoots.length > 0 && {selectedCapabilityRoots: selectedCapabilityRoots(skillRoots)}),
         });
-        this.threadSkillRoots.remember(response.thread.id, skillRoots);
 
         const codexModels = await this.fetchAvailableModels();
         if (codexModels.length === 0 && !this.isNarrowedByGateway()) {
@@ -1282,13 +1281,14 @@ export class CodexAcpClient {
     }
 
     async runReview(
-        sessionId: string,
+        session: SessionSkillDirectories,
         target: ReviewTarget,
         onTurnStarted?: (turnId: string, threadId: string) => void,
         onAccepted?: () => void,
     ): Promise<TurnCompletedNotification> {
+        await this.codexClient.useSkillRoots(skillRootsOf(session.additionalDirectories));
         return await this.codexClient.runReview({
-            threadId: sessionId,
+            threadId: session.sessionId,
             target,
             delivery: "inline",
         }, onTurnStarted, onAccepted);
@@ -1308,17 +1308,18 @@ export class CodexAcpClient {
     }
 
     async setGoal(
-        sessionId: string,
+        session: SessionSkillDirectories,
         objective: string,
         onTurnStarted?: (turnId: string) => void,
         onGoalSet?: (goal: ThreadGoal) => void,
         onAccepted?: () => void,
     ): Promise<TurnCompletedNotification | null> {
         const params = {
-            threadId: sessionId,
+            threadId: session.sessionId,
             objective,
             status: "active",
         } as const;
+        await this.codexClient.useSkillRoots(skillRootsOf(session.additionalDirectories));
         if (onGoalSet === undefined && onAccepted === undefined) {
             return await this.codexClient.runGoalSet(params, onTurnStarted);
         }
@@ -1340,15 +1341,16 @@ export class CodexAcpClient {
     }
 
     async resumeGoal(
-        sessionId: string,
+        session: SessionSkillDirectories,
         onTurnStarted?: (turnId: string) => void,
         onGoalSet?: (goal: ThreadGoal) => void,
         onAccepted?: () => void,
     ): Promise<TurnCompletedNotification | null> {
         const params = {
-            threadId: sessionId,
+            threadId: session.sessionId,
             status: "active",
         } as const;
+        await this.codexClient.useSkillRoots(skillRootsOf(session.additionalDirectories));
         if (onGoalSet === undefined && onAccepted === undefined) {
             return await this.codexClient.runGoalSet(params, onTurnStarted);
         }
@@ -1694,11 +1696,12 @@ export class CodexAcpClient {
             model: modelId.model,
             serviceTier: serviceTier,
             ...(clientUserMessageId !== undefined ? {clientUserMessageId} : {}),
-        }, onTurnStarted, shouldCancel, stopSignal);
+        }, skillRootsOf(additionalDirectories), onTurnStarted, shouldCancel, stopSignal);
     }
 
     private async runPromptTurn(
         params: ExperimentalTurnStartParams,
+        skillRoots: string[],
         onTurnStarted?: (turnId: string) => void,
         shouldCancel?: () => boolean,
         stopSignal?: AbortSignal,
@@ -1706,7 +1709,7 @@ export class CodexAcpClient {
         while (!shouldCancel?.() && !stopSignal?.aborted) {
             const runningTurnId = this.codexClient.runningTurnId(params.threadId);
             try {
-                return await this.codexClient.runTurn(params, onTurnStarted);
+                return await this.codexClient.runTurn(params, onTurnStarted, skillRoots);
             } catch (error) {
                 if (!isNonSteerableTurnError(error) || runningTurnId === undefined) throw error;
                 try {
@@ -1743,17 +1746,10 @@ export class CodexAcpClient {
         return withoutUnsupportedSkills(await this.codexClient.listSkills(params ?? {}));
     }
 
-    /** The skills the turns of a session get: those Codex finds for its cwd, and those in its skill roots. */
-    listSessionSkills(session: {sessionId: string; cwd: string; rolloutPath: string | null}): Promise<SkillsListResponse> {
-        const known = this.threadSkillRoots.known(session.sessionId);
-        // A thread without a rollout has no saved roots.
-        if (known || !session.rolloutPath) return this.listSkillsWithRoots(session.cwd, known ?? []);
-        return this.threadSkillRoots.readSaved(session.sessionId, session.rolloutPath)
-            .then(roots => this.listSkillsWithRoots(session.cwd, roots));
-    }
-
-    private listSkillsWithRoots(cwd: string, roots: string[]): Promise<SkillsListResponse> {
-        const own = this.listSkills({cwds: [cwd]});
+    /** The skills the turns of a session get: those Codex finds for its cwd, and those of its additional directories. */
+    listSessionSkills(session: {cwd: string; additionalDirectories: string[]}): Promise<SkillsListResponse> {
+        const roots = skillRootsOf(session.additionalDirectories);
+        const own = this.listSkills({cwds: [session.cwd]});
         const directories = roots.flatMap(root => skillRootDirectory(root) ?? []);
         // Not async: without roots, the commands wait for nothing but this one request.
         if (directories.length === 0) return own;

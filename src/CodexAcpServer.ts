@@ -1215,7 +1215,7 @@ export class CodexAcpServer {
                 const sessionGeneration = this.getSessionGeneration(sessionState.sessionId);
                 if (methodRequest.params.action === "set") {
                     const objective = methodRequest.params.objective;
-                    await this.runWithProcessCheck(() => this.codexAcpClient.setGoal(sessionState.sessionId, objective));
+                    await this.runWithProcessCheck(() => this.codexAcpClient.setGoal(sessionState, objective));
                 } else if (methodRequest.params.action === "pause") {
                     const goal = await this.runWithProcessCheck(() => this.codexAcpClient.setGoalStatus(sessionState.sessionId, "paused"));
                     if (this.sessionPublishIsCurrent(sessionState, sessionGeneration)) {
@@ -1224,7 +1224,7 @@ export class CodexAcpServer {
                 } else if (methodRequest.params.action === "resume") {
                     let updatedGoal: ThreadGoal | null = null;
                     await this.runWithProcessCheck(() => this.codexAcpClient.resumeGoal(
-                        sessionState.sessionId,
+                        sessionState,
                         undefined,
                         (goal) => {
                             updatedGoal = goal;
