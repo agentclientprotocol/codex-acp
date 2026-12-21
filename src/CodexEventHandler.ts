@@ -448,6 +448,14 @@ export class CodexEventHandler {
     }
 
     async handleNotification(notification: ServerNotification) {
+        const commandCompleted = notification.method === "item/completed" && notification.params.item.type === "commandExecution";
+        if (commandCompleted || notification.method === "item/commandExecution/outputDelta"
+            || notification.method === "item/commandExecution/terminalInteraction") {
+            const {threadId, turnId} = notification.params;
+            const itemId = notification.method === "item/completed" ? notification.params.item.id : notification.params.itemId;
+            if (this.sessionState.asyncTasks.isStoppedCommand(threadId, turnId, itemId, commandCompleted)
+                && !this.openToolCalls(threadId).isOpen(itemId, turnId)) return;
+        }
         const threadId = (notification.params as {threadId?: unknown}).threadId;
         if (this.subagents instanceof StandardSubagentEventRouter && this.subagents.isRetired()
             && typeof threadId === "string" && threadId !== this.sessionState.sessionId) return;
@@ -496,8 +504,7 @@ export class CodexEventHandler {
             && notification.params.item.type === "commandExecution") {
             updateEvent = await this.createUpdateEvent(notification);
         }
-        const finishTerminal = this.session.protocolVersion === 2 && notification.method === "item/completed"
-            && notification.params.item.type === "commandExecution";
+        const finishTerminal = this.session.protocolVersion === 2 && commandCompleted;
         if (!handledBySubagents && !finishTerminal) {
             await this.sessionState.asyncTasks.handleNotification(
                 notification,

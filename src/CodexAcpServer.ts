@@ -916,6 +916,13 @@ export class CodexAcpServer {
         };
     }
 
+    private interruptTurn(session: SessionState, threadId: string, turnId: string): Promise<void> {
+        // Codex can leave exec_command running and send a final usage update during the interrupt.
+        // Queue cleanup ahead of that update and turn/completed, alongside the interrupt itself.
+        this.codexAcpClient.enqueueSessionNotification(session.sessionId, () => session.asyncTasks.stopForeground(threadId, turnId));
+        return this.codexAcpClient.turnInterrupt({threadId, turnId});
+    }
+
     private async interruptStandardChildren(
         session: SessionState,
         requireStopped = false,
@@ -931,7 +938,7 @@ export class CodexAcpServer {
                 const turnId = turn.turnId;
                 if (turnId === null) return;
                 router.closeWorkRequests(turn.threadId, turnId);
-                await this.codexAcpClient.turnInterrupt({threadId: turn.threadId, turnId});
+                await this.interruptTurn(session, turn.threadId, turnId);
             } catch (error) {
                 // A child can finish independently while close is in flight.
                 if (isNoActiveTurnError(error) || isThreadNotFoundError(error) || isThreadNotLoadedError(error)) return;
@@ -5559,10 +5566,7 @@ export class CodexAcpServer {
         let turnId = ownsRegisteredTurn ? codexRunningTurnId(sessionState, completionTurnId) : completionTurnId;
         for (let attempt = 0; ; attempt++) {
             try {
-                await this.runWithProcessCheck(() => this.codexAcpClient.turnInterrupt({
-                    threadId,
-                    turnId,
-                }));
+                await this.runWithProcessCheck(() => this.interruptTurn(sessionState, threadId, turnId));
                 logger.log(`${requestName} - turnInterrupt succeeded`, {
                     sessionId: threadId,
                     currentTurnId: turnId,
@@ -6756,10 +6760,10 @@ export class CodexAcpServer {
     async cancel(params: acp.CancelNotification, stopCodexTurn = this.protocolVersion === 2): Promise<void> {
         const child = this.subagentAssociations.get(params.sessionId);
         if (child && this.usesStandardSubagents()) {
-            const router = this.sessions.get(child.rootSessionId)?.subagents;
-            if (router instanceof StandardSubagentEventRouter) {
-                await router.cancelChild(params.sessionId, (threadId, turnId) =>
-                    this.codexAcpClient.turnInterrupt({threadId, turnId}));
+            const root = this.sessions.get(child.rootSessionId);
+            if (root?.subagents instanceof StandardSubagentEventRouter) {
+                await root.subagents.cancelChild(params.sessionId, (threadId, turnId) =>
+                    this.interruptTurn(root, threadId, turnId));
             }
             return;
         }
