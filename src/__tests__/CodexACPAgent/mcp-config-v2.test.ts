@@ -1,4 +1,4 @@
-import {describe, expect, it, vi} from 'vitest';
+import {describe, expect, it, onTestFinished, vi} from 'vitest';
 import type * as acp from '@agentclientprotocol/sdk/unstable';
 import type * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import {createTestModel} from '../acp-test-utils';
@@ -10,7 +10,7 @@ import {CodexAppServerClient} from '../../CodexAppServerClient';
 
 /** Starts a session and returns the config sent to Codex `thread/start`. */
 async function startSessionWithMcpServers(
-    mcpServers: Array<AcpMcpServer> | undefined, configuredNames: string[] = [], toHttp?: McpOverAcpToHttp, overrides?: JsonObject,
+    mcpServers: Array<AcpMcpServer>, configuredNames: string[] = [], toHttp?: McpOverAcpToHttp, overrides?: JsonObject,
 ) {
     const codexAppServerClient = new CodexAppServerClient(createMockConnections().mockCodexConnection);
     const codexAcpClient = new CodexAcpClient(codexAppServerClient, overrides, undefined, toHttp);
@@ -32,10 +32,7 @@ async function startSessionWithMcpServers(
         nextCursor: null,
     });
 
-    await codexAcpClient.newSession({
-        cwd: "/workspace",
-        ...(mcpServers !== undefined && {mcpServers}),
-    });
+    await codexAcpClient.newSession({cwd: "/workspace", mcpServers});
     return threadStartSpy.mock.calls[0]![0].config!;
 }
 
@@ -78,12 +75,6 @@ describe('MCP server config from ACP v1 and v2 session requests', () => {
 
         await expect(JSON.stringify((await startSessionWithMcpServers(v1Servers))["mcp_servers"], null, 2))
             .toMatchFileSnapshot("data/mcp-config-v1-servers.json");
-    });
-
-    it('adds no MCP config when mcpServers is omitted', async () => {
-        const config = await startSessionWithMcpServers(undefined);
-        expect(config).not.toHaveProperty("mcp_servers");
-        expect(config).not.toHaveProperty("thread_unload_delay_secs");
     });
 
     it('re-exports ACP registrations after name filtering and preserves their opaque server IDs', async () => {
@@ -208,14 +199,11 @@ describe('MCP server config from ACP v1 and v2 session requests', () => {
         await client.threadFork({threadId: sessionId, config: {thread_unload_delay_secs: 0}});
 
         vi.useFakeTimers();
-        try {
-            const closing = client.threadUnsubscribe({threadId: "fork"});
-            getUnhandledNotificationHandler()!({method: "thread/closed", params: {threadId: sessionId}});
-            const timeout = expect(closing).rejects.toThrow("Timed out waiting for Codex to close thread fork");
-            await vi.runAllTimersAsync();
-            await timeout;
-        } finally {
-            vi.useRealTimers();
-        }
+        onTestFinished(() => void vi.useRealTimers());
+        const closing = client.threadUnsubscribe({threadId: "fork"});
+        getUnhandledNotificationHandler()!({method: "thread/closed", params: {threadId: sessionId}});
+        const timeout = expect(closing).rejects.toThrow("Timed out waiting for Codex to close thread fork");
+        await vi.runAllTimersAsync();
+        await timeout;
     });
 });

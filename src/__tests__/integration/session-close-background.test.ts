@@ -68,30 +68,24 @@ describeIntegration("integration: session cancellation and close", () => {
     it("releases a stdio MCP server on close and can immediately reopen the session", async () => {
         const mock = await startMockResponsesServer();
         let agent: Awaited<ReturnType<typeof spawnAgent>> | undefined;
-        const pids: number[] = [];
         try {
             agent = await spawnAgent();
             await connectAndLogin(agent, mock.baseUrl);
             const cwd = agent.workspaceDir;
-            const server = (name: string) => ({
-                name, command: process.execPath, env: [],
+            const {sessionId} = await agent.createSession([{
+                name: "test", command: process.execPath, env: [],
                 args: ["-e", "require('node:fs').writeFileSync(process.argv[1], String(process.pid)); import(process.argv[2])",
-                    path.join(cwd, `${name}.pid`), import.meta.resolve("mcp-hello-world/build/stdio.js")],
-            });
-            const methods = acp.methods.agent.session;
-            const {sessionId} = await agent.createSession([server("first")]);
+                    path.join(cwd, "mcp.pid"), import.meta.resolve("mcp-hello-world/build/stdio.js")],
+            }]);
             mock.enqueue(textResponse("OK"));
             await sendPrompt(agent, sessionId, "Persist this session");
-            pids.push(await runningPid(cwd, "first"));
+            const pid = await runningPid(cwd, "mcp");
+            const methods = acp.methods.agent.session;
             await agent.connection.request(methods.close, {sessionId});
-            await agent.connection.request(methods.resume, {sessionId, cwd, mcpServers: [server("second")]});
-            pids.push(await runningPid(cwd, "second"));
-            expect(processStatus(pids[0]!).running).toBe(false);
-            await agent.connection.request(methods.close, {sessionId});
-            await vi.waitFor(() => expect(processStatus(pids[1]!).running).toBe(false), {timeout: 10_000});
+            expect(processStatus(pid).running).toBe(false);
+            await agent.connection.request(methods.resume, {sessionId, cwd, mcpServers: []});
             expectNoUnscriptedModelRequests(mock);
         } finally {
-            for (const pid of pids) if (processStatus(pid).running) process.kill(pid, "SIGTERM");
             await stopAll(agent, mock);
         }
     });

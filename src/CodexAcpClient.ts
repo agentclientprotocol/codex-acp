@@ -1404,10 +1404,6 @@ export class CodexAcpClient {
                 skippedMcpServers,
             });
         }
-        if (serversToConfigure.length === 0) {
-            return {config, skippedMcpServers, ...permissionProfileMetadata};
-        }
-
         const prepared = await Promise.all(serversToConfigure.map(prepareMcpServer));
         const configured = prepared.filter(server => "config" in server);
         const failures = prepared.flatMap(server => "failure" in server ? [server.failure] : []);
@@ -1424,7 +1420,7 @@ export class CodexAcpClient {
                         ...(isJsonObject(localServers) ? localServers : {}),
                         ...Object.fromEntries(configured.map(({name, config}) => [name, config])),
                     },
-                    // Unsubscribing otherwise keeps the thread and its session-scoped MCP processes loaded for the unload delay.
+                    // Stop session-scoped MCP servers as soon as the thread is unsubscribed.
                     thread_unload_delay_secs: 0,
                 }),
             },

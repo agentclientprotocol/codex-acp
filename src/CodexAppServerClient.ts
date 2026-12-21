@@ -879,29 +879,24 @@ export class CodexAppServerClient {
     }
 
     async threadUnsubscribe(params: ThreadUnsubscribeParams): Promise<ThreadUnsubscribeResponse> {
-        const request = {method: "thread/unsubscribe", params} as const;
         const {threadId} = params;
-        if (!this.unloadOnUnsubscribe.has(threadId)) return this.sendRequest(request);
+        const response = await this.sendRequest<ThreadUnsubscribeResponse>({method: "thread/unsubscribe", params});
+        // Codex can acknowledge before shutdown finishes. If thread/closed came first, it already removed the id.
+        if (!this.unloadOnUnsubscribe.delete(threadId) || response.status !== "unsubscribed") return response;
 
-        // Even with a zero unload delay, Codex can acknowledge the unsubscribe while
-        // MCP servers are shutting down. Resuming before thread/closed can fail.
-        let finishWait!: () => void;
-        const closed = new Promise<void>(resolve => { finishWait = resolve; });
+        let resolveClosed!: () => void;
+        const closed = new Promise<void>(resolve => { resolveClosed = resolve; });
         const release = this.onClientTransportEvent(event => {
             if (event.eventType === "notification" && event.method === "thread/closed"
-                && event.params.threadId === threadId) finishWait();
+                && event.params.threadId === threadId) resolveClosed();
         });
-        try {
-            const response = await this.sendRequest<ThreadUnsubscribeResponse>(request);
-            this.unloadOnUnsubscribe.delete(threadId);
-            if (response.status === "unsubscribed") {
-                const result = await this.waitWhileConnected("the thread to close", settledWithin(closed, THREAD_UNLOAD_TIMEOUT_MS), finishWait);
-                if (result === "pending") throw new Error(`Timed out waiting for Codex to close thread ${threadId}`);
-            }
-            return response;
-        } finally {
+        const wait = settledWithin(closed, THREAD_UNLOAD_TIMEOUT_MS);
+        const result = await this.waitWhileConnected("the thread to close", wait, () => {
             release();
-        }
+            resolveClosed();
+        });
+        if (result === "pending") throw new Error(`Timed out waiting for Codex to close thread ${threadId}`);
+        return response;
     }
 
     async threadCompactStart(params: ThreadCompactStartParams): Promise<ThreadCompactStartResponse> {
