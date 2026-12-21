@@ -81,7 +81,9 @@ describe('MCP server config from ACP v1 and v2 session requests', () => {
     });
 
     it('adds no MCP config when mcpServers is omitted', async () => {
-        expect(await startSessionWithMcpServers(undefined)).not.toHaveProperty("mcp_servers");
+        const config = await startSessionWithMcpServers(undefined);
+        expect(config).not.toHaveProperty("mcp_servers");
+        expect(config).not.toHaveProperty("thread_unload_delay_secs");
     });
 
     it('re-exports ACP registrations after name filtering and preserves their opaque server IDs', async () => {
@@ -108,6 +110,7 @@ describe('MCP server config from ACP v1 and v2 session requests', () => {
 
         const filtered = await startSessionWithMcpServers([skipped, local], ["existing"], toHttp, overrides);
         expect(filtered["features"]).toMatchObject({other: true, mcp_2026_07_28: false});
+        expect(filtered).not.toHaveProperty("thread_unload_delay_secs");
         expect(toHttp).toHaveBeenCalledTimes(1);
     });
 
@@ -197,12 +200,22 @@ describe('MCP server config from ACP v1 and v2 session requests', () => {
         expect(config["mcp_servers"]).toMatchObject({files: {env: {EXAMPLE: "last"}}});
     });
 
-    it('unloads a thread with ACP MCP servers as soon as it is unsubscribed, and leaves other threads alone', async () => {
-        expect(await startSessionWithMcpServers([{type: "stdio", name: "files", command: "/usr/bin/mcp-files"}]))
-            .toMatchObject({thread_unload_delay_secs: 0});
-        expect(await startSessionWithMcpServers(undefined)).not.toHaveProperty("thread_unload_delay_secs");
-        expect(await startSessionWithMcpServers([])).not.toHaveProperty("thread_unload_delay_secs");
-        expect(await startSessionWithMcpServers([{type: "stdio", name: "existing", command: "/usr/bin/mcp-files"}], ["existing"]))
-            .not.toHaveProperty("thread_unload_delay_secs");
+    it('does not finish unloading a fork when only its parent closes', async () => {
+        const {mockCodexConnection, getUnhandledNotificationHandler} = createMockConnections();
+        const client = new CodexAppServerClient(mockCodexConnection);
+        mockCodexConnection.sendRequest.mockResolvedValueOnce({thread: {id: "fork"}})
+            .mockResolvedValueOnce({status: "unsubscribed"});
+        await client.threadFork({threadId: sessionId, config: {thread_unload_delay_secs: 0}});
+
+        vi.useFakeTimers();
+        try {
+            const closing = client.threadUnsubscribe({threadId: "fork"});
+            getUnhandledNotificationHandler()!({method: "thread/closed", params: {threadId: sessionId}});
+            const timeout = expect(closing).rejects.toThrow("Timed out waiting for Codex to close thread fork");
+            await vi.runAllTimersAsync();
+            await timeout;
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });

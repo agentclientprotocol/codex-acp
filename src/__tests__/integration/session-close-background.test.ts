@@ -65,51 +65,33 @@ describeIntegration("integration: session cancellation and close", () => {
         }
     });
 
-    it("stops a session-scoped stdio MCP server when the session closes", async () => {
+    it("releases a stdio MCP server on close and can immediately reopen the session", async () => {
         const mock = await startMockResponsesServer();
         let agent: Awaited<ReturnType<typeof spawnAgent>> | undefined;
-        let pid: number | undefined;
+        const pids: number[] = [];
         try {
             agent = await spawnAgent();
             await connectAndLogin(agent, mock.baseUrl);
-            const pidFile = path.join(agent.workspaceDir, "mcp.pid");
-            const serverScript = path.join(agent.workspaceDir, "stub-mcp.cjs");
-            fs.writeFileSync(serverScript, [
-                "const fs = require('node:fs');",
-                `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
-                "let pending = '';",
-                "process.stdin.setEncoding('utf8');",
-                "process.stdin.on('data', chunk => {",
-                "  pending += chunk;",
-                "  let lineEnd;",
-                "  while ((lineEnd = pending.indexOf('\\n')) >= 0) {",
-                "    const line = pending.slice(0, lineEnd).trim();",
-                "    pending = pending.slice(lineEnd + 1);",
-                "    if (!line) continue;",
-                "    const message = JSON.parse(line);",
-                "    if (message.id === undefined) continue;",
-                "    const result = message.method === 'initialize'",
-                "      ? {protocolVersion: '2024-11-05', capabilities: {tools: {}}, serverInfo: {name: 'close-test', version: '1.0.0'}}",
-                "      : message.method === 'tools/list' ? {tools: []} : {};",
-                "    process.stdout.write(JSON.stringify({jsonrpc: '2.0', id: message.id, result}) + '\\n');",
-                "  }",
-                "});",
-            ].join("\n"));
-            const {sessionId} = await agent.connection.request(acp.methods.agent.session.new, {
-                cwd: agent.workspaceDir,
-                mcpServers: [{name: "close-test-mcp", command: process.execPath, args: [serverScript], env: []}],
+            const cwd = agent.workspaceDir;
+            const server = (name: string) => ({
+                name, command: process.execPath, env: [],
+                args: ["-e", "require('node:fs').writeFileSync(process.argv[1], String(process.pid)); import(process.argv[2])",
+                    path.join(cwd, `${name}.pid`), import.meta.resolve("mcp-hello-world/build/stdio.js")],
             });
-            await vi.waitFor(() => expect(fs.existsSync(pidFile)).toBe(true), {timeout: 10_000});
-            pid = Number(fs.readFileSync(pidFile, "utf8").trim());
-            expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
-            expect(processStatus(pid).running).toBe(true);
-
-            await agent.connection.request(acp.methods.agent.session.close, {sessionId});
-
-            await vi.waitFor(() => expect(processStatus(pid!).running).toBe(false), {timeout: 10_000});
+            const methods = acp.methods.agent.session;
+            const {sessionId} = await agent.createSession([server("first")]);
+            mock.enqueue(textResponse("OK"));
+            await sendPrompt(agent, sessionId, "Persist this session");
+            pids.push(await runningPid(cwd, "first"));
+            await agent.connection.request(methods.close, {sessionId});
+            await agent.connection.request(methods.resume, {sessionId, cwd, mcpServers: [server("second")]});
+            pids.push(await runningPid(cwd, "second"));
+            expect(processStatus(pids[0]!).running).toBe(false);
+            await agent.connection.request(methods.close, {sessionId});
+            await vi.waitFor(() => expect(processStatus(pids[1]!).running).toBe(false), {timeout: 10_000});
             expectNoUnscriptedModelRequests(mock);
         } finally {
-            if (pid !== undefined && Number.isSafeInteger(pid) && pid > 0 && processStatus(pid).running) process.kill(pid, "SIGTERM");
+            for (const pid of pids) if (processStatus(pid).running) process.kill(pid, "SIGTERM");
             await stopAll(agent, mock);
         }
     });
