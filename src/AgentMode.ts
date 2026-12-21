@@ -22,6 +22,12 @@ export type RestoredPermissions = {
     userReview: boolean;
 };
 
+export type AgentModeSelection = {
+    agentMode: AgentMode;
+    /** Keep Codex's resolved permissions until the client selects a preset. */
+    restoredPermissions?: RestoredPermissions;
+};
+
 /** Managed requirements (`configRequirements/read`) that limit the settings Codex accepts for a turn. */
 export type ModeRequirements = {
     allowedApprovalPolicies?: AskForApproval[] | null,
@@ -106,6 +112,19 @@ export class AgentMode {
 
     get codexProfileId(): string {
         return this.permissionProfileId ?? (this.sandboxMode === "workspace-write" ? ":workspace" : `:${this.sandboxMode}`);
+    }
+
+    static selected(session?: AgentModeSelection): AgentMode | null {
+        return session && !session.restoredPermissions ? session.agentMode : null;
+    }
+
+    get permissionSettings() {
+        return {
+            approvalPolicy: this.approvalPolicy,
+            approvalsReviewer: this.approvalsReviewer,
+            ...(this.sandboxPolicy && {sandboxPolicy: this.sandboxPolicy}),
+            ...(this.permissionProfileId && {permissions: this.permissionProfileId}),
+        };
     }
 
     static threadPermissions(
@@ -224,7 +243,7 @@ export class AgentMode {
         availableModes: AgentMode[],
         activePermissionProfileId?: string | null,
         restored?: RestoredPermissions,
-    ): {agentMode: AgentMode; restoredPermissions?: RestoredPermissions} {
+    ): AgentModeSelection {
         const predefinedAgentMode = process.env["INITIAL_AGENT_MODE"];
         const override = predefinedAgentMode && AgentMode.find(predefinedAgentMode, availableModes);
         if (override) return {agentMode: override};

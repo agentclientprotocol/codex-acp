@@ -456,8 +456,6 @@ export class CodexAppServerClient {
     async runGoalSet(
         params: ThreadGoalSetParams,
         onTurnStarted?: (turnId: string) => void,
-        runtimeEffectsGraceMs = GOAL_RUNTIME_EFFECTS_GRACE_MS,
-        onGoalSet?: (goal: ThreadGoal) => void,
         onAccepted?: () => void,
     ): Promise<TurnCompletedNotification | null> {
         let goalTurnId: string | null = null;
@@ -482,7 +480,7 @@ export class CodexAppServerClient {
         });
         let goalUpdateHandled = false;
         let expectedGoal: ThreadGoal | null = null;
-        const noGoalTurnStarted = this.createNoGoalTurnStartedPromise(runtimeEffectsGraceMs);
+        const noGoalTurnStarted = this.createNoGoalTurnStartedPromise();
         const capturedGoalUpdates: Array<ThreadGoalUpdatedNotification> = [];
         const releaseRoutingCapture = this.captureTurnRoutings(params.threadId, (turnId) => {
             if (!goalUpdateHandled || goalTurnId !== null) {
@@ -515,7 +513,6 @@ export class CodexAppServerClient {
             // ends up running.
             onAccepted?.();
             expectedGoal = goalSetResponse.goal;
-            onGoalSet?.(expectedGoal);
             if (capturedGoalUpdates.some(event => goalsMatch(event.goal, expectedGoal!))) {
                 goalUpdateHandled = true;
                 resolveGoalUpdateHandled();
@@ -569,9 +566,7 @@ export class CodexAppServerClient {
         }
     }
 
-    private createNoGoalTurnStartedPromise(
-        runtimeEffectsGraceMs: number,
-    ): {
+    private createNoGoalTurnStartedPromise(): {
         promise: Promise<null>,
         release: () => void,
         goalUpdated: () => void,
@@ -601,7 +596,7 @@ export class CodexAppServerClient {
             if (released || resolved || !goalUpdated || activeAfterGoalUpdate || timeout !== null) {
                 return;
             }
-            timeout = setTimeout(resolveNoTurn, runtimeEffectsGraceMs);
+            timeout = setTimeout(resolveNoTurn, GOAL_RUNTIME_EFFECTS_GRACE_MS);
         };
         const release = () => {
             if (released) {
@@ -1463,18 +1458,6 @@ type DistributiveOmit<T, K extends keyof any> = T extends any
     ? Omit<T, K>
     : never;
 
-export interface ExperimentalThreadSettingsUpdateParams {
-    threadId: string;
-    collaborationMode: {
-        mode: "default" | "plan";
-        settings: {
-            model: string;
-            reasoning_effort: string | null;
-            developer_instructions: string | null;
-        };
-    };
-}
-
 // These fields are generated with `generate-ts --experimental`; `npm run generate-types` uses the stable schema.
 type ExperimentalThreadPermissions = {
     activePermissionProfile?: ActivePermissionProfile | null;
@@ -1502,6 +1485,9 @@ export type ExperimentalThreadStartParams = ThreadStartParams & ExperimentalPerm
 };
 export type ExperimentalThreadResumeParams = ThreadResumeParams & ExperimentalPermissionParams;
 export type ExperimentalTurnStartParams = TurnStartParams & ExperimentalPermissionParams;
+export type ExperimentalThreadSettingsUpdateParams = Pick<ExperimentalTurnStartParams,
+    "threadId" | "approvalPolicy" | "approvalsReviewer" | "sandboxPolicy" | "permissions"
+> & {collaborationMode?: ThreadSettings["collaborationMode"] | null};
 
 // `thread/sample` is an experimental app-server method missing from the stable generated schema.
 export type ThreadSampleParams = {
