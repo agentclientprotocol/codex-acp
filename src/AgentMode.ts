@@ -38,6 +38,7 @@ export type ModeConfig = {
     modeRequirements?: ModeRequirements | null,
 };
 
+/** An ACP mode: approval settings plus the Codex access it applies. See docs/permissions.md. */
 export class AgentMode {
     private constructor(
         readonly id: string,
