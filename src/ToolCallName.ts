@@ -1,4 +1,7 @@
-import type {CommandExecutionSource} from "./app-server/v2";
+import type {CommandExecutionApprovalKind, CommandExecutionSource} from "./app-server/v2";
+
+const EXEC_COMMAND = "exec_command";
+const WRITE_STDIN = "write_stdin";
 
 /** Matches Codex's flattened ToolName at boundaries that require a single string. */
 export function functionToolName(name: string, namespace?: string | null): string {
@@ -11,8 +14,13 @@ export function commandToolName(source: CommandExecutionSource): string {
         case "unifiedExecStartup":
         case "agent":
         case "userShell":
-            return "exec_command";
+            return EXEC_COMMAND;
         case "unifiedExecInteraction":
-            return "write_stdin";
+            return WRITE_STDIN;
     }
+}
+
+/** Name of a command approval without an existing tool call name. */
+export function commandApprovalToolName(kind: CommandExecutionApprovalKind): string {
+    return kind === "writeStdin" ? WRITE_STDIN : EXEC_COMMAND;
 }

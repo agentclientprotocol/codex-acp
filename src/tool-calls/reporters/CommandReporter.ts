@@ -6,7 +6,7 @@ import type {
     ThreadItem,
 } from "../../app-server/v2";
 import {stripShellPrefix} from "../../CommandUtils";
-import {commandToolName} from "../../ToolCallName";
+import {commandApprovalToolName, commandToolName} from "../../ToolCallName";
 import {textContent} from "../AcpToolCallRenderer";
 import type {PermissionToolFacts, ToolFacts} from "../ToolFacts";
 import {permissionProfileContent, permissionProfilePaths} from "./SandboxPermissionReporter";
@@ -134,7 +134,7 @@ export class CommandReporter {
         ];
         return {
             toolCallId: params.itemId,
-            name: name ?? (params.kind === "writeStdin" ? "write_stdin" : "exec_command"),
+            name: name ?? commandApprovalToolName(params.kind),
             ...(started ? {} : {kind: "execute" as const, status: "pending" as const}),
             title: network
                 ? `${network.protocol} network access to ${network.host}`
@@ -150,6 +150,11 @@ export class CommandReporter {
                 locations,
             },
         };
+    }
+
+    /** Closes a stdin approval that has its own tool call ID. */
+    static stdinApprovalFinished(toolCallId: string, allowed: boolean): ToolFacts {
+        return {toolCallId, report: "update", status: allowed ? "completed" : "failed"};
     }
 
     /** The reports of a command from the thread history. */

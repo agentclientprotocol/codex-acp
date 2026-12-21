@@ -302,6 +302,31 @@ describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
         accept();
     });
 
+    it.skipIf(version === 1)("tracks stdin approval against the child's running command", async () => {
+        await connect({onRequestPermission: request => ({outcome: {outcome: "selected", optionId: request.options[0]!.optionId}})});
+        h.emit(itemStarted(activityItem()));
+        h.emit(onWorker(turnStarted("child-turn")));
+        h.emit(onWorker(itemStarted(commandExecutionItem("child-command"), "child-turn")));
+        await flush(h);
+
+        const response = await h.triggerApproval("item/commandExecution/requestApproval", {
+            kind: "writeStdin", threadId: worker, turnId: "child-turn", itemId: "child-command",
+            approvalId: "child-stdin-approval", availableDecisions: ["accept", "decline"],
+        });
+        await flush(h);
+
+        expect(response).toEqual({decision: "accept"});
+        const blocked = h.transcript.findIndex(entry => "sessionUpdate" in entry
+            && entry.sessionUpdate.sessionUpdate === "state_update" && entry.sessionUpdate.state === "requires_action");
+        const requested = h.transcript.findIndex(entry => "permissionRequest" in entry && entry.permissionRequest.sessionId === childId);
+        expect(blocked).toBeGreaterThanOrEqual(0);
+        expect(requested).toBeGreaterThan(blocked);
+        expect(childUpdates()).toContainEqual({sessionId: childId,
+            update: expect.objectContaining({sessionUpdate: "state_update", state: "requires_action"})});
+        expect(childUpdates()).toContainEqual({sessionId: childId,
+            update: {sessionUpdate: "tool_call_update", toolCallId: "child-stdin-approval", status: "completed"}});
+    });
+
     it("retains blocked work when a new child turn requests approval during parent replay", async () => {
         let answer!: () => void;
         await connect({onRequestPermission: request => new Promise(resolve => {

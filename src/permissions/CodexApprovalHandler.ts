@@ -1,6 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import type {ApprovalHandler} from "../CodexAppServerClient";
 import type {
+    CommandExecutionApprovalDecision,
     CommandExecutionRequestApprovalParams,
     CommandExecutionRequestApprovalResponse,
     FileChangeRequestApprovalParams,
@@ -54,6 +55,8 @@ export class CodexApprovalHandler implements ApprovalHandler {
 
         // Codex uses the parent command's itemId and a distinct approvalId for a stdin write.
         const itemId = params.kind === "writeStdin" ? params.approvalId ?? params.itemId : params.itemId;
+        const standalone = itemId !== params.itemId;
+        let selection: DecisionOption<CommandExecutionApprovalDecision> | undefined;
         try {
             const response = await this.requestPermission({
                 sessionId: params.threadId,
@@ -68,12 +71,24 @@ export class CodexApprovalHandler implements ApprovalHandler {
                     params.networkApprovalContext ? CODEX_NETWORK_PERMISSION_TITLE : CODEX_COMMAND_PERMISSION_TITLE,
                     params.reason,
                 ),
-            }, itemId !== params.itemId ? params.itemId : undefined);
-            return {decision: this.selectedDecision(response, decisions) ?? "cancel"};
+            }, standalone ? params.itemId : undefined);
+            selection = this.selectedOption(response, decisions);
         } catch (error) {
             logger.error("Error requesting command execution permission", error);
-            return {decision: "cancel"};
         }
+        if (standalone) {
+            const kind = selection?.option.kind;
+            const allowed = kind === "allow_once" || kind === "allow_always";
+            try {
+                await this.connection.notify(acp.methods.client.session.update, {
+                    sessionId: params.threadId,
+                    update: this.renderer.render(CommandReporter.stdinApprovalFinished(itemId, allowed)),
+                });
+            } catch (error) {
+                logger.error("Failed to finalize standalone stdin approval tool call", error);
+            }
+        }
+        return {decision: selection?.decision ?? "cancel"};
     }
 
     async handleFileChange(params: FileChangeRequestApprovalParams): Promise<FileChangeRequestApprovalResponse> {
@@ -92,7 +107,7 @@ export class CodexApprovalHandler implements ApprovalHandler {
                     params.reason,
                 ),
             });
-            return {decision: this.selectedDecision(response, decisions) ?? "cancel"};
+            return {decision: this.selectedOption(response, decisions)?.decision ?? "cancel"};
         } catch (error) {
             logger.error("Error requesting file change permission", error);
             return {decision: "cancel"};
@@ -143,12 +158,12 @@ export class CodexApprovalHandler implements ApprovalHandler {
         ), blockedItemId ?? request.toolCall.toolCallId);
     }
 
-    private selectedDecision<T>(response: acp.RequestPermissionResponse, decisions: DecisionOption<T>[]): T | undefined {
+    private selectedOption<T>(response: acp.RequestPermissionResponse, decisions: DecisionOption<T>[]): DecisionOption<T> | undefined {
         // A v2 client may answer with a custom outcome instead of "cancelled"; only "selected"
         // carries an `optionId` (ACP-ENUM-203).
         if (response.outcome.outcome !== "selected") return undefined;
         const optionId = response.outcome.optionId;
-        return decisions.find(({option}) => option.optionId === optionId)?.decision;
+        return decisions.find(({option}) => option.optionId === optionId);
     }
 
     private permissionsResponse(

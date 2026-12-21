@@ -151,6 +151,30 @@ describe("Approval Events", () => {
                 rawInput: {command, cwd: "/workspace"},
                 ...(overrides.approvalId ? {kind: "execute", status: "pending"} : {}),
             });
+            const updates = fixture.getAcpConnectionEvents([]).flatMap(event => {
+                const update = event.args[0]?.update;
+                return update?.sessionUpdate === "tool_call_update" ? [update] : [];
+            });
+            expect(updates).toEqual(overrides.approvalId ? [{
+                sessionUpdate: "tool_call_update", toolCallId: overrides.approvalId, status: "completed",
+            }] : []);
+            await finish(prompt);
+        });
+
+        it.each([
+            ["decline", {outcome: "selected", optionId: ApprovalOptionId.Decline}],
+            ["cancel", {outcome: "cancelled"}],
+        ] as const)("closes a standalone stdin approval on %s", async (decision, outcome) => {
+            const prompt = setupSessionWithPendingPrompt();
+            fixture.setPermissionResponse({outcome});
+
+            const response = await fixture.sendServerRequest("item/commandExecution/requestApproval",
+                commandParams(["accept", "decline", "cancel"], {kind: "writeStdin", approvalId: "stdin-approval"}));
+
+            expect(response).toEqual({decision});
+            expect(fixture.getAcpConnectionEvents([]).map(event => event.args[0]?.update)).toContainEqual({
+                sessionUpdate: "tool_call_update", toolCallId: "stdin-approval", status: "failed",
+            });
             await finish(prompt);
         });
 

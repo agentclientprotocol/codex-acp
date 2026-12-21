@@ -130,11 +130,16 @@ describe('session/request_permission over ACP v2', () => {
         await finishTurn();
     });
 
-    it('waits on the running command while presenting stdin approval under its own ID', async () => {
+    it.each([
+        {background: false, clientError: false},
+        {background: true, clientError: false},
+        {background: false, clientError: true},
+    ])('settles stdin approval independently (background: $background, client error: $clientError)', async ({background, clientError}) => {
         const requests: acpV2.RequestPermissionRequest[] = [];
         const client = await connectSession(2, {
             onRequestPermission: async request => {
                 requests.push(request);
+                if (clientError) throw new Error("Client could not show the approval");
                 return {outcome: {outcome: "selected", optionId: "allow_once"}};
             },
         });
@@ -143,6 +148,14 @@ describe('session/request_permission over ACP v2', () => {
         const command = commandExecutionItem("cmd-item-1");
         client.emit(itemStarted(command));
         await settle();
+        if (background) {
+            const terminal = {itemId: command.id, processId: "42", command: command.command, cwd};
+            client.setCodexResponse("thread/backgroundTerminals/list", async () => ({data: [terminal], nextCursor: null}));
+            client.emit(tokenUsageUpdated());
+            await vi.waitFor(() => expect(client.transcript).toContainEqual({sessionUpdate: {
+                sessionUpdate: "state_update", state: "running", background: [{type: "terminal", terminalId: command.id}],
+            }}));
+        }
         const start = client.transcript.length;
 
         const response = await client.triggerApproval(CommandExecutionApprovalRequest.method, commandApprovalParams({
@@ -150,15 +163,26 @@ describe('session/request_permission over ACP v2', () => {
             approvalId: "stdin-approval",
         }));
 
-        expect(response).toEqual({decision: "accept"});
+        expect(response).toEqual({decision: clientError ? "cancel" : "accept"});
         expect(requests).toEqual([expect.objectContaining({
             subject: {type: "tool_call", toolCall: expect.objectContaining({
                 toolCallId: "stdin-approval", name: "write_stdin", status: "pending",
             })},
         })]);
-        expect(stateUpdates(client.transcript.slice(start))).toEqual([{state: "requires_action"}]);
+        const approvalUpdate = {sessionUpdate: "tool_call_update", toolCallId: "stdin-approval",
+            status: clientError ? "failed" : "completed"};
+        await vi.waitFor(() => expect(client.transcript).toContainEqual({sessionUpdate: approvalUpdate}));
+        expect(client.transcript).toContainEqual({sessionUpdate: expect.objectContaining({
+            sessionUpdate: "tool_call_update", toolCallId: command.id, name: "exec_command",
+        })});
+        const transcript = client.transcript.slice(start);
+        expect(stateUpdates(transcript)).toEqual(background ? [] : [{state: "requires_action"}, {state: "running"}]);
+        expect(transcript).not.toContainEqual({sessionUpdate: expect.objectContaining({toolCallId: command.id})});
 
         client.emit(itemCompleted(commandExecutionItem(command.id, "completed")));
+        await vi.waitFor(() => expect(client.transcript).toContainEqual({sessionUpdate: expect.objectContaining({
+            sessionUpdate: "tool_call_update", toolCallId: command.id, status: "completed",
+        })}));
         await finishTurn();
     });
 
