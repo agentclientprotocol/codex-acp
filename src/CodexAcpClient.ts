@@ -1681,11 +1681,14 @@ export class CodexAcpClient {
     ): Promise<TurnCompletedNotification | null> {
         const input = buildPromptItems(request.prompt);
         const effort = modelId.effort as ReasoningEffort | null; //TODO remove unsafe conversion
+        // Codex treats configured writable roots as workspace roots, and a managed profile allowlist rejects
+        // writable roots outside them. See docs/permissions.md.
+        const writableRoots = agentMode?.sandboxPolicy?.type === "workspaceWrite" ? agentMode.sandboxPolicy.writableRoots : [];
         return await this.runPromptTurn({
             threadId: request.sessionId,
             input: input,
             // A live resume can keep old roots. Send the current set separately from persistent write grants.
-            runtimeWorkspaceRoots: [cwd, ...additionalDirectories],
+            runtimeWorkspaceRoots: [...new Set([cwd, ...additionalDirectories, ...writableRoots])],
             ...(agentMode && {approvalPolicy: agentMode.approvalPolicy, approvalsReviewer: agentMode.approvalsReviewer}),
             ...(agentMode?.sandboxPolicy && {sandboxPolicy: agentMode.sandboxPolicy}),
             ...(agentMode?.permissionProfileId && {permissions: agentMode.permissionProfileId}),

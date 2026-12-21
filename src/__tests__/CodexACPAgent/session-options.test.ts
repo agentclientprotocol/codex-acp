@@ -197,11 +197,13 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
             exclude_slash_tmp: true, exclude_tmpdir_env_var: true,
         });
         await selectMode(version === 1 ? "workspace-write" : "agent");
+        const writableRoots = [resolve(cwd, "../cache"), join(homedir(), "build")];
         expect(await prompt(sessionId)).toMatchObject({
             approvalsReviewer: version === 1 ? "user" : "auto_review",
-            runtimeWorkspaceRoots: [cwd, "/extra"],
+            // Managed profile allowlists reject writable roots that are not workspace roots.
+            runtimeWorkspaceRoots: [cwd, "/extra", ...writableRoots],
             sandboxPolicy: {
-                type: "workspaceWrite", writableRoots: [resolve(cwd, "../cache"), join(homedir(), "build")], networkAccess: true,
+                type: "workspaceWrite", writableRoots, networkAccess: true,
                 excludeSlashTmp: true, excludeTmpdirEnvVar: true,
             },
         });

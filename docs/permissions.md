@@ -1,0 +1,99 @@
+# Permissions
+
+How codex-acp (the adapter) turns an ACP mode into the access settings Codex enforces.
+
+## Terms
+
+**Mode** is the ACP choice the client shows: approvals (when Codex asks the user) plus access (which files Codex can write and whether it can use the network). Codex has no such concept. The adapter converts the mode on every turn.
+
+Codex accepts access in three forms:
+
+| Form | Example | Codex uses it in |
+|---|---|---|
+| Sandbox mode | `"workspace-write"` | `config.toml` `sandbox_mode`, `thread/start` and `thread/fork` `sandbox`, `requirements.toml` `allowed_sandbox_modes` |
+| Sandbox policy | `{type: "workspaceWrite", writableRoots: [...], networkAccess: false, ...}` | `turn/start` `sandboxPolicy` |
+| Permission profile | `":workspace"`, `"my-profile"` | `config.toml` `default_permissions`, `turn/start` and `thread/fork` `permissions`, `requirements.toml` `allowed_permission_profiles` |
+
+The three sandbox modes `read-only`, `workspace-write` and `danger-full-access` match the sandbox policy types `readOnly`, `workspaceWrite` and `dangerFullAccess`, and the built-in profiles `:read-only`, `:workspace` and `:danger-full-access`.
+
+- A sandbox mode names only the level. Codex takes the details from `[sandbox_workspace_write]` in the configuration.
+- A sandbox policy carries the level and all details. On `turn/start` it replaces the configured details instead of merging with them.
+- A permission profile is a named access setup. Custom profiles are defined in `[permissions.<name>]` and can describe access no sandbox mode can, so they have no sandbox mode.
+
+**Workspace roots** are the turn's project folders: `cwd` plus `runtimeWorkspaceRoots`. Workspace-write access can write there. **Writable roots** (`writableRoots`, `writable_roots`) are write grants on top of the workspace.
+
+### Codex configuration
+
+A user configures access with one of two systems. Codex's documentation says not to combine them.
+
+- Legacy: `sandbox_mode` plus the `[sandbox_workspace_write]` table (`writable_roots`, `network_access`, `exclude_slash_tmp`, `exclude_tmpdir_env_var`).
+- Profiles: `default_permissions` plus `[permissions.<name>]` tables.
+
+When no profile is selected, Codex applies `:workspace` with the `[sandbox_workspace_write]` settings and adds `writable_roots` to the workspace roots. A profile selected by name, including `:workspace`, ignores `[sandbox_workspace_write]`.
+
+## Modes
+
+| Mode ID | Approvals | Reviewer | Access on `turn/start` |
+|---|---|---|---|
+| `read-only` | `on-request` | `user` | sandbox policy `readOnly` |
+| `workspace-write` | `on-request` | `user` | sandbox policy `workspaceWrite` |
+| `agent` (Auto review) | `on-request` | `auto_review` | sandbox policy `workspaceWrite` |
+| `agent-full-access` | `never` | `user` | sandbox policy `dangerFullAccess` |
+| `permission-profile:<profile-id>` | from configuration | from configuration | `permissions: "<profile-id>"` |
+
+### Permission profile modes
+
+Session setup reads every page of `permissionProfile/list` for the session's `cwd`. Only allowed, user-defined profiles are offered. Built-in IDs starting with `:` and disallowed profiles are omitted.
+
+A profile mode's name is the profile ID. Its description comes from Codex, falling back to `Use the <profile-id> Codex permission profile.` when absent.
+
+## Selection over ACP
+
+ACP v1 setup responses include all modes in `modes.availableModes` and the `mode` select config option. Clients select a mode through `session/set_mode` with `modeId`, or `session/set_config_option` with `configId: "mode"`.
+
+ACP v2 exposes the same modes through the `mode` config option. Select one with `session/set_config_option`, using `configId: "mode"` and `type: "id"`. The response includes the updated config options. ACP v2 has no `session/set_mode` method.
+
+When custom profiles exist, the config option groups entries under **Sandbox Modes** and **Permission Profiles**. Otherwise it keeps a flat list. Selecting an unavailable mode returns invalid params.
+
+## Initial and restored modes
+
+New sessions keep the sandbox, approval policy and reviewer Codex resolves for the workspace. With no permission settings, the adapter requests Auto review (`agent`) when managed requirements allow it.
+
+For both new and restored sessions, the picker shows the active custom profile or the corresponding built-in mode. A read-only sandbox stays `read-only`. Workspace access with a human reviewer is `workspace-write`, while automatic review is `agent`. Full access is `agent-full-access`. If no available mode represents the resolved permissions, setup fails with `-32600`.
+
+`INITIAL_AGENT_MODE` overrides the active profile when set to an available mode ID. Clients can explicitly select a different available mode in the setup request's `configOptions` or after opening the session.
+
+## Managed requirements
+
+Admins restrict access in `requirements.toml`, MDM or the ChatGPT workspace. Session setup and `session/options` read them through `configRequirements/read`.
+
+Codex rejects every turn whose approval policy, approvals reviewer or sandbox mode the requirements do not allow. So the adapter omits the built-in and custom modes that use a disallowed value of `allowedApprovalPolicies`, `allowedApprovalsReviewers` or `allowedSandboxModes`. For example, `allowed_approvals_reviewers = ["user"]` removes `agent` (Auto review), and sessions start in `workspace-write`. Selecting an omitted mode returns invalid params. Every mode stays offered when Codex reports no requirements, when the request fails, or when the requirements allow none of the modes.
+
+`allowed_permission_profiles` lists the allowed profiles. Codex also applies it to a sandbox policy by treating the policy as a built-in profile:
+
+| Sandbox policy | Treated as | Rejected when |
+|---|---|---|
+| `readOnly` without network | `:read-only` | the profile is not allowed |
+| `workspaceWrite` without network | `:workspace` | the profile is not allowed, or a writable root is not a workspace root |
+| `dangerFullAccess` | `:danger-full-access` | the profile is not allowed |
+| `readOnly` or `workspaceWrite` with network access | none | always |
+
+After the check, Codex drops the writable roots, and the workspace roots grant the write access. Built-in modes are not filtered by `allowed_permission_profiles`. Codex rejects their turns when the matching built-in profile is not allowed.
+
+## Applying permissions
+
+Session setup passes `additionalDirectories` alongside `cwd` as `runtimeWorkspaceRoots`, so Codex applies the thread's permissions to the extra directories.
+
+Until a mode is explicitly selected, prompts send no `sandboxPolicy`, `permissions` or approval settings. The thread keeps what Codex resolved from the configuration, including restrictions the picker cannot express.
+
+After a mode is selected, every prompt sends that mode's settings:
+
+- `workspace-write` and `agent` send a `workspaceWrite` sandbox policy. Since it replaces the configured details, the adapter fills it from `[sandbox_workspace_write]` in the Codex configuration and `CODEX_CONFIG`: `writable_roots`, `network_access`, `exclude_slash_tmp` and `exclude_tmpdir_env_var`. The `writable_roots` are also sent as `runtimeWorkspaceRoots`, as Codex does when it applies the configuration itself. Otherwise managed `allowed_permission_profiles` would reject the turn.
+- `read-only` and `agent-full-access` send their fixed sandbox policy.
+- A custom profile sends its ID as `permissions` without a `sandboxPolicy`. Custom modes take `approval_policy` and `approvals_reviewer` from the workspace configuration. Absent or null values default to `on-request` and `user`. The previous turn's approval overrides do not change these defaults.
+
+Every prompt sends `cwd` and the additional directories as `runtimeWorkspaceRoots`, so a live resume drops directories the client removed.
+
+On `session/fork`, the adapter sends `thread/fork` without access settings, so the fork inherits the source thread's permissions. The exception is a source session that is open in this adapter process and in which the client explicitly selected a mode. In that case `thread/fork` receives the selected mode's profile, approval policy and reviewer. For a configured workspace sandbox, the adapter sends `sandbox: "workspace-write"` because `:workspace` ignores `[sandbox_workspace_write]`. If Codex substitutes another profile, the adapter releases the fork and returns `-32600`.
+
+The profile and workspace-root fields belong to Codex's experimental schema, like `allowedApprovalsReviewers`. The adapter declares these extensions separately because `npm run generate-types` generates the stable schema.

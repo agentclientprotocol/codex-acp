@@ -49,7 +49,7 @@ export async function forkSession(
         cwd: request.cwd,
         runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],
         ...(sourceMode && {
-            // The :workspace profile ignores the workspace's sandbox_workspace_write settings.
+            // The :workspace profile ignores the workspace's sandbox_workspace_write settings. See docs/permissions.md.
             ...(sourceMode.sandboxMode === "workspace-write" && permissionProfileMetadata.workspaceWritePolicy
                 ? {sandbox: sourceMode.sandboxMode}
                 : {permissions: sourceMode.codexProfileId}),
