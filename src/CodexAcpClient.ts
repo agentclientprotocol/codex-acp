@@ -1320,13 +1320,13 @@ export class CodexAcpClient {
         // Codex starts goal turns itself, without the turn/start that normally carries the selected mode.
         let mode = AgentMode.selected(session);
         while (mode) {
-            const update = this.codexClient.threadSettingsUpdate({threadId, ...mode.permissionSettings});
-            session.pendingGoalStart = update;
+            const start = Symbol("goalStart");
+            session.pendingGoalStart = start;
             try {
-                await update;
-                if (options.signal?.aborted || session.pendingGoalStart !== update) return null;
+                await this.codexClient.threadSettingsUpdate({threadId, ...mode.permissionSettings});
+                if (options.signal?.aborted || session.pendingGoalStart !== start) return null;
             } finally {
-                if (session.pendingGoalStart === update) delete session.pendingGoalStart;
+                if (session.pendingGoalStart === start) delete session.pendingGoalStart;
             }
             if (mode === session.agentMode) break;
             mode = AgentMode.selected(session);

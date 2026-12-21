@@ -386,7 +386,7 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
     currentGoal?: ThreadGoalSnapshot | null;
     goalRevision: number;
     /** A later goal action can supersede a start while Codex applies permissions. */
-    pendingGoalStart?: Promise<void>;
+    pendingGoalStart?: symbol;
     sessionTitle: string | null;
     sessionTitleSource: "unset" | "fallback" | "explicit" | "unknown";
     sessionFailure?: SessionFailure;
