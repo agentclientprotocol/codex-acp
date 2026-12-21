@@ -36,6 +36,7 @@ import type {
     WarningNotification
 } from "./app-server/v2";
 import {toTokenCount} from "./TokenCount";
+import {resolveServiceTier} from "./FastModeConfig";
 import { stripShellPrefix } from "./CommandUtils";
 import {AcpToolCallRenderer} from "./tool-calls/AcpToolCallRenderer";
 import {commandUsesTerminal} from "./tool-calls/reporters/CommandReporter";
@@ -1397,7 +1398,8 @@ export class CodexEventHandler {
     }
 
     private createUsageUpdate(params: ThreadTokenUsageUpdatedNotification): UpdateSessionEvent | null {
-        if (params.threadId === this.sessionState.sessionId) {
+        const isSessionThread = params.threadId === this.sessionState.sessionId;
+        if (isSessionThread) {
             this.handleTokenUsageUpdated(params);
         } else if (!this.subagents.isNativeSubagentThread(params.threadId)) {
             return null;
@@ -1406,10 +1408,17 @@ export class CodexEventHandler {
         const {last, modelContextWindow} = params.tokenUsage;
         // TODO: Once ACP v2 is stable, send its usage fields independently. Current clients expect both counts.
         if (last.totalTokens == null || modelContextWindow == null || modelContextWindow <= 0) return null;
+
+        const {totalTokenUsage, lastTokenUsage, costTracker, currentModelId, speedTier, currentModelSpeedTiers} = this.sessionState;
+        const cost = isSessionThread && totalTokenUsage !== null && lastTokenUsage !== null
+            ? costTracker.update(totalTokenUsage, lastTokenUsage, currentModelId, resolveServiceTier(speedTier, currentModelSpeedTiers))
+            : null;
+
         return {
             sessionUpdate: "usage_update",
             used: last.totalTokens,
             size: modelContextWindow,
+            ...(cost === null ? {} : {cost}),
         };
     }
 

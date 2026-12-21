@@ -22,6 +22,6 @@ For compatibility with older clients, the adapter includes the current `status` 
 
 Codex's app-server compaction items expose lifecycle identity without a user-displayable summary. The adapter therefore omits `summary` and does not emit `compaction_summary_chunk`. It does not extract internal replacement history or encrypted compaction data. Context utilization continues to arrive separately through `usage_update`.
 
-On both ACP versions, each `usage_update` carries a numeric `used` from Codex's most recent model request and a positive `size` from its reported context window. If either count is unavailable, the adapter waits for a complete measurement. Codex supplies no cumulative cost, so the adapter omits `cost`.
+On both ACP versions, each `usage_update` carries a numeric `used` from Codex's most recent model request and a positive `size` from its reported context window. If either count is unavailable, the adapter waits for a complete measurement. For eligible OpenAI sessions, the adapter can also report an estimated cumulative `cost` in USD from token usage and published rates. If the required rates are unavailable, including for Ultrafast, the adapter omits `cost`.
 
 When a v1 client omits `session.compaction` or sets it to `null`, the adapter preserves its synthetic tool-call and text-message fallback. The synthetic tool call carries the AIR `contextCompaction` key, see [AIR extensions](air-extensions.md#context-compaction).
