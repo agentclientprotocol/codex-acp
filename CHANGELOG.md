@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.16.2](https://github.com/agentclientprotocol/codex-acp/compare/v2.16.1...v2.16.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* apply the selected permission mode to new and resumed goals ([#920](https://github.com/agentclientprotocol/codex-acp/issues/920)) ([46928f4](https://github.com/agentclientprotocol/codex-acp/commit/46928f477714a96ad56c4825f5010d50f0a5cc77))
+* keep configured writable roots under managed permission allowlists ([#918](https://github.com/agentclientprotocol/codex-acp/issues/918)) ([cf510f7](https://github.com/agentclientprotocol/codex-acp/commit/cf510f78f72b050bb3e2de3ce5d25d347d89d66c))
+* stop foreground commands when cancelling a turn ([#921](https://github.com/agentclientprotocol/codex-acp/issues/921)) ([84cb5d1](https://github.com/agentclientprotocol/codex-acp/commit/84cb5d1dc2efe263efe5ba2421ca82ee9ebbcc55))
+* update codex to 0.179.0 ([#913](https://github.com/agentclientprotocol/codex-acp/issues/913)) ([4acceb4](https://github.com/agentclientprotocol/codex-acp/commit/4acceb465c59b8352b626c4aed3b25fbe0db8950))
+
 ## [2.16.1](https://github.com/agentclientprotocol/codex-acp/compare/v2.16.0...v2.16.1) (2026-12-16)
 
 
