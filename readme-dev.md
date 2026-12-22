@@ -1,5 +1,5 @@
 This package uses the bundled `@openai/codex` dependency by default.
-Set `CODEX_PATH` to run a different Codex binary; versions other than the one specified in `package.json` may not be compatible.
+Set `CODEX_PATH` to run a different Codex binary, `minimumCodexVersion` in `package.json` or newer. CI runs the integration tests with the bundled Codex and with that minimum.
 
 ### Runtime environment
 

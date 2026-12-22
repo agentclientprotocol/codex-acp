@@ -48,7 +48,7 @@ npm install -g @agentclientprotocol/codex-acp
 codex-acp --version
 ```
 
-The npm package includes a compatible `@openai/codex` dependency. Set `CODEX_PATH` only when you want the adapter to run a different Codex binary:
+The npm package includes a compatible `@openai/codex` dependency. Set `CODEX_PATH` only when you want the adapter to run a different Codex binary. It must be at least the `minimumCodexVersion` in the adapter's [`package.json`](package.json).
 
 ```bash
 CODEX_PATH=/path/to/codex npx -y @agentclientprotocol/codex-acp
@@ -63,6 +63,16 @@ replace queued previews. See
 ```bash
 npx -y @agentclientprotocol/codex-acp@preview
 ```
+
+### Reuse an installed Codex with npm
+
+If you already have a compatible Codex, you can skip the adapter's Codex download. Run this in a dedicated directory:
+
+```bash
+npm install --omit=optional @agentclientprotocol/codex-acp
+```
+
+Run `node_modules/.bin/codex-acp` with `CODEX_PATH` set to the path of your Codex executable. Leave the executable where it is installed, because Codex finds its bundled tools relative to it. To switch back to the adapter's copy, run `npm install --include=optional` there and unset `CODEX_PATH`.
 
 ## Authentication
 
