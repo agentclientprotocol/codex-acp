@@ -6,10 +6,9 @@ import type {SessionConfig} from "./CodexAcpClient";
 import type {CodexAppServerClient} from "./CodexAppServerClient";
 import type {ModeKind} from "./app-server/ModeKind";
 import type {Model} from "./app-server/v2";
-import type {SessionMetadata} from "./SessionMetadata";
+import {sessionHistoryMetadata, type SessionMetadata} from "./SessionMetadata";
 import type {AcpMcpServer, WithAcpMcpServers} from "./McpServerConfig";
 import type {SessionInstructions} from "./ClientSystemPrompt";
-import {isRewindableThread} from "./SessionRewind";
 
 export type SessionForkDependencies = {
     codexClient: CodexAppServerClient;
@@ -48,7 +47,7 @@ export async function forkSession(
         config,
         cwd: request.cwd,
         runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],
-        ...(sourceMode && {
+        ...(sourceMode?.codexProfileId && {
             // The :workspace profile ignores the workspace's sandbox_workspace_write settings. See docs/permissions.md.
             ...(sourceMode.sandboxMode === "workspace-write" && permissionProfileMetadata.workspaceWritePolicy
                 ? {sandbox: sourceMode.sandboxMode}
@@ -68,10 +67,13 @@ export async function forkSession(
     // A fork that fails from here on has no session, so it gives the subscription back.
     let models: Model[];
     try {
-        // Codex can replace a disallowed profile with the destination workspace's default.
         const resolved = response.activePermissionProfile?.id;
-        if (sourceMode && (resolved ? resolved !== sourceMode.codexProfileId
+        if (sourceMode === AgentMode.ExternalSandbox) {
+            // thread/fork accepts a profile or sandbox mode. External isolation is only available as a policy.
+            await dependencies.codexClient.threadSettingsUpdate({threadId: response.thread.id, ...sourceMode.permissionSettings});
+        } else if (sourceMode && (resolved ? resolved !== sourceMode.codexProfileId
             : sourceMode === AgentMode.ReadOnly && response.sandbox?.type !== "readOnly")) {
+            // Codex can replace a disallowed profile with the destination workspace's default.
             throw RequestError.invalidRequest(undefined, "Codex could not keep the source session's permissions on the fork.");
         }
         models = await dependencies.fetchAvailableModels();
@@ -89,8 +91,7 @@ export async function forkSession(
         additionalDirectories,
         skippedMcpServers,
         ...AgentMode.threadPermissions(response),
-        rewindable: isRewindableThread(response.thread),
-        rolloutPath: response.thread.path,
+        ...sessionHistoryMetadata(response.thread),
         ...permissionProfileMetadata,
         ...(instructions ? {instructions} : {}),
     };

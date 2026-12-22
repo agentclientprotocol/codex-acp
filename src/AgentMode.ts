@@ -1,6 +1,7 @@
 import type {
     ApprovalsReviewer,
     AskForApproval,
+    ConfigRequirements,
     PermissionProfileSummary,
     SandboxMode,
     SandboxPolicy,
@@ -14,6 +15,9 @@ export const MODE_CONFIG_ID = "mode";
 const PERMISSION_PROFILE_MODE_PREFIX = "permission-profile:";
 
 type AgentModeKind = "plan" | "auto_review" | "standard" | "full_access";
+
+// Codex supports external isolation as a policy and a requirement, but not a thread/start sandbox selector.
+type SandboxModeRequirement = SandboxMode | "external-sandbox";
 
 /** Codex can resolve permissions more restrictive than the corresponding ACP preset. */
 export type RestoredPermissions = {
@@ -32,7 +36,8 @@ export type AgentModeSelection = {
 export type ModeRequirements = {
     allowedApprovalPolicies?: AskForApproval[] | null,
     allowedApprovalsReviewers?: ApprovalsReviewer[] | null,
-    allowedSandboxModes?: SandboxMode[] | null,
+    allowedSandboxModes?: SandboxModeRequirement[] | null,
+    allowedPermissionProfiles?: ConfigRequirements["allowedPermissionProfiles"],
 };
 
 export type ModeConfig = {
@@ -54,7 +59,7 @@ export class AgentMode {
         readonly approvalPolicy: AskForApproval,
         readonly approvalsReviewer: ApprovalsReviewer,
         readonly sandboxPolicy: SandboxPolicy | null,
-        readonly sandboxMode: SandboxMode | null,
+        readonly sandboxMode: SandboxModeRequirement | null,
         readonly permissionProfileId: string | null = null,
     ) {}
 
@@ -108,9 +113,21 @@ export class AgentMode {
         "danger-full-access",
     );
 
+    static readonly ExternalSandbox = new AgentMode(
+        "external-sandbox",
+        "Host sandbox",
+        "Ask before untrusted commands and file changes in the host's sandbox.",
+        "standard",
+        "untrusted",
+        "user",
+        {type: "externalSandbox", networkAccess: "restricted"},
+        "external-sandbox",
+    );
+
     static DEFAULT_AGENT_MODE = AgentMode.Agent;
 
-    get codexProfileId(): string {
+    get codexProfileId(): string | null {
+        if (this === AgentMode.ExternalSandbox) return null;
         return this.permissionProfileId ?? (this.sandboxMode === "workspace-write" ? ":workspace" : `:${this.sandboxMode}`);
     }
 
@@ -188,6 +205,7 @@ export class AgentMode {
 
     /** Whether Codex accepts this mode's settings under the managed requirements. */
     isAllowedBy(requirements: ModeRequirements): boolean {
+        if (this === AgentMode.ExternalSandbox && requirements.allowedPermissionProfiles != null) return false;
         const allows = <T>(allowed: T[] | null | undefined, value: T | null) =>
             allowed == null || value === null || allowed.includes(value);
         return allows(requirements.allowedApprovalPolicies, this.approvalPolicy)
@@ -228,11 +246,13 @@ export class AgentMode {
             AgentMode.AgentFullAccess,
             ...profileModes,
         ];
-        if (!modeRequirements) return modes;
-        // Codex rejects every turn of a mode the requirements forbid, so such modes are not offered.
-        // If none is allowed, keep them all: the client still needs a mode to show.
-        const allowed = modes.filter(mode => mode.isAllowedBy(modeRequirements));
-        return allowed.length > 0 ? allowed : modes;
+        // The client still needs a default if no ordinary mode is allowed. Never use host isolation as that fallback.
+        const allowed = modeRequirements ? modes.filter(mode => mode.isAllowedBy(modeRequirements)) : modes;
+        const available = allowed.length > 0 ? allowed : modes;
+        if (process.env["CODEX_ACP_EXTERNAL_SANDBOX"] === "true" && AgentMode.ExternalSandbox.isAllowedBy(modeRequirements ?? {})) {
+            available.push(AgentMode.ExternalSandbox);
+        }
+        return available;
     }
 
     static find(modeId: string, availableModes: AgentMode[]): AgentMode | null {

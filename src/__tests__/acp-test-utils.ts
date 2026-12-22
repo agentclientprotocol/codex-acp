@@ -449,6 +449,7 @@ export function createTestSessionState(overrides?: Partial<SessionState>): Sessi
         hasTurn: false,
         lastEndedTurnId: null,
         endCursorEntity: null,
+        ephemeral: false,
         rewindable: false,
         rolloutPath: null,
         rewinding: false,
