@@ -17,7 +17,7 @@
       }
     ],
     "rawInput": {
-      "command": "npm test",
+      "command": "/bin/zsh -lc 'npm test'",
       "cwd": "/workspace"
     },
     "sessionUpdate": "tool_call_update"

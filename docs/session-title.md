@@ -1,6 +1,6 @@
 # Client-set session titles
 
-The adapter supports the unstable ACP `session/set_title` method on v1 and v2.
+The adapter supports the standard ACP `session/set_title` method on v1 and v2.
 It advertises `agentCapabilities.sessionCapabilities.title: {}` on v1 and
 `capabilities.session.title: {}` on v2. No Client capability or AIR extension
 is required.

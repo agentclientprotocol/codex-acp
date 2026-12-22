@@ -1,4 +1,6 @@
 import {afterEach, describe, expect, it, vi} from "vitest";
+import {methods as v1} from "@agentclientprotocol/sdk";
+import {methods as v2} from "@agentclientprotocol/sdk/experimental/v2";
 import {connectSession, createThread, sessionId} from "./v2-prompt-harness";
 import {MAX_SESSION_TITLE_LENGTH} from "../../SessionTitle";
 
@@ -19,7 +21,8 @@ describe.each([1, 2] as const)("ACP v%s session/set_title", version => {
         });
         const requested = `  New\n title ${"x".repeat(300)}`;
         let replied = false;
-        const pending = h.request("session/set_title", {sessionId: target, title: requested, _meta: null})
+        const method = (version === 1 ? v1 : v2).agent.session.setTitle;
+        const pending = h.request(method, {sessionId: target, title: requested, _meta: null})
             .then(result => { replied = true; return result; });
         await vi.waitFor(() => expect(writes).toHaveLength(1));
         expect(replied).toBe(false);
@@ -38,6 +41,20 @@ describe.each([1, 2] as const)("ACP v%s session/set_title", version => {
             }));
         } else {
             expect(h.scopedUpdates.some(entry => entry.sessionId === target)).toBe(false);
+        }
+        if (version === 2 && target === sessionId) {
+            const reply = h.wireMessages.findIndex(message => "result" in message
+                && (message.result as {title?: string} | null)?.title === response.title);
+            expect(reply).toBeGreaterThanOrEqual(0);
+            expect(h.wireMessages.slice(0, reply)).toContainEqual(expect.objectContaining({
+                method: "session/update", params: {sessionId, update: {sessionUpdate: "session_info_update", title: response.title}},
+            }));
+            for (const threadName of [response.title, "Renamed elsewhere"]) {
+                h.emit({method: "thread/name/updated", params: {threadId: target, threadName}});
+            }
+            await vi.waitFor(() => expect(h.scopedUpdates.filter(({update}) => update.sessionUpdate === "session_info_update")
+                .map(({update}) => (update as {title?: string}).title).filter(Boolean))
+                .toEqual([response.title, "Renamed elsewhere"]));
         }
     });
 

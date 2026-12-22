@@ -13,15 +13,9 @@
               "text_elements": []
             }
           ],
-          "approvalPolicy": "on-request",
-          "approvalsReviewer": "auto_review",
-          "sandboxPolicy": {
-            "type": "workspaceWrite",
-            "writableRoots": [],
-            "networkAccess": false,
-            "excludeTmpdirEnvVar": false,
-            "excludeSlashTmp": false
-          },
+          "runtimeWorkspaceRoots": [
+            "/workspace"
+          ],
           "summary": "auto",
           "effort": "medium",
           "model": "gpt-5",
@@ -65,6 +59,20 @@
       },
       {
         "sessionUpdate": {
+          "cursorId": "after:turn-1",
+          "capabilities": {
+            "fork": {}
+          },
+          "anchor": {
+            "messageId": "<messageId>",
+            "position": "after",
+            "type": "user_message"
+          },
+          "sessionUpdate": "cursor_update"
+        }
+      },
+      {
+        "sessionUpdate": {
           "error": {
             "code": -32603,
             "message": "Codex turn failed."
@@ -97,15 +105,9 @@
               "text_elements": []
             }
           ],
-          "approvalPolicy": "on-request",
-          "approvalsReviewer": "auto_review",
-          "sandboxPolicy": {
-            "type": "workspaceWrite",
-            "writableRoots": [],
-            "networkAccess": false,
-            "excludeTmpdirEnvVar": false,
-            "excludeSlashTmp": false
-          },
+          "runtimeWorkspaceRoots": [
+            "/workspace"
+          ],
           "summary": "auto",
           "effort": "medium",
           "model": "gpt-5",
@@ -160,6 +162,20 @@
       },
       {
         "codexNotification": "turn/completed"
+      },
+      {
+        "sessionUpdate": {
+          "cursorId": "after:turn-2",
+          "capabilities": {
+            "fork": {}
+          },
+          "anchor": {
+            "messageId": "<messageId>",
+            "position": "after",
+            "type": "user_message"
+          },
+          "sessionUpdate": "cursor_update"
+        }
       },
       {
         "sessionUpdate": {

@@ -7,61 +7,85 @@ import path from "node:path";
 import {Readable, Writable} from "node:stream";
 import {expect, it, vi} from "vitest";
 import {AgentMode} from "../../AgentMode";
-import {ApprovalOptionId} from "../../permissions/option-ids";
+import {ASYNC_TASK_STOP_METHOD} from "../../async-tasks/AsyncTaskExtension";
 import {removeDirectoryWithRetry, writeCodexHomeConfig} from "../acp-test-utils";
 import {
-    answerPermissions, connectAndLogin, describeIntegration, expectNoUnscriptedModelRequests, INTEGRATION_MODEL_ID,
-    openSession, sendPrompt, spawnAgent, stopAll,
+    connectAndLogin, describeIntegration, expectNoUnscriptedModelRequests, INTEGRATION_MODEL_ID,
+    openSession, processStatus, runningPid, sendPrompt, spawnAgent, stopAll,
 } from "./integration-fixture";
 import {execCommandResponse, startMockResponsesServer, textResponse} from "./mock-responses-server";
 
-function processStatus(pid: number): {running: boolean; state: string} {
-    try {
-        process.kill(pid, 0);
-        if (process.platform === "linux") {
-            const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-            const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0]!;
-            // kill(pid, 0) also succeeds for zombies, which have exited but are not reaped yet.
-            return {running: state !== "Z" && state !== "X", state};
-        }
-        return {running: true, state: "present"};
-    } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ESRCH" && code !== "ENOENT") throw error;
-        return {running: false, state: "gone"};
-    }
+function sleepCommand(name: string, yieldTimeMs: number) {
+    return execCommandResponse(name, {cmd: `echo $$ > ${name}.pid; exec sleep 120`, yield_time_ms: yieldTimeMs});
 }
 
-describeIntegration("integration: session close background cleanup", () => {
-    it("stops a real Codex background process before close responds, without AIR async tasks", async () => {
+// Cancelling before Codex reports the launch can stop the command during startup.
+const foregroundStarted = expect.objectContaining({toolCallId: "foreground", status: "in_progress"});
+
+describeIntegration("integration: session cancellation and close", () => {
+    it.each([
+        {method: acp.methods.agent.session.close},
+        {method: ASYNC_TASK_STOP_METHOD, meta: {jetbrains: {air: {version: 1, capabilities: ["asyncTasks"]}}}},
+    ])("stops the foreground command on cancel and the background command on $method", async ({method, meta}) => {
         const mock = await startMockResponsesServer();
         let agent: Awaited<ReturnType<typeof spawnAgent>> | undefined;
-        let pid: number | undefined;
+        const pids: number[] = [];
+        try {
+            agent = await spawnAgent(AgentMode.AgentFullAccess);
+            await connectAndLogin(agent, mock.baseUrl, meta);
+            const sessionId = await openSession(agent);
+            mock.enqueue(sleepCommand("background", 1_000), textResponse("Background process started"));
+            const response = await sendPrompt(agent, sessionId, "Start the background test process");
+            expect(response.stopReason).toBe("end_turn");
+            const pid = await runningPid(agent.workspaceDir, "background");
+            pids.push(pid);
+
+            mock.enqueue(sleepCommand("foreground", 30_000));
+            const pending = sendPrompt(agent, sessionId, "Keep working in the foreground");
+            const foreground = await runningPid(agent.workspaceDir, "foreground");
+            pids.push(foreground);
+            await vi.waitFor(() => expect(agent!.readSessionUpdates(sessionId)).toContainEqual(foregroundStarted));
+            await agent.connection.notify(acp.methods.agent.session.cancel, {sessionId});
+            expect((await pending).stopReason).toBe("cancelled");
+            expect(processStatus(foreground).running).toBe(false);
+            expect(processStatus(pid).running).toBe(true);
+
+            if (method === ASYNC_TASK_STOP_METHOD) {
+                const stop = await agent.connection.request(method, {sessionId, asyncTaskId: "background"});
+                expect(stop).toEqual({stopped: true});
+            } else {
+                await agent.connection.request(method, {sessionId});
+            }
+
+            expect(processStatus(pid).running).toBe(false);
+            expectNoUnscriptedModelRequests(mock);
+        } finally {
+            for (const pid of pids) if (processStatus(pid).running) process.kill(pid, "SIGTERM");
+            await stopAll(agent, mock);
+        }
+    });
+
+    it("releases a stdio MCP server on close and can immediately reopen the session", async () => {
+        const mock = await startMockResponsesServer();
+        let agent: Awaited<ReturnType<typeof spawnAgent>> | undefined;
         try {
             agent = await spawnAgent();
             await connectAndLogin(agent, mock.baseUrl);
-            const sessionId = await openSession(agent);
-            answerPermissions(agent, "execute", ApprovalOptionId.AllowOnce);
-            mock.enqueue(execCommandResponse("background", {
-                cmd: "echo $$ > background.pid; exec sleep 120",
-                workdir: agent.workspaceDir,
-                yield_time_ms: 1000,
-                sandbox_permissions: "require_escalated",
-                justification: "Test background-process cleanup on session close",
-            }), textResponse("Background process started"));
-            const response = await sendPrompt(agent, sessionId, "Start the background test process");
-            expect(response.stopReason).toBe("end_turn");
-            pid = Number(fs.readFileSync(path.join(agent.workspaceDir, "background.pid"), "utf8").trim());
-            expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
-            expect(processStatus(pid).running).toBe(true);
-
-            await agent.connection.request(acp.methods.agent.session.close, {sessionId});
-
-            const status = processStatus(pid);
-            expect(status.running, `Background PID ${pid} is still executing after close (state: ${status.state})`).toBe(false);
+            const cwd = agent.workspaceDir;
+            const {sessionId} = await agent.createSession([{
+                name: "test", command: process.execPath, env: [],
+                args: ["-e", "require('node:fs').writeFileSync(process.argv[1], String(process.pid)); import(process.argv[2])",
+                    path.join(cwd, "mcp.pid"), import.meta.resolve("mcp-hello-world/build/stdio.js")],
+            }]);
+            mock.enqueue(textResponse("OK"));
+            await sendPrompt(agent, sessionId, "Persist this session");
+            const pid = await runningPid(cwd, "mcp");
+            const methods = acp.methods.agent.session;
+            await agent.connection.request(methods.close, {sessionId});
+            expect(processStatus(pid).running).toBe(false);
+            await agent.connection.request(methods.resume, {sessionId, cwd, mcpServers: []});
             expectNoUnscriptedModelRequests(mock);
         } finally {
-            if (pid !== undefined && Number.isSafeInteger(pid) && pid > 0 && processStatus(pid).running) process.kill(pid, "SIGTERM");
             await stopAll(agent, mock);
         }
     });
@@ -88,8 +112,6 @@ describeIntegration("integration: session close background cleanup", () => {
         const connection = v2.client().onNotification(v2.methods.client.session.update, ({params}) => { updates.push(params); })
             .connect(v2.ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>));
         const pids: number[] = [];
-        let releaseModel!: (response: string) => void;
-        const heldResponse = new Promise<string>(resolve => { releaseModel = resolve; });
         try {
             const agent = connection.agent;
             const methods = v2.methods.agent;
@@ -101,27 +123,32 @@ describeIntegration("integration: session close background cleanup", () => {
             const {sessionId} = await agent.request(methods.session.new, {cwd});
             // Keep automatic title generation out of the scripted model requests.
             await agent.request(methods.session.setTitle, {sessionId, title: "Background fixture"});
+            const latestState = () => updates.filter(entry => entry.sessionId === sessionId).map(entry => entry.update)
+                .filter(v2.SessionUpdate.isStateUpdate).at(-1);
             const background = () => {
-                const state = updates.filter(entry => entry.sessionId === sessionId).map(entry => entry.update)
-                    .filter(v2.SessionUpdate.isStateUpdate).at(-1);
+                const state = latestState();
                 return Array.isArray(state?.background) ? state.background.filter(v2.BackgroundWork.isTerminal) : [];
             };
             for (const name of ["first", "second"]) {
-                const script = `require('node:fs').writeFileSync('${name}.pid', String(process.pid)); console.log('${name}'); setTimeout(() => {}, 60000);`;
-                mock.enqueue(execCommandResponse(`command-${name}`, {
-                    cmd: `exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`,
-                    workdir: cwd, yield_time_ms: 1_000,
-                }), textResponse(`Started ${name}`));
+                const start = updates.length;
+                mock.enqueue(sleepCommand(name, 1_000), textResponse(`Started ${name}`));
                 await agent.request(methods.session.prompt, {sessionId, prompt: [{type: "text", text: `Start the ${name} test process`}]});
-                await vi.waitFor(() => expect(background(), stderr).toHaveLength(pids.length + 1), {timeout: 10_000});
-                const pid = Number(fs.readFileSync(path.join(cwd, `${name}.pid`), "utf8").trim());
-                expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
-                expect(processStatus(pid).running).toBe(true);
-                pids.push(pid);
+                await vi.waitFor(() => {
+                    expect(latestState()?.state, stderr).toBe("idle");
+                    expect(background()).toHaveLength(pids.length + 1);
+                }, {timeout: 10_000});
+                const turn = updates.slice(start).filter(entry => entry.sessionId === sessionId).map(entry => entry.update);
+                const reply = turn.findIndex(update => update.sessionUpdate === "agent_message_chunk");
+                expect(reply).toBeGreaterThanOrEqual(0);
+                expect(turn.slice(0, reply)).toContainEqual({sessionUpdate: "state_update", state: "running",
+                    background: expect.arrayContaining(background())});
+                pids.push(await runningPid(cwd, name));
             }
             const [first, second] = background();
-            expect(first).toBeDefined();
-            expect(second).toBeDefined();
+            const addServer = () => agent.request(methods.session.resume, {
+                sessionId, cwd, mcpServers: [{type: "http", name: "extra", url: "http://127.0.0.1:1/mcp"}],
+            });
+            await expect(addServer()).rejects.toMatchObject({code: -32602, message: expect.stringContaining("background terminals")});
             const beforeResume = updates.length;
             await agent.request(methods.session.resume, {sessionId, cwd});
             await vi.waitFor(() => {
@@ -135,11 +162,12 @@ describeIntegration("integration: session close background cleanup", () => {
                     expect(listed, JSON.stringify(sync)).toBeGreaterThan(announcement);
                 }
             });
-            // Hold an unrelated model call open so both cancellations happen during real foreground work.
-            let modelWaiting = false;
-            mock.setResponseHandler(() => { modelWaiting = true; return heldResponse; });
+            mock.enqueue(sleepCommand("foreground", 30_000));
             await agent.request(methods.session.prompt, {sessionId, prompt: [{type: "text", text: "Keep working in the foreground"}]});
-            await vi.waitFor(() => expect(modelWaiting).toBe(true));
+            const foreground = await runningPid(cwd, "foreground");
+            pids.push(foreground);
+            await vi.waitFor(() => expect(updates).toContainEqual({sessionId, update: foregroundStarted}));
+            await expect(addServer()).rejects.toMatchObject({code: -32602, message: expect.stringContaining("in progress")});
             const foregroundStart = updates.length;
             expect(pids.every(pid => processStatus(pid).running)).toBe(true);
             await agent.request(methods.terminal.cancel, {sessionId, terminalId: first!.terminalId});
@@ -153,6 +181,7 @@ describeIntegration("integration: session close background cleanup", () => {
             await agent.notify(methods.session.cancel, {sessionId});
             await vi.waitFor(() => expect(updates.slice(foregroundStart).some(({update}) => v2.SessionUpdate.isStateUpdate(update)
                 && update.state === "idle" && update.stopReason === "cancelled"), stderr).toBe(true));
+            expect(processStatus(foreground).running).toBe(false);
             expect(background()).toEqual([second]);
             expect(processStatus(pids[1]!).running).toBe(true);
             await agent.request(methods.session.close, {sessionId});
@@ -160,7 +189,6 @@ describeIntegration("integration: session close background cleanup", () => {
             await vi.waitFor(() => expect(processStatus(pids[1]!).running, stderr).toBe(false));
             expectNoUnscriptedModelRequests(mock);
         } finally {
-            releaseModel(textResponse("Fixture cleanup"));
             for (const pid of pids) if (processStatus(pid).running) process.kill(pid, "SIGTERM");
             connection.close();
             child.stdin.end();

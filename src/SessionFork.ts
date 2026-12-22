@@ -1,6 +1,7 @@
 import {createHash} from "node:crypto";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
+import {AgentMode} from "./AgentMode";
 import type {SessionConfig} from "./CodexAcpClient";
 import type {CodexAppServerClient} from "./CodexAppServerClient";
 import type {ModeKind} from "./app-server/ModeKind";
@@ -8,12 +9,10 @@ import type {Model} from "./app-server/v2";
 import type {SessionMetadata} from "./SessionMetadata";
 import type {AcpMcpServer, WithAcpMcpServers} from "./McpServerConfig";
 import type {SessionInstructions} from "./ClientSystemPrompt";
-import type {CursorTurn} from "./SessionCursors";
 import {isRewindableThread} from "./SessionRewind";
 
 export type SessionForkDependencies = {
     codexClient: CodexAppServerClient;
-    refreshSkills(cwd: string, additionalDirectories: string[]): Promise<void>;
     createSessionConfig(
         cwd: string,
         additionalDirectories: string[],
@@ -27,8 +26,8 @@ export type SessionForkDependencies = {
     releaseFailedFork(threadId: string): Promise<void>;
     /** `thread/fork` answered with the thread of the fork. */
     forkCreated(threadId: string): void;
-    /** Finds the turns around the cursor of a fork at a session cursor. */
-    resolveCursorTurn(sessionId: string, cursorId: string): Promise<CursorTurn>;
+    /** Finds the last turn that a fork at a session cursor keeps. */
+    resolveForkTurn(sessionId: string, cursorId: string): Promise<string>;
 };
 
 export async function forkSession(
@@ -36,8 +35,8 @@ export async function forkSession(
     additionalDirectories: string[],
     dependencies: SessionForkDependencies,
     instructions?: SessionInstructions,
+    sourceMode?: AgentMode,
 ): Promise<SessionMetadata> {
-    await dependencies.refreshSkills(request.cwd, additionalDirectories);
     const lastTurnId = await resolveForkTurnId(request, dependencies);
     const {config, skippedMcpServers, defaultPermissionProfileId: _defaultPermissionProfileId, ...permissionProfileMetadata} = await dependencies.createSessionConfig(
         request.cwd,
@@ -48,6 +47,15 @@ export async function forkSession(
         excludeTurns: true,
         config,
         cwd: request.cwd,
+        runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],
+        ...(sourceMode?.codexProfileId && {
+            // The :workspace profile ignores the workspace's sandbox_workspace_write settings. See docs/permissions.md.
+            ...(sourceMode.sandboxMode === "workspace-write" && permissionProfileMetadata.workspaceWritePolicy
+                ? {sandbox: sourceMode.sandboxMode}
+                : {permissions: sourceMode.codexProfileId}),
+            approvalPolicy: sourceMode.approvalPolicy,
+            approvalsReviewer: sourceMode.approvalsReviewer,
+        }),
         ...(lastTurnId !== undefined && {lastTurnId}),
         modelProvider: await dependencies.getResumeModelProvider(),
         threadId: request.sessionId,
@@ -60,6 +68,15 @@ export async function forkSession(
     // A fork that fails from here on has no session, so it gives the subscription back.
     let models: Model[];
     try {
+        const resolved = response.activePermissionProfile?.id;
+        if (sourceMode === AgentMode.ExternalSandbox) {
+            // thread/fork accepts a profile or sandbox mode. External isolation is only available as a policy.
+            await dependencies.codexClient.threadSettingsUpdate({threadId: response.thread.id, ...sourceMode.permissionSettings});
+        } else if (sourceMode && (resolved ? resolved !== sourceMode.codexProfileId
+            : sourceMode === AgentMode.ReadOnly && response.sandbox?.type !== "readOnly")) {
+            // Codex can replace a disallowed profile with the destination workspace's default.
+            throw RequestError.invalidRequest(undefined, "Codex could not keep the source session's permissions on the fork.");
+        }
         models = await dependencies.fetchAvailableModels();
     } catch (err) {
         await dependencies.releaseFailedFork(response.thread.id);
@@ -74,7 +91,7 @@ export async function forkSession(
         currentServiceTier: response.serviceTier ?? null,
         additionalDirectories,
         skippedMcpServers,
-        activePermissionProfileId: response.activePermissionProfile?.id ?? null,
+        ...AgentMode.threadPermissions(response),
         rewindable: isRewindableThread(response.thread),
         rolloutPath: response.thread.path,
         ...permissionProfileMetadata,
@@ -84,15 +101,15 @@ export async function forkSession(
 
 async function resolveForkTurnId(
     request: Pick<acp.ForkSessionRequest, "sessionId" | "_meta" | "cursorId">,
-    dependencies: Pick<SessionForkDependencies, "codexClient" | "resolveCursorTurn">,
+    dependencies: Pick<SessionForkDependencies, "codexClient" | "resolveForkTurn">,
 ): Promise<string | undefined> {
     const forkPoint = readAirForkPoint(request._meta);
     if (request.cursorId != null) {
         if (forkPoint) {
             throw RequestError.invalidParams(undefined, "A fork takes either a cursorId or an AIR fork point, not both");
         }
-        // The fork keeps the turns before the cursor's turn: `lastTurnId` is the last turn that stays.
-        return (await dependencies.resolveCursorTurn(request.sessionId, request.cursorId)).previousTurnId;
+        // `lastTurnId` is the last turn that stays.
+        return await dependencies.resolveForkTurn(request.sessionId, request.cursorId);
     }
     if (!forkPoint) return undefined;
 

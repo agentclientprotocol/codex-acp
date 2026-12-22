@@ -22,6 +22,11 @@
         "type": "diff"
       }
     ],
+    "locations": [
+      {
+        "path": "/workspace/empty.ts"
+      }
+    ],
     "sessionUpdate": "tool_call_update"
   },
   {

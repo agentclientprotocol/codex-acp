@@ -20,6 +20,9 @@
       }
     },
     "cwd": "/workspace",
+    "runtimeWorkspaceRoots": [
+      "/workspace"
+    ],
     "lastTurnId": "turn-hidden",
     "modelProvider": "openai",
     "threadId": "thread-1"

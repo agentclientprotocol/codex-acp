@@ -1,12 +1,13 @@
-import {expect, vi} from 'vitest';
+import {expect, onTestFinished, vi} from 'vitest';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import {createAcpAgentRouter} from '../../AcpAgentRouter';
 import {CodexAcpServer} from '../../CodexAcpServer';
 import {CodexAcpClient, type JsonObject} from '../../CodexAcpClient';
 import {CodexAppServerClient} from '../../CodexAppServerClient';
+import {ZERO_TOKEN_COUNT} from '../../TokenCount';
 import type {ServerNotification} from '../../app-server';
-import type {Thread, ThreadItem, Turn, TurnStatus} from '../../app-server/v2';
+import type {Thread, ThreadGoal, ThreadItem, Turn, TurnStatus} from '../../app-server/v2';
 import type {McpStartupResult} from '../../mcp/McpStartupTracker';
 import type {McpOverAcpToHttp} from '../../McpServerConfig';
 import {createTestModel} from '../acp-test-utils';
@@ -51,14 +52,29 @@ export function createThread(): Thread {
     };
 }
 
-export function createTurn(status: TurnStatus, id = turnId): Turn {
+export function createThreadGoal(overrides?: Partial<ThreadGoal>): ThreadGoal {
+    return {
+        threadId: sessionId,
+        objective: "Ship it",
+        status: "active",
+        tokenBudget: null,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: 0,
+        updatedAt: 0,
+        ...overrides,
+    };
+}
+
+export function createTurn(status: TurnStatus, id = turnId, error: Turn["error"] = null): Turn {
     return {
         id,
         items: [],
+        clientTurnId: null,
         rootTurnId: null,
         itemsView: "notLoaded",
         status,
-        error: null,
+        error,
         startedAt: null,
         completedAt: null,
         durationMs: null,
@@ -82,6 +98,9 @@ export function codexResponse(method: string): unknown {
         case "thread/resume":
             return {
                 thread: createThread(),
+                ...(method === "thread/start" && {
+                    activePermissionProfile: {id: ":workspace"}, approvalPolicy: "on-request", approvalsReviewer: "auto_review",
+                }),
                 model: "gpt-5",
                 modelProvider: "openai",
                 reasoningEffort: "medium",
@@ -150,6 +169,10 @@ export type PromptSession = {
     /** The agent instance behind the connection, for spying on private methods (e.g. `restartCodexClient`). */
     agent: CodexAcpServer;
     waitForNotifications(): Promise<void>;
+    /** The `initialize` response the client got. */
+    initialize: any;
+    /** The raw app-server request mock. Its calls are cleared once setup ends. */
+    backend: any;
 };
 
 /** Connects a client (v2 by default) to the agent through the router, over a mocked Codex app-server, and opens a session. */
@@ -208,7 +231,9 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     if (options.mcpBridge) vi.spyOn(appServer, "hasExperimentalFeature").mockResolvedValue(true);
     vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
     vi.spyOn(codexAcpClient, "getAgentConfiguredModelProvider").mockResolvedValue("openai");
-    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
+    if (!codexResponseOverrides.has("account/read")) {
+        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
+    }
     vi.spyOn(codexAcpClient, "awaitMcpServerStartup").mockResolvedValue(options.mcpStartup ?? {ready: [], failed: [], cancelled: []});
     let agent: CodexAcpServer | null = null;
     const router = createAcpAgentRouter((connection) => {
@@ -260,6 +285,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     let connection: {close(): void};
     let request: (method: string, params: unknown, signal?: AbortSignal) => Promise<any>;
     let notifyCancel: (targetSessionId: string) => Promise<void>;
+    let initialize: any;
     if (protocolVersion === 2) {
         const v2Connection = acpV2.client({name: "test-client"})
             .onNotification(acpV2.methods.client.session.update, (ctx) => onUpdate(ctx.params.update, ctx.params.sessionId))
@@ -281,7 +307,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
                 transcript.push({elicitationComplete: ctx.params});
             })
             .connect(clientStream);
-        await v2Connection.agent.request(acpV2.methods.agent.initialize, {
+        initialize = await v2Connection.agent.request(acpV2.methods.agent.initialize, {
             protocolVersion: 2,
             info: {name: "test-client", version: "1.0.0"},
             ...(options.clientCapabilities ? {capabilities: options.clientCapabilities} : {}),
@@ -316,7 +342,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
             })
             .onNotification(acp.methods.client.elicitation.complete, ctx => { transcript.push({elicitationComplete: ctx.params}); })
             .connect({...clientStream, readable: clientStream.readable as ReadableStream<acp.AnyMessage>});
-        await v1Connection.agent.request(acp.methods.agent.initialize, {
+        initialize = await v1Connection.agent.request(acp.methods.agent.initialize, {
             protocolVersion: acp.PROTOCOL_VERSION,
             ...(options.v1ClientCapabilities ? {clientCapabilities: options.v1ClientCapabilities} : {}),
         });
@@ -339,6 +365,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     if (protocolVersion === 1 && options.openSession !== false) {
         await vi.waitFor(() => expect(setupUpdates.map(update => update.sessionUpdate)).toContain("available_commands_update"));
     }
+    mocks.mockCodexConnection.sendRequest.mockClear();
     recordUpdates = true;
 
     const emit = (notification: ServerNotification) => {
@@ -397,7 +424,26 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
             .map(([, params]: [string, {threadId: string, turnId: string}]) => params),
         agent: agent!,
         waitForNotifications: () => codexAcpClient.waitForSessionNotifications(sessionId),
+        initialize,
+        backend: mocks.mockCodexConnection.sendRequest,
     };
+}
+
+/**
+ * Connects an AIR client with the given capabilities and no session. `codexResponses` answers the app-server requests.
+ * The connection closes when the test ends.
+ */
+export async function connectAirSession(
+    protocolVersion: 1 | 2,
+    codexResponses: Record<string, (params: any) => Promise<unknown>>,
+    capabilities: string[] = [],
+): Promise<PromptSession> {
+    const air = {_meta: {jetbrains: {air: {version: 1, capabilities}}}};
+    const session = await connectSession(protocolVersion, {
+        openSession: false, clientCapabilities: air, v1ClientCapabilities: air, codexResponses,
+    });
+    onTestFinished(() => session.connection.close());
+    return session;
 }
 
 /**
@@ -483,6 +529,11 @@ export function turnStarted(id = turnId): ServerNotification {
     return {method: "turn/started", params: {threadId: sessionId, turn: createTurn("inProgress", id)}};
 }
 
+export function tokenUsageUpdated(id = turnId): ServerNotification {
+    return {method: "thread/tokenUsage/updated", params: {threadId: sessionId, turnId: id,
+        tokenUsage: {last: ZERO_TOKEN_COUNT, total: ZERO_TOKEN_COUNT, modelContextWindow: null}}};
+}
+
 export function turnCompleted(id = turnId): ServerNotification {
     return {method: "turn/completed", params: {threadId: sessionId, turn: createTurn("completed", id)}};
 }
@@ -512,8 +563,8 @@ export const isState = (state: string) => (entry: TranscriptEntry) =>
     "sessionUpdate" in entry && entry.sessionUpdate.sessionUpdate === "state_update"
     && (entry.sessionUpdate as {state: string}).state === state;
 
-export function turnFinished(status: TurnStatus, id = turnId): ServerNotification {
-    return {method: "turn/completed", params: {threadId: sessionId, turn: createTurn(status, id)}};
+export function turnFinished(status: TurnStatus, id = turnId, error: Turn["error"] = null): ServerNotification {
+    return {method: "turn/completed", params: {threadId: sessionId, turn: createTurn(status, id, error)}};
 }
 
 export function dump(value: unknown, messageId?: string): string {
