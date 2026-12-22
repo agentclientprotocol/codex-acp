@@ -57,6 +57,7 @@
   "author": "Agent Client Protocol",
   "license": "Apache-2.0",
   "type": "module",
+  "minimumCodexVersion": "0.166.0",
   "devDependencies": {
     "@types/cross-spawn": "^6.0.6",
     "@types/node": "^26.1.0",

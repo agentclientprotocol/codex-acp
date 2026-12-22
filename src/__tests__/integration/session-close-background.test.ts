@@ -82,7 +82,8 @@ describeIntegration("integration: session cancellation and close", () => {
             const pid = await runningPid(cwd, "mcp");
             const methods = acp.methods.agent.session;
             await agent.connection.request(methods.close, {sessionId});
-            expect(processStatus(pid).running).toBe(false);
+            // Codex can report the thread closed shortly before the server exits. A leaked server runs for 60 s.
+            await vi.waitFor(() => expect(processStatus(pid).running).toBe(false), {timeout: 5_000});
             await agent.connection.request(methods.resume, {sessionId, cwd, mcpServers: []});
             expectNoUnscriptedModelRequests(mock);
         } finally {
