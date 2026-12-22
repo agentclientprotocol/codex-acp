@@ -322,36 +322,29 @@ describe("Session config options", () => {
         },
     );
 
-    it.each([
-        {flag: undefined},
-        {flag: "1"},
-        {flag: "true", modeRequirements: {allowedSandboxModes: ["read-only"]}},
-        {flag: "true", modeRequirements: {allowedApprovalPolicies: ["on-request"]}},
-        {flag: "true", modeRequirements: {allowedApprovalsReviewers: ["auto_review"]}},
-        {flag: "true", modeRequirements: {allowedPermissionProfiles: {":workspace": true}}},
-        {flag: "true", modeRequirements: {allowedSandboxModes: []}},
-    ] satisfies Array<{flag: string | undefined, modeRequirements?: ModeRequirements}>)(
-        "hides and rejects an unavailable host sandbox with %j", async ({flag, ...config}) => {
-            vi.stubEnv("CODEX_ACP_EXTERNAL_SANDBOX", flag);
-            vi.stubEnv("INITIAL_AGENT_MODE", "external-sandbox");
-            const {fast} = buildModels();
-            const {codexAcpAgent, response} = await createSession("fast-model[medium]", [fast], config);
-            expect(response.modes?.availableModes.map(mode => mode.id)).not.toContain("external-sandbox");
-            expect(response.modes?.currentModeId).not.toBe("external-sandbox");
-            await expect(codexAcpAgent.setSessionMode({sessionId: response.sessionId, modeId: "external-sandbox"}))
-                .rejects.toMatchObject({code: -32602});
-        },
-    );
+    it.each<[string, ModeRequirements | null]>([
+        ["1", null],
+        ["true", {allowedSandboxModes: ["read-only"]}],
+        ["true", {allowedApprovalPolicies: ["on-request"]}],
+        ["true", {allowedApprovalsReviewers: ["auto_review"]}],
+        ["true", {allowedPermissionProfiles: {":workspace": true}}],
+        ["true", {allowedSandboxModes: []}],
+    ])("omits Host sandbox with opt-in %s and requirements %j", (flag, modeRequirements) => {
+        vi.stubEnv("CODEX_ACP_EXTERNAL_SANDBOX", flag);
+        expect(AgentMode.all({modeRequirements}).map(mode => mode.id)).not.toContain("external-sandbox");
+    });
 
-    it("rejects an initial or selected mode that managed requirements disallow", async () => {
-        vi.stubEnv("INITIAL_AGENT_MODE", AgentMode.Agent.id);
+    it.each([AgentMode.Agent, AgentMode.ExternalSandbox])("skips unavailable $id at launch and rejects selection", async mode => {
+        vi.stubEnv("CODEX_ACP_EXTERNAL_SANDBOX", undefined);
+        vi.stubEnv("INITIAL_AGENT_MODE", mode.id);
         const {fast} = buildModels();
         const {codexAcpAgent, response} = await createSession("fast-model[medium]", [fast], {
             modeRequirements: {allowedApprovalsReviewers: ["user"]},
         });
 
+        expect(response.modes?.availableModes.map(option => option.id)).not.toContain(mode.id);
         expect(response.modes?.currentModeId).toBe(AgentMode.WorkspaceWrite.id);
-        await expect(codexAcpAgent.setSessionMode({sessionId: "session-id", modeId: AgentMode.Agent.id}))
+        await expect(codexAcpAgent.setSessionMode({sessionId: "session-id", modeId: mode.id}))
             .rejects.toMatchObject({code: -32602});
         expect(codexAcpAgent.getSessionState("session-id").agentMode).toBe(AgentMode.WorkspaceWrite);
     });
