@@ -1500,6 +1500,7 @@ export class CodexAcpServer {
         const requestedMcpServers = request.mcpServers ?? [];
 
         let opened;
+        let forkMode: AgentMode | undefined;
         let resumeSubscribed = false;
         // Registered before `thread/resume` is even sent, so a goal turn Codex auto-starts on the
         // resumed thread can't slip in before a handler exists; see `startCodexTurnTracker`.
@@ -1527,6 +1528,7 @@ export class CodexAcpServer {
         } else if (operation === "fork") {
             const forkRequest = request as WithAcpMcpServers<acp.ForkSessionRequest>;
             const source = this.sessions.get(forkRequest.sessionId);
+            forkMode = AgentMode.selected(source) ?? undefined;
             logger.log(`Fork existing session: ${forkRequest.sessionId}...`);
             opened = await this.openCodexSession(() => this.codexAcpClient.forkSession(
                 forkRequest,
@@ -1536,7 +1538,7 @@ export class CodexAcpServer {
                 (sessionId, cursorId) => resolveForkTurn(
                     cursorId, sessionId, this.codexAcpClient.appServerClient, this.turnStartUpdates,
                 ),
-                AgentMode.selected(source) ?? undefined,
+                forkMode,
             ));
         } else {
             logger.log(`Create new session...`);
@@ -1551,6 +1553,10 @@ export class CodexAcpServer {
         try {
             authState = await this.getAuthStateForProvider(authProvider, knownAccount);
             optionState = this.createSessionOptionState(sessionMetadata, operation === "resume" ? this.sessions.get(sessionId) : undefined);
+            // A fork must neither lose nor gain host isolation from INITIAL_AGENT_MODE.
+            if (forkMode && (forkMode === AgentMode.ExternalSandbox || optionState.agentMode === AgentMode.ExternalSandbox)) {
+                this.changeLocalConfigOption(optionState, {configId: MODE_CONFIG_ID, value: forkMode.id});
+            }
         } catch (err) {
             settleTrackerReady?.(null);
             if (resumeSubscribed && requestedSessionGeneration !== null) {

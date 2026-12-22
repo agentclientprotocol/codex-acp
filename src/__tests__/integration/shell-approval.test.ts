@@ -1,9 +1,9 @@
 // The model asks to run a shell command; the test user allows or rejects it.
-// Read-only mode + `require_escalated` make Codex ask for permission before running it.
-import type * as acp from "@agentclientprotocol/sdk/unstable";
+// Read-only mode asks on escalation. Host sandbox asks for ordinary untrusted commands too.
+import * as acp from "@agentclientprotocol/sdk/unstable";
 import fs from "node:fs";
 import path from "node:path";
-import {afterEach, beforeEach, expect, it} from "vitest";
+import {afterEach, beforeEach, expect, it, vi} from "vitest";
 import {ApprovalOptionId} from "../../permissions/option-ids";
 import type {SpawnedAgentFixture} from "../CodexACPAgent/e2e/spawned-agent-fixture";
 import {
@@ -33,6 +33,7 @@ describeIntegration("integration: shell approval", () => {
         // Start the mock model: a local HTTP server in place of the OpenAI API.
         mock = await startMockResponsesServer();
         // Spawn the agent: the codex-acp process, which starts `codex app-server` itself.
+        vi.stubEnv("CODEX_ACP_EXTERNAL_SANDBOX", "true");
         agent = await spawnAgent();
         // Connect over ACP and log in through `gateway` with the mock's address.
         await connectAndLogin(agent, mock.baseUrl);
@@ -43,6 +44,7 @@ describeIntegration("integration: shell approval", () => {
 
     // Stop the agent and the mock, remove the temp dirs.
     afterEach(async () => {
+        vi.unstubAllEnvs();
         await stopAll(agent, mock);
     });
 
@@ -83,6 +85,20 @@ describeIntegration("integration: shell approval", () => {
         const sent = modelRequestInput(mock, 1).find((i) => i.type === "function_call_output" && i.call_id === CALL_ID);
         expect(JSON.stringify(sent)).toContain(output);
     }
+
+    it.each([ApprovalOptionId.Cancel, ApprovalOptionId.AllowOnce])("asks before an ordinary write in the host sandbox (%s)", async choice => {
+        await agent.connection.request(acp.methods.agent.session.setMode, {sessionId, modeId: "external-sandbox"});
+        const allowed = choice === ApprovalOptionId.AllowOnce;
+        mock.enqueue(execCommandResponse(CALL_ID, {cmd: `touch '${marker}'`}));
+        if (allowed) mock.enqueue(textResponse("done"));
+        answerPermissions(agent, "execute", choice);
+
+        const response = await sendPrompt(agent, sessionId, "run shell");
+        expect(response.stopReason).toBe(allowed ? "end_turn" : "cancelled");
+        expectOnePermissionRequest();
+        expect(commandRan()).toBe(allowed);
+        expectNoUnscriptedModelRequests(mock);
+    });
 
     /**
      * Scenario:
