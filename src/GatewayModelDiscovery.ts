@@ -1,5 +1,9 @@
+import {RequestError} from "@agentclientprotocol/sdk/unstable";
 import type {Model} from "./app-server/v2";
 import {logger} from "./Logger";
+
+/** The code of a refusal because the provider serves no Codex model. */
+export const NO_MODEL_PROVIDER_CODE = -32012;
 
 const LIST_TIMEOUT_MS = 10_000;
 const MAX_REPORTED_BODY_CHARS = 500;
@@ -171,7 +175,8 @@ export function isListedModelId(modelId: string, listed: GatewayModelIds): boole
 
 /**
  * Keeps the Codex models the gateway lists, in Codex order, with exactly one default.
- * A gateway that lists none of them leaves no model: the session then offers none.
+ * A gateway that lists none of them leaves no model: the adapter then refuses the session and its prompts, see
+ * {@link noCompatibleModelsError}.
  */
 export function narrowToListedModels(models: Model[], listed: GatewayModelIds): Model[] {
     const narrowed = models.filter(model => isListedModel(model, listed));
@@ -182,6 +187,18 @@ export function narrowToListedModels(models: Model[], listed: GatewayModelIds): 
         return [];
     }
     return withOneDefault(narrowed);
+}
+
+/**
+ * The refusal of a session whose `providers/set` provider serves none of the Codex models. Without it, Codex would
+ * run a model that the provider does not list: its own default for a new session, else the model of the thread.
+ */
+export function noCompatibleModelsError(providerId: string): RequestError {
+    return new RequestError(
+        NO_MODEL_PROVIDER_CODE,
+        "The selected provider offers no compatible Codex models. Choose a different provider and try again.",
+        {providerId},
+    );
 }
 
 /** Keeps exactly one default: the first model with `isDefault`, else the first model. */

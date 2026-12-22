@@ -9,9 +9,24 @@ import {
     type CodexMockTestFixture,
 } from "../acp-test-utils";
 import {OPENAI_PROVIDER_ID} from "../../CodexAcpClient";
+import {NO_MODEL_PROVIDER_CODE} from "../../GatewayModelDiscovery";
 import {MODEL_CONFIG_ID, REASONING_EFFORT_CONFIG_ID} from "../../ModelConfigOption";
 import type {Model} from "../../app-server/v2";
 import {readBundledModelCatalog} from "../../ModelCatalog";
+import {GOAL_CONTROL_METHOD, SESSION_STEERING_METHOD} from "../../AcpExtensions";
+import {
+    connectSession,
+    agentMessageDelta,
+    createThreadGoal,
+    cwd,
+    itemCompleted,
+    itemStarted,
+    sessionId,
+    settle,
+    turnStarted,
+    userMessageItem,
+    type PromptSession,
+} from "./v2-prompt-harness";
 
 vi.mock("../../ModelCatalog", async (importOriginal) => ({
     ...await importOriginal<typeof import("../../ModelCatalog")>(),
@@ -60,7 +75,13 @@ function withRevision(revision: number) {
     return {...GATEWAY, _meta: {jetbrains: {air: {modelList: {revision}}}}};
 }
 
-const AIR_CLIENT = {_meta: {jetbrains: {air: {version: 1, capabilities: []}}}};
+const AIR_CLIENT = {_meta: {jetbrains: {air: {version: 1, capabilities: ["agentFileChangeReport"]}}}};
+
+const NO_MODEL_REFUSAL = {
+    code: NO_MODEL_PROVIDER_CODE,
+    message: "The selected provider offers no compatible Codex models. Choose a different provider and try again.",
+    data: {providerId: OPENAI_PROVIDER_ID},
+};
 
 function createFixture(
     models: Model[] = codexModels(),
@@ -470,18 +491,318 @@ describe("Gateway model discovery (providers/set)", () => {
         expect((await fixture.getCodexAcpClient().fetchAvailableModels()).map(m => m.id)).toEqual(["gpt-5.4"]);
     });
 
-    it("offers no model when the gateway lists none of the Codex models", async () => {
-        fetchMock.mockResolvedValue(listing([]));
-        const fixture = createFixture();
-        await fixture.getCodexAcpAgent().setProvider(GATEWAY);
+    // Without the refusal, Codex would run a model that the provider does not list.
+    describe.each([1, 2] as const)("over ACP v%s, when the gateway lists none of the Codex models", (protocolVersion) => {
+        const requests: Array<[string, Record<string, unknown>]> = [
+            ["session/new", {cwd}],
+            ...(protocolVersion === 1 ? [["session/load", {sessionId, cwd}] as [string, Record<string, unknown>]] : []),
+            ["session/resume", {sessionId, cwd}],
+            ["session/fork", {sessionId, cwd}],
+            ["session/options", {cwd}],
+        ];
 
-        expect(await fixture.getCodexAcpClient().fetchAvailableModels()).toEqual([]);
-        const response = await openSession(fixture, "gpt-5.5");
-        expect(response.configOptions?.find(o => o.id === MODEL_CONFIG_ID)).toBeUndefined();
-        expect(fixture.getCodexAcpAgent().getSessionState(response.sessionId).currentModelId).toBe("gpt-5.5[high]");
+        const listings = [
+            {name: "a listing without Codex models", respond: () => listing(["deepseek/deepseek-v4.1-flash"]), provider: GATEWAY},
+            {name: "an empty model list", respond: () => modelListListing(3, []), provider: withRevision(3)},
+        ];
+        const cases = listings.flatMap(source => requests.map(([method, params]) => ({...source, method, params})));
+
+        it.each(cases)("refuses $method before Codex opens a thread: $name", async ({respond, provider, method, params}) => {
+            fetchMock.mockImplementation(async () => respond());
+            const session = await connectSession(protocolVersion, {
+                openSession: false,
+                clientCapabilities: AIR_CLIENT,
+                v1ClientCapabilities: AIR_CLIENT,
+            });
+            onTestFinished(() => session.connection.close());
+            await session.agent.setProvider(provider);
+
+            const sent = protocolVersion === 1 && method !== "session/options" ? {...params, mcpServers: []} : params;
+            await expect(session.request(method, sent)).rejects.toMatchObject(NO_MODEL_REFUSAL);
+            const codexMethods = session.backend.mock.calls.map(([codexMethod]: [string]) => codexMethod);
+            expect(codexMethods).toContain("model/list");
+            expect(codexMethods.filter((codexMethod: string) => codexMethod.startsWith("thread/"))).toEqual([]);
+        });
     });
 
-    it.each([400, 401, 403, 404, 405, 429])("sets a gateway that answers %s and narrows nothing", async (status) => {
+    describe.each([1, 2] as const)("over ACP v%s, when a session is closed during the model check", (protocolVersion) => {
+        const opens = protocolVersion === 1
+            ? [{method: "session/resume"}, {method: "session/load"}]
+            : [{method: "session/resume"}, {method: "session/resume", replayFrom: {type: "start"}}];
+        const cases = opens.flatMap(request => [{...request, open: false}, {...request, open: true}]);
+
+        it.each(cases)("refuses $method, session already open: $open, replayFrom: $replayFrom", async ({method, open, replayFrom}) => {
+            fetchMock.mockResolvedValue(listing(["gpt-5.5"]));
+            const session = await connectSession(protocolVersion, {openSession: false});
+            onTestFinished(() => session.connection.close());
+            await session.agent.setProvider(GATEWAY);
+            session.setCodexResponse("model/list", async () => ({data: codexModels(), nextCursor: null}));
+            if (open) await session.request("session/new", protocolVersion === 1 ? {cwd, mcpServers: []} : {cwd});
+            session.backend.mockClear();
+            const models = deferred<unknown>();
+            const listModels = vi.fn(() => models.promise);
+            session.setCodexResponse("model/list", listModels);
+
+            const opening = session.request(method, protocolVersion === 1 ? {sessionId, cwd, mcpServers: []} : {sessionId, cwd, replayFrom});
+            const refused = expect(opening).rejects.toMatchObject({code: -32600});
+            await vi.waitFor(() => expect(listModels).toHaveBeenCalled());
+            await session.request("session/close", {sessionId});
+            models.resolve({data: codexModels(), nextCursor: null});
+
+            await refused;
+            expect(session.backend).not.toHaveBeenCalledWith("thread/resume", expect.anything());
+            expect(() => session.agent.getSessionState(sessionId)).toThrow();
+        });
+    });
+
+    describe.each([1, 2] as const)("over ACP v%s, when an update in place leaves an open session without models", (protocolVersion) => {
+        const modelList = (revision: number, ...ids: string[]) =>
+            modelListListing(revision, ids.map(id => ({id, x_air: xAir(id)})));
+
+        async function sessionWithoutModels(beforeUpdate?: (session: PromptSession) => Promise<void>) {
+            fetchMock.mockResolvedValueOnce(modelList(1, "gpt-test")).mockResolvedValueOnce(modelList(2));
+            const session = await connectSession(protocolVersion, {
+                openSession: false,
+                clientCapabilities: AIR_CLIENT,
+                v1ClientCapabilities: AIR_CLIENT,
+            });
+            onTestFinished(() => session.connection.close());
+            await session.agent.setProvider(withRevision(1));
+            await session.request("session/new", protocolVersion === 1 ? {cwd, mcpServers: []} : {cwd});
+            await beforeUpdate?.(session);
+            session.backend.mockClear();
+            const restart = vi.spyOn(session.agent as any, "restartCodexClient");
+            await session.agent.setProvider(withRevision(2));
+            expect(session.agent.getSessionState(sessionId).availableModels).toEqual([]);
+            expect(restart).not.toHaveBeenCalled();
+            expect(session.backend).not.toHaveBeenCalledWith("thread/unsubscribe", expect.anything());
+            return session;
+        }
+
+        const hi = [{type: "text" as const, text: "hi"}];
+
+        it.each(["hi", "/status", "/goal resume"])("refuses the prompt %s", async (text) => {
+            const session = await sessionWithoutModels();
+
+            await expect(session.sendPrompt([{type: "text", text}])).rejects.toMatchObject(NO_MODEL_REFUSAL);
+
+            expect(session.turnStartParams).toEqual([]);
+        });
+
+        // The prompt would join the turn, or start a new one on a model that the provider does not list when the turn has just ended.
+        it("refuses a prompt during a turn that Codex started itself, and still steers that turn", async () => {
+            const session = await sessionWithoutModels();
+            session.emit(turnStarted("goal-turn"));
+            await settle();
+
+            await expect(session.sendPrompt(hi)).rejects.toMatchObject(NO_MODEL_REFUSAL);
+            // The refused prompt left the turn as it was.
+            expect(await session.request(SESSION_STEERING_METHOD, {sessionId, prompt: hi})).toEqual({outcome: "injected"});
+
+            expect(session.turnStartParams).toEqual([]);
+            expect(session.backend).toHaveBeenCalledWith("turn/steer", expect.objectContaining({expectedTurnId: "goal-turn"}));
+        });
+
+        it("still cancels a turn that Codex started itself while a prompt is refused", async () => {
+            const session = await sessionWithoutModels();
+            session.setCodexResponse("turn/interrupt", async () => ({}));
+            session.emit(turnStarted("goal-turn"));
+            await settle();
+
+            // Holds the cleanup of a prompt, so the cancel comes before a prompt that took the session has ended.
+            const cleanup = deferred<void>();
+            vi.spyOn(session.agent["codexAcpClient"], "waitForSessionNotifications").mockReturnValue(cleanup.promise);
+
+            const refused = expect(session.sendPrompt(hi)).rejects.toMatchObject(NO_MODEL_REFUSAL);
+            await settle();
+            await session.cancel();
+            await settle();
+            cleanup.resolve();
+            await refused;
+
+            expect(session.backend).toHaveBeenCalledWith("turn/interrupt", expect.objectContaining({turnId: "goal-turn"}));
+        });
+
+        it("refuses steering without a running turn, unless the client asked for promptRequired", async () => {
+            const session = await sessionWithoutModels();
+
+            await expect(session.request(SESSION_STEERING_METHOD, {sessionId, prompt: hi})).rejects.toMatchObject(NO_MODEL_REFUSAL);
+            expect(await session.request(SESSION_STEERING_METHOD, {
+                sessionId, prompt: hi, _meta: {steering: {idleBehavior: "promptRequired"}},
+            })).toEqual({outcome: "promptRequired", reason: "noRunningTurn"});
+
+            expect(session.turnStartParams).toEqual([]);
+        });
+
+        it("still gives new input to the turn of a running prompt", async () => {
+            const steers: Array<{clientUserMessageId: string}> = [];
+            const session = await sessionWithoutModels(async (opened) => {
+                opened.setCodexResponse("turn/steer", async params => {
+                    steers.push(params as {clientUserMessageId: string});
+                    return {};
+                });
+                void opened.sendPrompt(hi);
+                await vi.waitFor(() => expect(opened.turnStartParams).toHaveLength(1));
+                opened.emit(turnStarted("turn-1"));
+                opened.emit(itemCompleted(userMessageItem(opened.turnStartParams[0]!["clientUserMessageId"] as string, "hi"), "turn-1"));
+                await settle();
+            });
+
+            const response = protocolVersion === 1
+                ? session.request(SESSION_STEERING_METHOD, {sessionId, prompt: hi})
+                : session.sendPrompt(hi);
+            await vi.waitFor(() => expect(steers).toHaveLength(1));
+            const messageId = steers[0]!.clientUserMessageId;
+            session.emit(itemStarted(userMessageItem(messageId, "hi"), "turn-1"));
+            session.emit(itemCompleted(userMessageItem(messageId, "hi"), "turn-1"));
+
+            expect(await response).toEqual(protocolVersion === 1 ? {outcome: "injected"} : {messageId});
+            expect(session.turnStartParams).toHaveLength(1);
+        });
+
+        it.each([{action: "set", objective: "Ship it"}, {action: "resume"}])("refuses the goal action $action", async (action) => {
+            const session = await sessionWithoutModels();
+
+            await expect(session.request(GOAL_CONTROL_METHOD, {sessionId, ...action})).rejects.toMatchObject(NO_MODEL_REFUSAL);
+
+            expect(session.backend).not.toHaveBeenCalledWith("thread/goal/set", expect.anything());
+        });
+
+        const pauseCall = ["thread/goal/set", expect.objectContaining({status: "paused"})];
+        const clearCall = ["thread/goal/clear", {threadId: sessionId}];
+        it.each([
+            {name: "_session/goal pause", action: "pause", call: pauseCall},
+            {name: "_session/goal clear", action: "clear", call: clearCall},
+            {name: "/goal pause", command: "/goal pause", call: pauseCall},
+            {name: "/goal clear", command: "/goal clear", call: clearCall},
+        ])("still stops a goal with $name", async ({action, command, call}) => {
+            const session = await sessionWithoutModels();
+            const goal = createThreadGoal({status: "paused"});
+            session.setCodexResponse("thread/goal/set", async () => {
+                session.emit({method: "thread/goal/updated", params: {threadId: sessionId, turnId: null, goal}});
+                return {goal};
+            });
+            session.setCodexResponse("thread/goal/clear", async () => ({cleared: false}));
+
+            if (command === undefined) await session.request(GOAL_CONTROL_METHOD, {sessionId, action});
+            else await session.sendPrompt([{type: "text", text: command}]);
+
+            expect(session.backend).toHaveBeenCalledWith(...call);
+            expect(session.turnStartParams).toEqual([]);
+        });
+
+        it("answers cancelled to a prompt whose request was cancelled", async () => {
+            const session = await sessionWithoutModels();
+            const cancellation = new AbortController();
+            cancellation.abort();
+
+            await expect(session.agent.prompt({sessionId, prompt: hi}, cancellation.signal)).resolves.toMatchObject({stopReason: "cancelled"});
+        });
+
+        it("answers cancelled to a prompt of a session that is closing", async () => {
+            const session = await sessionWithoutModels();
+            const unsubscribed = deferred<unknown>();
+            session.setCodexResponse("thread/unsubscribe", () => unsubscribed.promise);
+            const closed = session.request("session/close", {sessionId});
+            await vi.waitFor(() => expect(session.backend).toHaveBeenCalledWith("thread/unsubscribe", expect.anything()));
+
+            await expect(session.agent.prompt({sessionId, prompt: hi})).resolves.toMatchObject({stopReason: "cancelled"});
+
+            unsubscribed.resolve({});
+            await closed;
+        });
+
+        it("reports no file changes for a refused prompt", async () => {
+            const session = await sessionWithoutModels();
+            const from = session.scopedUpdates.length;
+
+            await expect(session.request("session/prompt", {
+                sessionId, prompt: hi, _meta: {jetbrains: {air: {agentFileChangeReportRequest: {version: 1, requestId: "request-1"}}}},
+            })).rejects.toMatchObject(NO_MODEL_REFUSAL);
+
+            expect(session.scopedUpdates.slice(from).map(({update}) => update)).toContainEqual(expect.objectContaining({
+                _meta: {jetbrains: {air: expect.objectContaining({
+                    agentFileChangeReport: expect.objectContaining({requestId: "request-1", status: "unavailable", reason: "providerError"}),
+                })}},
+            }));
+        });
+
+        const opens = protocolVersion === 1
+            ? [{method: "session/resume"}, {method: "session/load"}]
+            : [{method: "session/resume"}, {method: "session/resume", replayFrom: {type: "start"}}];
+        it.each(opens)("refuses $method and keeps its events, replayFrom: $replayFrom", async ({method, replayFrom}) => {
+            const session = await sessionWithoutModels();
+            session.emit(turnStarted("goal-turn"));
+            await settle();
+            const models = deferred<unknown>();
+            const listModels = vi.fn(() => models.promise);
+            session.setCodexResponse("model/list", listModels);
+
+            const refused = expect(session.request(method, protocolVersion === 1 ? {sessionId, cwd, mcpServers: []} : {sessionId, cwd, replayFrom}))
+                .rejects.toMatchObject(NO_MODEL_REFUSAL);
+            await vi.waitFor(() => expect(listModels).toHaveBeenCalled());
+            // Output of the running turn during the model check.
+            session.emit(agentMessageDelta("still running", "goal-turn"));
+            await settle();
+            models.resolve({data: codexModels(), nextCursor: null});
+            await refused;
+            const goal = createThreadGoal({status: "active"});
+            session.emit({method: "thread/goal/updated", params: {threadId: sessionId, turnId: null, goal}});
+            await settle();
+
+            expect(session.backend).not.toHaveBeenCalledWith("thread/resume", expect.anything());
+            expect(session.agent.getSessionState(sessionId).currentGoal).toMatchObject({status: "active"});
+            expect(JSON.stringify(session.scopedUpdates)).toContain("still running");
+        });
+    });
+
+    it.each([1, 2] as const)("over ACP v%s, still steers a turn that Codex started itself after an image prompt is refused", async (protocolVersion) => {
+        const session = await connectSession(protocolVersion);
+        onTestFinished(() => session.connection.close());
+        session.agent.getSessionState(sessionId).supportedInputModalities = ["text"];
+        session.emit(turnStarted("goal-turn"));
+        await settle();
+
+        await expect(session.sendPrompt([{type: "image", mimeType: "image/png", data: "AA=="}])).rejects.toMatchObject({code: -32600});
+
+        expect(await session.request(SESSION_STEERING_METHOD, {sessionId, prompt: [{type: "text", text: "hi"}]})).toEqual({outcome: "injected"});
+        expect(session.backend).toHaveBeenCalledWith("turn/steer", expect.objectContaining({expectedTurnId: "goal-turn"}));
+    });
+
+    it("refuses the prompt of a session that a provider restart left without models, until the next provider", async () => {
+        fetchMock.mockImplementation(async (url: string) => listing(url.startsWith("https://other.example") ? ["deepseek/deepseek-v4.1-flash"] : ["gpt-5.5"]));
+        const replacements = [createFixture(), createFixture()].map(replacement => {
+            vi.spyOn(replacement.getCodexAcpClient(), "initialize").mockResolvedValue();
+            const threadResume = vi.spyOn(replacement.getCodexAppServerClient(), "threadResume").mockImplementation(async params => ({
+                thread: {id: params.threadId},
+                model: "gpt-5.5",
+                modelProvider: "custom-gateway",
+                reasoningEffort: "high",
+                serviceTier: null,
+            }) as never);
+            return {replacement, client: replacement.getCodexAcpClient(), threadResume};
+        });
+        const restart = vi.fn().mockResolvedValueOnce(replacements[0]!.client).mockResolvedValueOnce(replacements[1]!.client);
+        const fixture = createFixture(codexModels(), restart);
+        const agent = fixture.getCodexAcpAgent();
+        await agent.initialize({protocolVersion: acp.PROTOCOL_VERSION});
+        await agent.setProvider(GATEWAY);
+        const {sessionId: openId} = await openSession(fixture, "gpt-5.5");
+
+        await agent.setProvider({...GATEWAY, baseUrl: "https://other.example/v1"});
+        const turnStart = mockPromptTurn(replacements[0]!.replacement, openId);
+
+        expect(agent.getSessionState(openId).availableModels).toEqual([]);
+        await expect(agent.prompt({sessionId: openId, prompt: [{type: "text", text: "hi"}]})).rejects.toMatchObject(NO_MODEL_REFUSAL);
+        expect(turnStart).not.toHaveBeenCalled();
+
+        await agent.setProvider(GATEWAY);
+
+        expect(replacements[1]!.threadResume).toHaveBeenCalledOnce();
+        expect(agent.getSessionState(openId).availableModels.map(model => model.id)).toEqual(["gpt-5.5"]);
+    });
+
+    it.each([400, 401, 403, 404, 405, 429])("sets a gateway that answers %s and narrows nothing, so a session opens", async (status) => {
         fetchMock.mockResolvedValue(new Response("no", {status}));
         const fixture = createFixture();
 
@@ -489,6 +810,8 @@ describe("Gateway model discovery (providers/set)", () => {
 
         expect(fixture.getCodexAcpClient().listProviders()[0]?.current?.baseUrl).toBe(GATEWAY.baseUrl);
         expect(await fixture.getCodexAcpClient().fetchAvailableModels()).toEqual(codexModels());
+        const response = await openSession(fixture, "gpt-5.5");
+        expect(modelOptionValues(response)).toEqual(["gpt-5.5", "gpt-5.4", "mini", "gpt-5.3-codex"]);
     });
 
     it("does not list models when providers/set was not used", async () => {

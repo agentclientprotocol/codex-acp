@@ -104,6 +104,7 @@ import {
     type GatewayModelIds,
     isListedModelId,
     narrowToListedModels,
+    noCompatibleModelsError,
 } from "./GatewayModelDiscovery";
 import {listGatewayModelsOfRevision, type ModelList, modelListModels, readModelList} from "./ModelList";
 import {findSupportedEffort} from "./ModelConfigOption";
@@ -1532,7 +1533,7 @@ export class CodexAcpClient {
 
         // The gateway narrowed the models, so a model it does not list must not be used. A model it lists but Codex
         // does not know is kept, as below. When it lists none, no model is available and the thread keeps its own;
-        // the gateway then refuses the requests.
+        // the adapter then refuses the session and its prompts, see `requireCompatibleModels`.
         const narrowedDefault = defaultModelId(availableModels, reasoningEffort);
         const listed = this.getGatewayListedModels();
         // With a model list, the gateway serves only the upstream ids of the model list, so this model is not listed.
@@ -1925,8 +1926,21 @@ export class CodexAcpClient {
     }
 
     /** Whether {@link fetchAvailableModels} narrows the models to a `providers/set` gateway's listing. */
-    private isNarrowedByGateway(): boolean {
+    isNarrowedByGateway(): boolean {
         return this.getGatewayListedModels() !== null;
+    }
+
+    /**
+     * Refuses a session, or a prompt of one, when the `providers/set` gateway left it no model: the gateway lists none of
+     * the Codex models, or the model list is empty. A gateway without a listing narrows nothing, so it refuses nothing.
+     */
+    requireCompatibleModels(models: readonly Model[]): void {
+        if (models.length === 0 && this.isNarrowedByGateway()) throw noCompatibleModelsError(OPENAI_PROVIDER_ID);
+    }
+
+    /** {@link requireCompatibleModels} for a session that is about to open, before Codex opens its thread. */
+    async requireSessionModels(): Promise<void> {
+        this.requireCompatibleModels(await this.fetchAvailableModels());
     }
 
 }

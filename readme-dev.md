@@ -339,7 +339,8 @@ JSON-RPC batches. Parent setup operations serialize without waiting on each othe
 before it responds. The models reported to the client are then only the Codex models whose `model` or `id` the
 gateway lists, matched without case, vendor prefix (`openai/gpt-5.4`, as OpenRouter lists it) and date suffix. A session whose thread model the gateway does not list uses
 the default of these models; a thread model that the gateway lists but Codex does not know is kept. A gateway that
-lists none of the Codex models leaves no model option at all, and the session keeps the thread's model as current.
+lists none of the Codex models leaves no model: the adapter then refuses the session and its prompts, see
+[the model picker](docs/model-list.md#the-model-picker).
 Sessions already open get the models of the new routing when the provider restart resumes them, after
 `providers/disable` too. A 4xx answer means the gateway has no listing: `providers/set` succeeds and nothing is
 narrowed. A failed listing (network error, a status other than 2xx or 4xx, malformed body, or the timeout) fails

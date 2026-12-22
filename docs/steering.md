@@ -9,6 +9,8 @@ standardization proposal is
 ## Native v2 prompts
 
 An ordinary v2 `session/prompt` steers a running turn. An idle session starts a new turn.
+When the `providers/set` provider serves no Codex model, that new turn is refused with `-32012`; see
+[model list](model-list.md#the-model-picker).
 Slash commands wait for their own execution slot.
 Ordinary prompts and fallback replies wait for an active review or compact turn to finish. The adapter returns `messageId` only after
 Codex records the message. It emits the message once with that ID and keeps the foreground
@@ -55,8 +57,9 @@ distinguish support for a specific optional behavior, so clients check the adapt
 ## Host-owned idle fallback
 
 Without the opt-in, a steer that finds no running turn falls back to `startedNewTurn`: the
-adapter starts the turn itself. A client that wants to keep the normal prompt lifecycle
-opts in:
+adapter starts the turn itself. When the `providers/set` provider serves no Codex model, the
+steer fails with `-32012` instead; see [model list](model-list.md#the-model-picker). A client
+that wants to keep the normal prompt lifecycle opts in:
 
 ```json
 { "_meta": { "steering": { "idleBehavior": "promptRequired" } } }
