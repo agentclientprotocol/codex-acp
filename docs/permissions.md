@@ -66,6 +66,10 @@ ACP v2 exposes the same modes through the `mode` config option. Select one with 
 
 When custom profiles exist, the config option groups entries under **Sandbox Modes** and **Permission Profiles**. Otherwise it keeps a flat list. Selecting an unavailable mode returns invalid params.
 
+The adapter sends the selected permissions to Codex with `thread/settings/update`. A saved thread keeps the selection even if you close the session or restart the adapter before the next prompt. A turn already in progress keeps its original permissions. Codex cannot restore [Host sandbox](#host-sandbox) from disk.
+
+A prompt sent while the change is pending uses the requested mode. If Codex rejects the change, the request fails and the session keeps its previous permissions. If the thread is unloaded after an app-server crash, the adapter keeps the selection locally and sends it with the next turn.
+
 ## Initial and restored modes
 
 New sessions keep the sandbox, approval policy and reviewer Codex resolves for the workspace. With no permission settings, the adapter requests Auto review (`agent`) when managed requirements allow it.
@@ -73,6 +77,8 @@ New sessions keep the sandbox, approval policy and reviewer Codex resolves for t
 For both new and restored sessions, the picker shows the active custom profile or the corresponding built-in mode. A read-only sandbox stays `read-only`. Workspace access with a human reviewer is `workspace-write`, while automatic review is `agent`. Full access is `agent-full-access`. If no available mode represents the resolved permissions, setup fails with `-32600`.
 
 `INITIAL_AGENT_MODE` overrides the active profile when set to an available mode ID. Clients can explicitly select a different available mode in the setup request's `configOptions` or after opening the session.
+
+If Codex refuses to save an available mode during [session setup](session-options.md#apply-initial-values), the adapter keeps the requested mode and sends it again with the next turn. This prevents a failed save from silently reverting to broader permissions.
 
 ## Managed requirements
 

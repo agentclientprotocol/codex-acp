@@ -28,6 +28,8 @@ export type RestoredPermissions = {
 
 export type AgentModeSelection = {
     agentMode: AgentMode;
+    /** Distinguish overlapping requests even when they select the same mode. */
+    pendingMode?: {mode: AgentMode};
     /** Keep Codex's resolved permissions until the client selects a preset. */
     restoredPermissions?: RestoredPermissions;
 };
@@ -132,6 +134,7 @@ export class AgentMode {
     }
 
     static selected(session?: AgentModeSelection): AgentMode | null {
+        if (session?.pendingMode) return session.pendingMode.mode;
         return session && !session.restoredPermissions ? session.agentMode : null;
     }
 
