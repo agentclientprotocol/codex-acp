@@ -4,7 +4,7 @@ import {join, resolve} from "node:path";
 import {afterEach, describe, expect, it, onTestFinished, vi} from "vitest";
 import {OPENAI_PROVIDER_ID} from "../../CodexAcpClient";
 import {createTestModel} from "../acp-test-utils";
-import {codexResponse, connectSession, createThread, createTurn, cwd, sessionId, userMessageItem, type PromptSession} from "./v2-prompt-harness";
+import {codexResponse, connectSession, createThread, createThreadGoal, createTurn, cwd, sessionId, turnCompleted, turnStarted, userMessageItem, type PromptSession} from "./v2-prompt-harness";
 
 vi.mock("../../ModelCatalog", async (importOriginal) => ({
     ...await importOriginal<typeof import("../../ModelCatalog")>(),
@@ -83,6 +83,53 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
     const selectMode = (modeId: string) => version === 1
         ? h.request("session/set_mode", {sessionId, modeId})
         : h.request("session/set_config_option", {sessionId, ...idValue("mode", modeId)});
+
+    it.each([
+        {mode: "agent-full-access", command: "Ship it", approvalPolicy: "never", sandboxPolicy: {type: "dangerFullAccess"}},
+        {mode: "read-only", command: "resume", approvalPolicy: "on-request", sandboxPolicy: {type: "readOnly", networkAccess: false}},
+    ])("applies $mode before Codex can start /goal $command", async ({mode, command, approvalPolicy, sandboxPolicy}) => {
+        await connect();
+        await h.request("session/new", {cwd, mcpServers: []});
+        if (command === "resume") {
+            await selectMode("agent-full-access");
+            await prompt(sessionId);
+            await h.promptRunFinished();
+        }
+        await selectMode(mode);
+        const goal = createThreadGoal();
+        h.setCodexResponse("thread/goal/set", async () => {
+            setImmediate(() => {
+                h.emit({method: "thread/goal/updated", params: {threadId: sessionId, turnId: null, goal}});
+                h.emit(turnStarted("goal-turn"));
+                h.emit(turnCompleted("goal-turn"));
+            });
+            return {goal};
+        });
+        await h.sendPrompt([{type: "text", text: `/goal ${command}`}]);
+        await h.promptRunFinished(command === "resume" ? 1 : 0);
+        expect(h.backend.mock.calls.filter(([method]: [string]) =>
+            method === "thread/settings/update" || method === "thread/goal/set",
+        )).toEqual([
+            ["thread/settings/update", {threadId: sessionId, approvalPolicy, approvalsReviewer: "user", sandboxPolicy}],
+            ["thread/goal/set", {threadId: sessionId, status: "active", ...(command !== "resume" && {objective: command})}],
+        ]);
+    });
+
+    it("does not start a goal cancelled while Codex applies permissions", async () => {
+        await connect();
+        await h.request("session/new", {cwd, mcpServers: [], configOptions: [idValue("mode", "read-only")]});
+        h.setCodexResponse("thread/settings/update", async () => {
+            await h.cancel();
+            // Wait for the agent to receive the cancellation notification.
+            await h.request("session/list", {});
+            return {};
+        });
+        const response = h.sendPrompt([{type: "text", text: "/goal Ship it"}]);
+        if (version === 1) await expect(response).resolves.toMatchObject({stopReason: "cancelled"});
+        else await expect(response).rejects.toMatchObject({code: -32800});
+        await h.promptRunFinished();
+        expect(h.backend).not.toHaveBeenCalledWith("thread/goal/set", expect.anything());
+    });
 
     it.each([{model: "default"}, {model_reasoning_effort: "medium"}])(
         "respects an explicit CODEX_CONFIG override %j on a cold resume", async codexConfig => {
@@ -197,11 +244,13 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
             exclude_slash_tmp: true, exclude_tmpdir_env_var: true,
         });
         await selectMode(version === 1 ? "workspace-write" : "agent");
+        const writableRoots = [resolve(cwd, "../cache"), join(homedir(), "build")];
         expect(await prompt(sessionId)).toMatchObject({
             approvalsReviewer: version === 1 ? "user" : "auto_review",
-            runtimeWorkspaceRoots: [cwd, "/extra"],
+            // Managed profile allowlists reject writable roots that are not workspace roots.
+            runtimeWorkspaceRoots: [cwd, "/extra", ...writableRoots],
             sandboxPolicy: {
-                type: "workspaceWrite", writableRoots: [resolve(cwd, "../cache"), join(homedir(), "build")], networkAccess: true,
+                type: "workspaceWrite", writableRoots, networkAccess: true,
                 excludeSlashTmp: true, excludeTmpdirEnvVar: true,
             },
         });

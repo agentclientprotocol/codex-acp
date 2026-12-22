@@ -112,6 +112,21 @@ describe.each([1, 2] as const)("ACP v%s recorded child replay", version => {
         await expect(JSON.stringify(childUpdates(), null, 2)).toMatchFileSnapshot(`data/subagent-replay-v${version}-transcript.json`);
     });
 
+    it.each([{}, {model: "child-model"}])("replays activity without reasoningEffort (%j)", async config => {
+        await connect();
+        const {model, reasoningEffort, ...legacy} = activity();
+        history(h, {
+            [sessionId]: {items: [{...legacy, ...config} as ThreadItem]},
+            [worker]: {items: [message("saved", "Saved child answer")]},
+        });
+        await load();
+        expect(text("Saved child answer")).toBe(true);
+        const configs = childUpdates().filter(entry => entry.update.sessionUpdate === "config_option_update");
+        expect(configs).toMatchObject(version === 1 && config.model
+            ? [{update: {configOptions: [{id: "model", currentValue: config.model}]}}]
+            : []);
+    });
+
     it("visits a conversation once even when both spawn formats and repeated assignments name it", async () => {
         await connect();
         const {reads} = history(h, {

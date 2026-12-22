@@ -26,6 +26,10 @@ export class CodexSessionToolCalls {
         this.open.delete(itemId);
     }
 
+    isOpen(itemId: string, turnId: string): boolean {
+        return this.open.get(itemId)?.turnId === turnId;
+    }
+
     restore(item: ThreadItem, completed: boolean, turnId?: string): void {
         if (!PLAIN_TOOL_CALL_ITEM_TYPES.has(item.type)) return;
         if (completed) this.complete(item.id);

@@ -6,6 +6,7 @@ import {
     connectSession,
     createTurn,
     createThread,
+    createThreadGoal,
     userMessageItem,
     itemStarted,
     itemCompleted,
@@ -21,26 +22,12 @@ import {
     type TranscriptEntry,
 } from './v2-prompt-harness';
 import type {ServerNotification} from '../../app-server';
-import type {CodexErrorInfo, ErrorNotification, ThreadGoal, TurnCompletedNotification} from '../../app-server/v2';
+import type {CodexErrorInfo, ErrorNotification, TurnCompletedNotification} from '../../app-server/v2';
 import {expectConformingV2SessionUpdates} from './v2-session-update-guard';
 import {CodexAcpServer} from '../../CodexAcpServer';
 import {deferred} from '../acp-test-utils';
 
 const typedFailureCapabilities = {_meta: {jetbrains: {air: {version: 1, capabilities: ["sessionFailure"]}}}};
-
-function createThreadGoal(overrides?: Partial<ThreadGoal>): ThreadGoal {
-    return {
-        threadId: sessionId,
-        objective: "Ship it",
-        status: "active",
-        tokenBudget: null,
-        tokensUsed: 0,
-        timeUsedSeconds: 0,
-        createdAt: 0,
-        updatedAt: 0,
-        ...overrides,
-    };
-}
 
 /** Sends a prompt and lets Codex record its user message; resolves once the prompt is answered. */
 async function insertPrompt(client: PromptSession, index: number, id = turnId) {

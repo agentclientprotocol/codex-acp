@@ -2493,49 +2493,25 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         expect(mockFixture.getAcpConnectionDump([])).toContain("Context compacted");
     });
 
-    it('handles goal slash commands through Codex app server', async () => {
-        const { mockFixture, turnStartSpy } = setupPromptFixture();
-        const goalRunSpy = vi.spyOn(mockFixture.getCodexAppServerClient(), "runGoalSet")
-            .mockImplementation(async (_params, _onTurnStarted, _runtimeEffectsGraceMs, onGoalSet) => {
-                onGoalSet?.(createThreadGoal());
-                return {
-                    threadId: "session-id",
-                    turn: createTurn("goal-turn-id", "completed"),
-                };
+    it('handles goal slash commands without starting a continuation when Codex starts no turn', async () => {
+        const {mockFixture, turnStartSpy} = setupPromptFixture();
+        const appServer = mockFixture.getCodexAppServerClient();
+        const goalRunSpy = vi.spyOn(appServer, "runGoalSet").mockResolvedValue(null);
+        const goalClearSpy = vi.spyOn(appServer, "runGoalClear").mockResolvedValue(undefined);
+
+        for (const command of ["Ship the migration and keep tests green", "pause", "resume", "clear"]) {
+            const response = await mockFixture.getCodexAcpAgent().prompt({
+                sessionId: "session-id",
+                prompt: [{type: "text", text: `/goal ${command}`}],
             });
-        const goalClearSpy = vi.spyOn(mockFixture.getCodexAppServerClient(), "runGoalClear")
-            .mockResolvedValue(undefined);
+            expect(response.stopReason).toBe("end_turn");
+        }
 
-        await mockFixture.getCodexAcpAgent().prompt({
-            sessionId: "session-id",
-            prompt: [{ type: "text", text: "/goal Ship the migration and keep tests green" }],
-        });
-        await mockFixture.getCodexAcpAgent().prompt({
-            sessionId: "session-id",
-            prompt: [{ type: "text", text: "/goal pause" }],
-        });
-        await mockFixture.getCodexAcpAgent().prompt({
-            sessionId: "session-id",
-            prompt: [{ type: "text", text: "/goal resume" }],
-        });
-        await mockFixture.getCodexAcpAgent().prompt({
-            sessionId: "session-id",
-            prompt: [{ type: "text", text: "/goal clear" }],
-        });
-
-        expect(goalRunSpy).toHaveBeenNthCalledWith(1, {
-            threadId: "session-id",
-            objective: "Ship the migration and keep tests green",
-            status: "active",
-        }, expect.any(Function));
-        expect(goalRunSpy).toHaveBeenNthCalledWith(2, {
-            threadId: "session-id",
-            status: "paused",
-        }, undefined, undefined, expect.any(Function));
-        expect(goalRunSpy).toHaveBeenNthCalledWith(3, {
-            threadId: "session-id",
-            status: "active",
-        }, expect.any(Function));
+        expect(goalRunSpy.mock.calls.map(([params]) => params)).toEqual([
+            {threadId: "session-id", objective: "Ship the migration and keep tests green", status: "active"},
+            {threadId: "session-id", status: "paused"},
+            {threadId: "session-id", status: "active"},
+        ]);
         expect(goalClearSpy).toHaveBeenCalledWith({ threadId: "session-id" });
         expect(turnStartSpy).not.toHaveBeenCalled();
     });
@@ -2850,7 +2826,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
                 threadId: "session-id",
                 objective: "Ship the migration and keep tests green",
                 status: "active",
-            }, undefined, undefined).finally(() => {
+            }).finally(() => {
                 resultSettled = true;
             });
 
@@ -2926,7 +2902,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             threadId: "session-id",
             objective: "Ship the migration and keep tests green",
             status: "active",
-        }, undefined, undefined).finally(() => {
+        }).finally(() => {
             resultSettled = true;
         });
 
@@ -2993,7 +2969,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
                 threadId: "session-id",
                 objective: "Ship the migration and keep tests green",
                 status: "active",
-            }, undefined, undefined).finally(() => {
+            }).finally(() => {
                 resultSettled = true;
             });
 
@@ -3155,7 +3131,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
                 threadId: "session-id",
                 objective: "Ship the migration and keep tests green",
                 status: "active",
-            }, undefined, undefined).finally(() => {
+            }).finally(() => {
                 resultSettled = true;
             });
 
@@ -3304,11 +3280,11 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         }, controller.signal);
 
         await vi.waitFor(() => {
-            expect(goalRunSpy).toHaveBeenCalledWith({
+            expect(goalRunSpy.mock.calls[0]?.[0]).toEqual({
                 threadId: "session-id",
                 objective: "Ship the migration and keep tests green",
                 status: "active",
-            }, expect.any(Function));
+            });
         });
 
         controller.abort();
@@ -3394,83 +3370,11 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         await expect(promptPromise).resolves.toMatchObject({stopReason: "cancelled"});
     });
 
-    it('controls an active goal through the out-of-band session extension', async () => {
-        const { mockFixture, sessionState, turnStartSpy } = setupPromptFixture();
-        // @ts-expect-error - registering local session state for the extension request path
-        mockFixture.getCodexAcpAgent().sessions.set("session-id", sessionState);
-        const pausedGoal = createThreadGoal({status: "paused", timeUsedSeconds: 12});
-        const activeGoal = createThreadGoal({status: "active", timeUsedSeconds: 12});
-        const setGoalSpy = vi.spyOn(mockFixture.getCodexAcpClient(), "setGoal")
-            .mockImplementation(async (_sessionId, _objective, _onTurnStarted, onGoalSet) => {
-                onGoalSet?.(activeGoal);
-                return null;
-            });
-        const setStatusSpy = vi.spyOn(mockFixture.getCodexAcpClient(), "setGoalStatus")
-            .mockResolvedValue(pausedGoal);
-        const resumeGoalSpy = vi.spyOn(mockFixture.getCodexAcpClient(), "resumeGoal")
-            .mockImplementation(async (_sessionId, _onTurnStarted, onGoalSet) => {
-                onGoalSet?.(activeGoal);
-                return null;
-            });
-        const clearGoalSpy = vi.spyOn(mockFixture.getCodexAcpClient(), "clearGoal").mockResolvedValue(undefined);
-        const getGoalSpy = vi.spyOn(mockFixture.getCodexAcpClient(), "getGoal").mockResolvedValue(activeGoal);
-        mockFixture.clearAcpConnectionDump();
-
-        await expect(mockFixture.getCodexAcpAgent().extMethod(GOAL_CONTROL_METHOD, {
-            sessionId: "session-id",
-            action: "set",
-            objective: "Replace the objective",
-        })).resolves.toEqual({});
-        await expect(mockFixture.getCodexAcpAgent().extMethod(GOAL_CONTROL_METHOD, {
-            sessionId: "session-id",
-            action: "pause",
-        })).resolves.toEqual({});
-        await expect(mockFixture.getCodexAcpAgent().extMethod(GOAL_CONTROL_METHOD, {
-            sessionId: "session-id",
-            action: "resume",
-        })).resolves.toEqual({});
-        await expect(mockFixture.getCodexAcpAgent().extMethod(GOAL_CONTROL_METHOD, {
-            sessionId: "session-id",
-            action: "clear",
-        })).resolves.toEqual({});
-
-        expect(setGoalSpy).toHaveBeenCalledWith("session-id", "Replace the objective");
-        expect(setStatusSpy).toHaveBeenNthCalledWith(1, "session-id", "paused");
-        expect(resumeGoalSpy).toHaveBeenCalledWith("session-id", undefined, expect.any(Function));
-        expect(clearGoalSpy).toHaveBeenCalledWith("session-id");
-        expect(getGoalSpy).not.toHaveBeenCalled();
-        expect(turnStartSpy).not.toHaveBeenCalled();
-        const goalUpdates = mockFixture.getAcpConnectionEvents([]).filter(event =>
-            event.method === "sessionUpdate"
-            && "args" in event
-            && event.args[0]?.update?.sessionUpdate === "session_info_update"
-        );
-        expect(goalUpdates).toEqual(expect.arrayContaining([
-            expect.objectContaining({
-                args: [expect.objectContaining({
-                    update: expect.objectContaining({
-                        _meta: {jetbrains: {air: {version: 1, goal: expect.objectContaining({status: "paused"})}}},
-                    }),
-                })],
-            }),
-            expect.objectContaining({
-                args: [expect.objectContaining({
-                    update: expect.objectContaining({
-                        _meta: {jetbrains: {air: {version: 1, goal: expect.objectContaining({status: "active"})}}},
-                    }),
-                })],
-            }),
-            expect.objectContaining({
-                args: [expect.objectContaining({
-                    update: expect.objectContaining({
-                        _meta: {jetbrains: {air: {version: 1, goal: null}}},
-                    }),
-                })],
-            }),
-        ]));
-    });
-
-    it('does not start a continuation turn when goal set routes no app-server turn', async () => {
+    it.each([
+        {actions: ["set"]},
+        {actions: ["resume"]},
+        {actions: ["set", "pause"]},
+    ])('leaves goal continuation to Codex after $actions during a prompt', async ({actions}) => {
         const {mockFixture, sessionState, turnStartSpy} = setupPromptFixture();
         // @ts-expect-error - registering local session state for the extension request path
         mockFixture.getCodexAcpAgent().sessions.set("session-id", sessionState);
@@ -3478,8 +3382,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         vi.spyOn(mockFixture.getCodexAppServerClient(), "awaitTurnCompleted")
             .mockReset()
             .mockReturnValueOnce(activeTurnCompleted.promise);
-        const goal = createThreadGoal({objective: "Finish the migration", status: "active"});
-        const setGoalSpy = vi.spyOn(mockFixture.getCodexAcpClient(), "setGoal").mockResolvedValue(null);
+        vi.spyOn(mockFixture.getCodexAppServerClient(), "runGoalSet").mockResolvedValue(null);
 
         const activePrompt = mockFixture.getCodexAcpAgent().prompt({
             sessionId: "session-id",
@@ -3487,21 +3390,18 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         });
         await vi.waitFor(() => expect(turnStartSpy).toHaveBeenCalledTimes(1));
 
-        // Codex 0.156.1 continues an active goal on its own; codex-acp must not race it with a
-        // synthetic "Continue working toward the active goal." turn of its own.
-        await expect(mockFixture.getCodexAcpAgent().extMethod(GOAL_CONTROL_METHOD, {
-            sessionId: "session-id",
-            action: "set",
-            objective: goal.objective,
-        })).resolves.toEqual({});
-        expect(setGoalSpy).toHaveBeenCalledWith("session-id", goal.objective);
-        expect(turnStartSpy).toHaveBeenCalledTimes(1);
+        for (const action of actions) {
+            await expect(mockFixture.getCodexAcpAgent().extMethod(GOAL_CONTROL_METHOD, {
+                sessionId: "session-id", action, ...(action === "set" && {objective: "Finish the migration"}),
+            })).resolves.toEqual({});
+        }
 
         activeTurnCompleted.resolve({
             threadId: "session-id",
             turn: createTurn("turn-id", "completed"),
         });
         await expect(activePrompt).resolves.toMatchObject({stopReason: "end_turn"});
+        expect(turnStartSpy).toHaveBeenCalledTimes(1);
     });
 
     it('serializes a steering turn-start behind an in-flight v2 prompt', async () => {
@@ -3566,93 +3466,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         }));
     });
 
-    it('does not start a continuation turn when resume routes no app-server turn', async () => {
-        const {mockFixture, sessionState, turnStartSpy} = setupPromptFixture();
-        // @ts-expect-error - registering local session state for the extension request path
-        mockFixture.getCodexAcpAgent().sessions.set("session-id", sessionState);
-        const goal = createThreadGoal({objective: "Finish the migration", status: "active"});
-        const resumeGoalSpy = vi.spyOn(mockFixture.getCodexAcpClient(), "resumeGoal")
-            .mockImplementation(async (_sessionId, _onTurnStarted, onGoalSet) => {
-                onGoalSet?.(goal);
-                return null;
-            });
-
-        await expect(mockFixture.getCodexAcpAgent().extMethod(GOAL_CONTROL_METHOD, {
-            sessionId: "session-id",
-            action: "resume",
-        })).resolves.toEqual({});
-
-        expect(resumeGoalSpy).toHaveBeenCalledWith("session-id", undefined, expect.any(Function));
-        expect(turnStartSpy).not.toHaveBeenCalled();
-    });
-
-    it('does not start queued goal work after the goal is paused', async () => {
-        const {mockFixture, sessionState, turnStartSpy} = setupPromptFixture();
-        // @ts-expect-error - registering local session state for the extension request path
-        mockFixture.getCodexAcpAgent().sessions.set("session-id", sessionState);
-        const activeTurnCompleted = deferred<TurnCompletedNotification>();
-        vi.spyOn(mockFixture.getCodexAppServerClient(), "awaitTurnCompleted")
-            .mockReset()
-            .mockReturnValue(activeTurnCompleted.promise);
-        const goal = createThreadGoal({objective: "Finish the migration", status: "active"});
-        vi.spyOn(mockFixture.getCodexAcpClient(), "setGoal")
-            .mockImplementation(async (_sessionId, _objective, _onTurnStarted, onGoalSet) => {
-                onGoalSet?.(goal);
-                return null;
-            });
-        vi.spyOn(mockFixture.getCodexAcpClient(), "setGoalStatus")
-            .mockResolvedValue(createThreadGoal({objective: goal.objective, status: "paused"}));
-
-        const activePrompt = mockFixture.getCodexAcpAgent().prompt({
-            sessionId: "session-id",
-            prompt: [{type: "text", text: "Work already in progress"}],
-        });
-        await vi.waitFor(() => expect(turnStartSpy).toHaveBeenCalledTimes(1));
-        const setGoal = mockFixture.getCodexAcpAgent().extMethod(GOAL_CONTROL_METHOD, {
-            sessionId: "session-id",
-            action: "set",
-            objective: goal.objective,
-        });
-        await flushAsyncWork();
-        await mockFixture.getCodexAcpAgent().extMethod(GOAL_CONTROL_METHOD, {
-            sessionId: "session-id",
-            action: "pause",
-        });
-
-        activeTurnCompleted.resolve({
-            threadId: "session-id",
-            turn: createTurn("turn-id", "completed"),
-        });
-        await expect(activePrompt).resolves.toMatchObject({stopReason: "end_turn"});
-        await expect(setGoal).resolves.toEqual({});
-        expect(turnStartSpy).toHaveBeenCalledTimes(1);
-    });
-
-    it('does not duplicate an app-server-routed goal turn', async () => {
-        const {mockFixture, sessionState, turnStartSpy} = setupPromptFixture();
-        // @ts-expect-error - registering local session state for the extension request path
-        mockFixture.getCodexAcpAgent().sessions.set("session-id", sessionState);
-        const goal = createThreadGoal({objective: "Finish the migration", status: "active"});
-        vi.spyOn(mockFixture.getCodexAcpClient(), "setGoal")
-            .mockImplementation(async (_sessionId, _objective, _onTurnStarted, onGoalSet) => {
-                onGoalSet?.(goal);
-                return {
-                    threadId: "session-id",
-                    turn: createTurn("routed-goal-turn", "completed"),
-                };
-            });
-        const getGoal = vi.spyOn(mockFixture.getCodexAcpClient(), "getGoal");
-
-        await expect(mockFixture.getCodexAcpAgent().extMethod(GOAL_CONTROL_METHOD, {
-            sessionId: "session-id",
-            action: "set",
-            objective: goal.objective,
-        })).resolves.toEqual({});
-
-        expect(getGoal).not.toHaveBeenCalled();
-        expect(turnStartSpy).not.toHaveBeenCalled();
-    });
-
     it('ignores an older goal refresh that completes after a newer refresh', async () => {
         const mockFixture = createCodexMockTestFixture();
         const codexAcpAgent = mockFixture.getCodexAcpAgent();
@@ -3668,10 +3481,10 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             .mockReturnValueOnce(currentResponse.promise);
 
         // @ts-expect-error - exercising the private refresh interleaving directly
-        const stalePublish = codexAcpAgent.publishCurrentGoal(sessionState, 0, true);
+        const stalePublish = codexAcpAgent.publishCurrentGoal(sessionState, 0);
         await vi.waitFor(() => expect(getGoal).toHaveBeenCalledTimes(1));
         // @ts-expect-error - exercising the private refresh interleaving directly
-        const currentPublish = codexAcpAgent.publishCurrentGoal(sessionState, 0, true);
+        const currentPublish = codexAcpAgent.publishCurrentGoal(sessionState, 0);
         currentResponse.resolve(currentGoal);
         await currentPublish;
         staleResponse.resolve(staleGoal);
@@ -3743,134 +3556,6 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         });
         await flushAsyncWork();
         expect(mockFixture.getAcpConnectionDump([])).not.toContain("leaked goal output");
-    });
-
-    it('does not hang when goal set starts no continuation turn', async () => {
-        const mockFixture = createCodexMockTestFixture();
-        const codexAppServerClient = mockFixture.getCodexAppServerClient();
-        const goal = createThreadGoal({updatedAt: 1710000300});
-        const threadGoalSetSpy = vi.spyOn(codexAppServerClient, "threadGoalSet")
-            .mockResolvedValue({ goal });
-        const awaitTurnCompletedSpy = vi.spyOn(codexAppServerClient, "awaitTurnCompleted");
-        let resultSettled = false;
-
-        const resultPromise = codexAppServerClient.runGoalSet({
-            threadId: "session-id",
-            objective: "Ship the migration and keep tests green",
-            status: "active",
-        }, undefined, 0).finally(() => {
-            resultSettled = true;
-        });
-
-        await vi.waitFor(() => {
-            expect(threadGoalSetSpy).toHaveBeenCalledWith({
-                threadId: "session-id",
-                objective: "Ship the migration and keep tests green",
-                status: "active",
-            });
-        });
-        await flushAsyncWork();
-        expect(resultSettled).toBe(false);
-
-        mockFixture.sendServerNotification({
-            method: "thread/goal/updated",
-            params: {
-                threadId: "session-id",
-                turnId: null,
-                goal,
-            },
-        });
-
-        await expect(resultPromise).resolves.toBeNull();
-        expect(awaitTurnCompletedSpy).not.toHaveBeenCalled();
-    });
-
-    it('keeps goal set pending after elapsed startup time until a turn is routed', async () => {
-        vi.useFakeTimers();
-        try {
-            const mockFixture = createCodexMockTestFixture();
-            const codexAppServerClient = mockFixture.getCodexAppServerClient();
-            const goal = createThreadGoal({updatedAt: 1710000400});
-            vi.spyOn(codexAppServerClient, "threadGoalSet")
-                .mockResolvedValue({ goal });
-            const awaitTurnCompletedSpy = vi.spyOn(codexAppServerClient, "awaitTurnCompleted")
-                .mockResolvedValue({
-                    threadId: "session-id",
-                    turn: createTurn("goal-turn-id", "completed"),
-                });
-            let resultSettled = false;
-
-            const resultPromise = codexAppServerClient.runGoalSet({
-                threadId: "session-id",
-                objective: "Ship the migration and keep tests green",
-                status: "active",
-            }, undefined, undefined).finally(() => {
-                resultSettled = true;
-            });
-
-            await Promise.resolve();
-            await vi.advanceTimersByTimeAsync(10_000);
-            await Promise.resolve();
-            expect(resultSettled).toBe(false);
-
-            mockFixture.sendServerNotification({
-                method: "thread/goal/updated",
-                params: {
-                    threadId: "session-id",
-                    turnId: null,
-                    goal,
-                },
-            });
-            await Promise.resolve();
-            expect(resultSettled).toBe(false);
-
-            mockFixture.sendServerNotification({
-                method: "item/agentMessage/delta",
-                params: {
-                    threadId: "session-id",
-                    turnId: "goal-turn-id",
-                    itemId: "goal-message-id",
-                    delta: "late goal output",
-                },
-            });
-
-            await Promise.resolve();
-            await Promise.resolve();
-            await vi.advanceTimersByTimeAsync(0);
-            expect(resultSettled).toBe(false);
-
-            mockFixture.sendServerNotification(createTurnCompletedNotification("session-id", "goal-turn-id"));
-            await vi.advanceTimersByTimeAsync(0);
-            await expect(resultPromise).resolves.toMatchObject({
-                threadId: "session-id",
-                turn: {
-                    id: "goal-turn-id",
-                    status: "completed",
-                },
-            });
-            expect(awaitTurnCompletedSpy).not.toHaveBeenCalled();
-        } finally {
-            vi.useRealTimers();
-        }
-    });
-
-    it('completes the /goal command without a continuation turn when app server starts no turn', async () => {
-        const { mockFixture, turnStartSpy } = setupPromptFixture();
-        const goalRunSpy = vi.spyOn(mockFixture.getCodexAppServerClient(), "runGoalSet")
-            .mockResolvedValue(null);
-
-        const response = await mockFixture.getCodexAcpAgent().prompt({
-            sessionId: "session-id",
-            prompt: [{ type: "text", text: "/goal Ship the migration and keep tests green" }],
-        });
-
-        expect(response.stopReason).toBe("end_turn");
-        expect(goalRunSpy).toHaveBeenCalledWith({
-            threadId: "session-id",
-            objective: "Ship the migration and keep tests green",
-            status: "active",
-        }, expect.any(Function));
-        expect(turnStartSpy).not.toHaveBeenCalled();
     });
 
     it('reports missing goal slash command input', async () => {

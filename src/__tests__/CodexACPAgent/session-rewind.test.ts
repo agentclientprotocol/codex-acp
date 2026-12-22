@@ -333,12 +333,21 @@ describe("_session/rewind", () => {
         expect(revertParams).toEqual([]);
     });
 
-    it.each([
-        ["set", {action: "set", objective: "Ship"}, "setGoal", false],
-        ["resume", {action: "resume"}, "resumeGoal", false],
-        ["pause", {action: "pause"}, "setGoalStatus", true],
-        ["clear", {action: "clear"}, "clearGoal", true],
-    ] as const)("goal action %s during the rewind", async (_name, params, method, allowed) => {
+    it("reports busy only while Codex applies permissions for a goal", async () => {
+        await connect();
+        await client.request("session/set_mode", {sessionId, modeId: "read-only"});
+        let duringUpdate;
+        client.setCodexResponse("thread/settings/update", async () => {
+            duringUpdate = await rewind("before:turn-2");
+            throw new Error("Settings failed");
+        });
+        await expect(client.request("_session/goal", {sessionId, action: "resume"})).rejects.toMatchObject({code: -32603});
+        expect(duringUpdate).toEqual({rewound: false, reason: "busy"});
+        expect(revertParams).toEqual([]);
+        await expect(rewind("before:turn-2")).resolves.toEqual({rewound: true});
+    });
+
+    it.each(["set", "resume", "pause", "clear"])("goal action %s during the rewind", async action => {
         await connect();
         let finishRevert: () => void = () => {};
         const reverting = new Promise<void>(resolve => { finishRevert = resolve; });
@@ -347,17 +356,14 @@ describe("_session/rewind", () => {
             cut(revertRequest.beforeTurnId);
             return {thread: createThread(), turnsBackwardsCursor: null, itemsBackwardsCursor: null};
         };
-        const codexAcpClient = (client.agent as unknown as {codexAcpClient: Record<string, () => Promise<unknown>>}).codexAcpClient;
-        const goalCalls = vi.spyOn(codexAcpClient, method).mockResolvedValue(
-            method === "setGoalStatus"
-                ? {threadId: sessionId, objective: "Ship", status: "paused", tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1}
-                : undefined,
-        );
+        const goalCalls = action === "clear"
+            ? vi.spyOn(client.appServer, "runGoalClear").mockResolvedValue(undefined)
+            : vi.spyOn(client.appServer, "runGoalSet").mockResolvedValue(null);
         const rewinding = rewind("before:turn-2");
         await vi.waitFor(() => expect(revertParams).toHaveLength(1));
 
-        const goal = client.request("_session/goal", {sessionId, ...params});
-        if (allowed) {
+        const goal = client.request("_session/goal", {sessionId, action, ...(action === "set" && {objective: "Ship"})});
+        if (action === "pause" || action === "clear") {
             await expect(goal).resolves.toEqual({});
             expect(goalCalls).toHaveBeenCalledTimes(1);
         } else {

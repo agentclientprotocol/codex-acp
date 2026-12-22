@@ -3,6 +3,7 @@ import {AppServerConnectionLostError, ConnectionLoss} from "./app-server-recover
 import {explainCodexError} from "./CodexErrorExplanations";
 import {isThreadNotMaterializedError} from "./CodexThreadErrors";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
+import {settledWithin} from "./StdUtils";
 import {McpOauthCompletions} from "./mcp/McpOauthCompletions";
 import {McpStartupTracker} from "./mcp/McpStartupTracker";
 import type {
@@ -164,6 +165,7 @@ const ToolRequestUserInputRequest = new RequestType<
 >('item/tool/requestUserInput');
 
 const GOAL_RUNTIME_EFFECTS_GRACE_MS = 1_000;
+const THREAD_UNLOAD_TIMEOUT_MS = 10_000;
 
 /** The number of turns in one page of a full history read. */
 const HISTORY_PAGE_TURNS = 5;
@@ -214,6 +216,7 @@ export class CodexAppServerClient {
     private readonly threadGoalUpdateCaptures = new Map<string, Set<(event: ThreadGoalUpdatedNotification) => void>>();
     private readonly threadGoalClearedCaptures = new Map<string, Set<() => void>>();
     private readonly threadSettings = new Map<string, ThreadSettings>();
+    private readonly unloadOnUnsubscribe = new Set<string>();
     private readonly staleTurnIds = new Map<string, Set<string>>();
     private readonly runningTurnIds = new Map<string, string>();
     private readonly leakedReviewErrors = new Map<string, {error: TurnError, failedTurnIds: Set<string>}>();
@@ -260,6 +263,9 @@ export class CodexAppServerClient {
             }
             if (serverNotification.method === "thread/settings/updated") {
                 this.threadSettings.set(serverNotification.params.threadId, serverNotification.params.threadSettings);
+            }
+            if (serverNotification.method === "thread/closed") {
+                this.unloadOnUnsubscribe.delete(serverNotification.params.threadId);
             }
             const routing = extractTurnRouting(serverNotification);
             if (this.handleStaleTurnNotification(serverNotification, routing)) {
@@ -456,8 +462,6 @@ export class CodexAppServerClient {
     async runGoalSet(
         params: ThreadGoalSetParams,
         onTurnStarted?: (turnId: string) => void,
-        runtimeEffectsGraceMs = GOAL_RUNTIME_EFFECTS_GRACE_MS,
-        onGoalSet?: (goal: ThreadGoal) => void,
         onAccepted?: () => void,
     ): Promise<TurnCompletedNotification | null> {
         let goalTurnId: string | null = null;
@@ -482,7 +486,7 @@ export class CodexAppServerClient {
         });
         let goalUpdateHandled = false;
         let expectedGoal: ThreadGoal | null = null;
-        const noGoalTurnStarted = this.createNoGoalTurnStartedPromise(runtimeEffectsGraceMs);
+        const noGoalTurnStarted = this.createNoGoalTurnStartedPromise();
         const capturedGoalUpdates: Array<ThreadGoalUpdatedNotification> = [];
         const releaseRoutingCapture = this.captureTurnRoutings(params.threadId, (turnId) => {
             if (!goalUpdateHandled || goalTurnId !== null) {
@@ -515,7 +519,6 @@ export class CodexAppServerClient {
             // ends up running.
             onAccepted?.();
             expectedGoal = goalSetResponse.goal;
-            onGoalSet?.(expectedGoal);
             if (capturedGoalUpdates.some(event => goalsMatch(event.goal, expectedGoal!))) {
                 goalUpdateHandled = true;
                 resolveGoalUpdateHandled();
@@ -569,9 +572,7 @@ export class CodexAppServerClient {
         }
     }
 
-    private createNoGoalTurnStartedPromise(
-        runtimeEffectsGraceMs: number,
-    ): {
+    private createNoGoalTurnStartedPromise(): {
         promise: Promise<null>,
         release: () => void,
         goalUpdated: () => void,
@@ -601,7 +602,7 @@ export class CodexAppServerClient {
             if (released || resolved || !goalUpdated || activeAfterGoalUpdate || timeout !== null) {
                 return;
             }
-            timeout = setTimeout(resolveNoTurn, runtimeEffectsGraceMs);
+            timeout = setTimeout(resolveNoTurn, GOAL_RUNTIME_EFFECTS_GRACE_MS);
         };
         const release = () => {
             if (released) {
@@ -878,7 +879,24 @@ export class CodexAppServerClient {
     }
 
     async threadUnsubscribe(params: ThreadUnsubscribeParams): Promise<ThreadUnsubscribeResponse> {
-        return await this.sendRequest({ method: "thread/unsubscribe", params: params });
+        const {threadId} = params;
+        const response = await this.sendRequest<ThreadUnsubscribeResponse>({method: "thread/unsubscribe", params});
+        // Codex can acknowledge before shutdown finishes. If thread/closed came first, it already removed the id.
+        if (!this.unloadOnUnsubscribe.delete(threadId) || response.status !== "unsubscribed") return response;
+
+        let resolveClosed!: () => void;
+        const closed = new Promise<void>(resolve => { resolveClosed = resolve; });
+        const release = this.onClientTransportEvent(event => {
+            if (event.eventType === "notification" && event.method === "thread/closed"
+                && event.params.threadId === threadId) resolveClosed();
+        });
+        const wait = settledWithin(closed, THREAD_UNLOAD_TIMEOUT_MS);
+        const result = await this.waitWhileConnected("the thread to close", wait, () => {
+            release();
+            resolveClosed();
+        });
+        if (result === "pending") throw new Error(`Timed out waiting for Codex to close thread ${threadId}`);
+        return response;
     }
 
     async threadCompactStart(params: ThreadCompactStartParams): Promise<ThreadCompactStartResponse> {
@@ -1412,6 +1430,10 @@ export class CodexAppServerClient {
         } catch (err) {
             throw err instanceof Error ? explainCodexError(err, {codexHome: this.codexHome}) : err;
         }
+        if ((request.method === "thread/start" || request.method === "thread/resume" || request.method === "thread/fork")
+            && request.params.config?.["thread_unload_delay_secs"] === 0) {
+            this.unloadOnUnsubscribe.add(result.thread.id);
+        }
         for (const callback of this.codexEventHandlers) {
             callback({ eventType: "response", ...result});
         }
@@ -1463,18 +1485,6 @@ type DistributiveOmit<T, K extends keyof any> = T extends any
     ? Omit<T, K>
     : never;
 
-export interface ExperimentalThreadSettingsUpdateParams {
-    threadId: string;
-    collaborationMode: {
-        mode: "default" | "plan";
-        settings: {
-            model: string;
-            reasoning_effort: string | null;
-            developer_instructions: string | null;
-        };
-    };
-}
-
 // These fields are generated with `generate-ts --experimental`; `npm run generate-types` uses the stable schema.
 type ExperimentalThreadPermissions = {
     activePermissionProfile?: ActivePermissionProfile | null;
@@ -1502,6 +1512,9 @@ export type ExperimentalThreadStartParams = ThreadStartParams & ExperimentalPerm
 };
 export type ExperimentalThreadResumeParams = ThreadResumeParams & ExperimentalPermissionParams;
 export type ExperimentalTurnStartParams = TurnStartParams & ExperimentalPermissionParams;
+export type ExperimentalThreadSettingsUpdateParams = Pick<ExperimentalTurnStartParams,
+    "threadId" | "approvalPolicy" | "approvalsReviewer" | "sandboxPolicy" | "permissions"
+> & {collaborationMode?: ThreadSettings["collaborationMode"] | null};
 
 // `thread/sample` is an experimental app-server method missing from the stable generated schema.
 export type ThreadSampleParams = {

@@ -54,7 +54,6 @@ import type {
     SandboxWorkspaceWrite,
     Thread,
     ThreadGoal,
-    ThreadGoalStatus,
     ThreadSourceKind,
     ThreadItem,
     ThreadItemEntry,
@@ -66,6 +65,7 @@ import type {
 } from "./app-server/v2";
 import packageJson from "../package.json";
 import type {AuthenticationStatusResponse} from "./AcpExtensions";
+import type {SessionState} from "./CodexAcpServer";
 import {
     agentConfiguredProviderStatus, type AuthStatus, configuredProviderAuthState, type ConfiguredAuthState, gatewayStatus,
 } from "./AuthStatusMeta";
@@ -1309,56 +1309,45 @@ export class CodexAcpClient {
         return response?.goal ?? null;
     }
 
-    async setGoal(
-        sessionId: string,
-        objective: string,
-        onTurnStarted?: (turnId: string) => void,
-        onGoalSet?: (goal: ThreadGoal) => void,
-        onAccepted?: () => void,
+    async activateGoal(
+        session: SessionState,
+        options: {
+            objective: string | undefined;
+            signal?: AbortSignal | undefined;
+            onTurnStarted?: (turnId: string) => void;
+            onAccepted?: (() => void) | undefined;
+        },
     ): Promise<TurnCompletedNotification | null> {
-        const params = {
-            threadId: sessionId,
-            objective,
+        const threadId = session.sessionId;
+        // Codex starts goal turns itself, without the turn/start that normally carries the selected mode.
+        let mode = AgentMode.selected(session);
+        while (mode) {
+            const start = Symbol("goalStart");
+            session.pendingGoalStart = start;
+            try {
+                await this.codexClient.threadSettingsUpdate({threadId, ...mode.permissionSettings});
+                if (options.signal?.aborted || session.pendingGoalStart !== start) return null;
+            } finally {
+                if (session.pendingGoalStart === start) delete session.pendingGoalStart;
+            }
+            if (mode === session.agentMode) break;
+            mode = AgentMode.selected(session);
+        }
+        return await this.codexClient.runGoalSet({
+            threadId,
             status: "active",
-        } as const;
-        if (onGoalSet === undefined && onAccepted === undefined) {
-            return await this.codexClient.runGoalSet(params, onTurnStarted);
-        }
-        return await this.codexClient.runGoalSet(params, onTurnStarted, undefined, onGoalSet, onAccepted);
+            ...(options.objective !== undefined && {objective: options.objective}),
+        }, options.onTurnStarted, options.onAccepted);
     }
 
-    async setGoalStatus(sessionId: string, status: ThreadGoalStatus): Promise<ThreadGoal> {
-        let updatedGoal: ThreadGoal | null = null;
-        await this.codexClient.runGoalSet({
-            threadId: sessionId,
-            status,
-        }, undefined, undefined, (goal) => {
-            updatedGoal = goal;
-        });
-        if (updatedGoal === null) {
-            throw new Error(`Goal update for session ${sessionId} returned no goal`);
-        }
-        return updatedGoal;
+    async pauseGoal(session: SessionState): Promise<void> {
+        delete session.pendingGoalStart;
+        await this.codexClient.runGoalSet({threadId: session.sessionId, status: "paused"});
     }
 
-    async resumeGoal(
-        sessionId: string,
-        onTurnStarted?: (turnId: string) => void,
-        onGoalSet?: (goal: ThreadGoal) => void,
-        onAccepted?: () => void,
-    ): Promise<TurnCompletedNotification | null> {
-        const params = {
-            threadId: sessionId,
-            status: "active",
-        } as const;
-        if (onGoalSet === undefined && onAccepted === undefined) {
-            return await this.codexClient.runGoalSet(params, onTurnStarted);
-        }
-        return await this.codexClient.runGoalSet(params, onTurnStarted, undefined, onGoalSet, onAccepted);
-    }
-
-    async clearGoal(sessionId: string): Promise<void> {
-        await this.codexClient.runGoalClear({threadId: sessionId});
+    async clearGoal(session: SessionState): Promise<void> {
+        delete session.pendingGoalStart;
+        await this.codexClient.runGoalClear({threadId: session.sessionId});
     }
 
     async awaitMcpServerStartup(
@@ -1417,10 +1406,6 @@ export class CodexAcpClient {
                 skippedMcpServers,
             });
         }
-        if (serversToConfigure.length === 0) {
-            return {config, skippedMcpServers, ...permissionProfileMetadata};
-        }
-
         const prepared = await Promise.all(serversToConfigure.map(prepareMcpServer));
         const configured = prepared.filter(server => "config" in server);
         const failures = prepared.flatMap(server => "failure" in server ? [server.failure] : []);
@@ -1432,10 +1417,14 @@ export class CodexAcpClient {
                 ...(configured.some(server => server.bridged) && {
                     features: {...(isJsonObject(features) ? features : {}), [STATELESS_MCP_FEATURE]: true},
                 }),
-                ...(configured.length > 0 && {mcp_servers: {
-                    ...(isJsonObject(localServers) ? localServers : {}),
-                    ...Object.fromEntries(configured.map(({name, config}) => [name, config])),
-                }}),
+                ...(configured.length > 0 && {
+                    mcp_servers: {
+                        ...(isJsonObject(localServers) ? localServers : {}),
+                        ...Object.fromEntries(configured.map(({name, config}) => [name, config])),
+                    },
+                    // Stop session-scoped MCP servers as soon as the thread is unsubscribed.
+                    thread_unload_delay_secs: 0,
+                }),
             },
             skippedMcpServers,
             ...(failures.length > 0 && {mcpStartupFailures: failures}),
@@ -1683,14 +1672,15 @@ export class CodexAcpClient {
     ): Promise<TurnCompletedNotification | null> {
         const input = buildPromptItems(request.prompt);
         const effort = modelId.effort as ReasoningEffort | null; //TODO remove unsafe conversion
+        // Codex treats configured writable roots as workspace roots, and a managed profile allowlist rejects
+        // writable roots outside them. See docs/permissions.md.
+        const writableRoots = agentMode?.sandboxPolicy?.type === "workspaceWrite" ? agentMode.sandboxPolicy.writableRoots : [];
         return await this.runPromptTurn({
             threadId: request.sessionId,
             input: input,
             // A live resume can keep old roots. Send the current set separately from persistent write grants.
-            runtimeWorkspaceRoots: [cwd, ...additionalDirectories],
-            ...(agentMode && {approvalPolicy: agentMode.approvalPolicy, approvalsReviewer: agentMode.approvalsReviewer}),
-            ...(agentMode?.sandboxPolicy && {sandboxPolicy: agentMode.sandboxPolicy}),
-            ...(agentMode?.permissionProfileId && {permissions: agentMode.permissionProfileId}),
+            runtimeWorkspaceRoots: [...new Set([cwd, ...additionalDirectories, ...writableRoots])],
+            ...agentMode?.permissionSettings,
             summary: disableSummary ? "none" : "auto",
             effort: effort,
             model: modelId.model,
