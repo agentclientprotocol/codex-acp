@@ -3,7 +3,7 @@ import {homedir, tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {afterEach, describe, expect, it, onTestFinished, vi} from "vitest";
 import {OPENAI_PROVIDER_ID} from "../../CodexAcpClient";
-import {createTestModel} from "../acp-test-utils";
+import {createTestModel, deferred} from "../acp-test-utils";
 import {codexResponse, connectSession, createThread, createThreadGoal, createTurn, cwd, sessionId, turnCompleted, turnStarted, userMessageItem, type PromptSession} from "./v2-prompt-harness";
 
 vi.mock("../../ModelCatalog", async (importOriginal) => ({
@@ -105,6 +105,8 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
             await h.promptRunFinished();
         }
         await selectMode(mode);
+        const settings = {threadId: sessionId, approvalPolicy, approvalsReviewer: "user", sandboxPolicy};
+        expect(h.backend).toHaveBeenCalledWith("thread/settings/update", settings);
         h.backend.mockClear();
         const goal = createThreadGoal();
         h.setCodexResponse("thread/goal/set", async () => {
@@ -120,7 +122,7 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         expect(h.backend.mock.calls.filter(([method]: [string]) =>
             method === "thread/settings/update" || method === "thread/goal/set",
         )).toEqual([
-            ["thread/settings/update", {threadId: sessionId, approvalPolicy, approvalsReviewer: "user", sandboxPolicy}],
+            ["thread/settings/update", settings],
             ["thread/goal/set", {threadId: sessionId, status: "active", ...(command !== "resume" && {objective: command})}],
         ]);
     });
@@ -335,6 +337,42 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         }));
         await expect(h.request("session/fork", {sessionId, cwd, mcpServers: []})).rejects.toMatchObject({code: -32600});
         expect(h.backend).toHaveBeenCalledWith("thread/unsubscribe", {threadId: "fork-id"});
+    });
+
+    it("inherits the resumed thread's permissions after a rejected mode change", async () => {
+        const {resume} = await connect();
+        await h.request("session/new", {cwd, mcpServers: []});
+        h.setCodexResponse("thread/settings/update", async () => { throw new Error("Settings failed"); });
+        await expect(selectMode("agent-full-access")).rejects.toMatchObject({code: -32603});
+
+        resume.mockResolvedValue(readOnly);
+        const resumed = await h.request("session/resume", {sessionId, cwd, mcpServers: []});
+        expect(resumed.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: "read-only"}));
+        expectInheritedPermissions(await prompt(sessionId));
+    });
+
+    it("uses the latest pending mode for prompts but retains the last accepted mode if both writes fail", async () => {
+        await connect();
+        await h.request("session/new", {cwd, mcpServers: [], configOptions: [idValue("mode", "workspace-write")]});
+        const held = deferred<void>();
+        const save = vi.fn(async () => {
+            await held.promise;
+            throw new Error("Settings failed");
+        });
+        h.setCodexResponse("thread/settings/update", save);
+        const changes = Promise.allSettled([selectMode("agent-full-access"), selectMode("read-only")]);
+        try {
+            // An unrelated config update must not publish either pending choice.
+            const response = await h.request("session/set_config_option", {sessionId, ...idValue("model", "advanced")});
+            expect(response.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: "workspace-write"}));
+            expect(await prompt(sessionId)).toMatchObject({sandboxPolicy: {type: "readOnly"}});
+            await h.promptRunFinished();
+            expect(save).toHaveBeenCalledOnce();
+        } finally {
+            held.resolve();
+        }
+        expect(await changes).toMatchObject([{status: "rejected"}, {status: "rejected"}]);
+        expect(await prompt(sessionId)).toMatchObject({sandboxPolicy: {type: "workspaceWrite"}});
     });
 
     it("applies an explicit mode instead of keeping the thread's permissions", async () => {

@@ -477,11 +477,12 @@ describe("app-server recovery", () => {
         });
     });
 
-    it("keeps a collaboration mode chosen while the app-server was down", async () => {
+    it("keeps permission and collaboration modes chosen while the app-server was down", async () => {
         const fixture = createRecoveryFixture();
         const sessionId = await openSession(fixture);
         await fixture.kill();
 
+        await fixture.agent.setSessionConfigOption({sessionId, configId: "mode", value: "read-only"});
         await fixture.agent.setSessionConfigOption({sessionId, configId: "collaboration_mode", value: "plan"});
         expect(fixture.servers).toHaveLength(1);
         const {prompt} = await startTurn(fixture, sessionId);
@@ -492,6 +493,7 @@ describe("app-server recovery", () => {
             threadId: sessionId,
             collaborationMode: expect.objectContaining({mode: "plan"}),
         })]);
+        expect(requestsOf(fixture.current(), "turn/start")).toMatchObject([{sandboxPolicy: {type: "readOnly"}}]);
     });
 
     it("does not start an app-server during shutdown", async () => {

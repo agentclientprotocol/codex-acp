@@ -36,13 +36,30 @@ describeIntegration("integration: file edit approval", () => {
         const extra = path.join(agent.workspaceDir, "..", "extra");
         fs.mkdirSync(extra);
         workspace = {cwd: agent.workspaceDir, additionalDirectories: [extra]};
-        const session = await agent.connection.request<NewSessionResponse>("session/new", {
-            ...workspace, mcpServers: [], configOptions: [model, {configId: "mode", value: "read-only"}],
-        });
-        sessionId = session.sessionId;
     });
 
     afterEach(() => stopAll(agent, mock));
+
+    async function open(mode: string) {
+        const session = await agent.connection.request<NewSessionResponse>("session/new", {
+            ...workspace, mcpServers: [], configOptions: [model, {configId: "mode", value: mode}],
+        });
+        expect(session.modes?.currentModeId).toBe(mode);
+        sessionId = session.sessionId;
+    }
+
+    async function openSaved(mode: string) {
+        await open(mode);
+        mock.enqueue(textResponse("OK"));
+        await sendPrompt(agent, sessionId, "Reply OK");
+    }
+
+    const selectMode = (value: string) => agent.connection.request("session/set_config_option", {sessionId, configId: "mode", value});
+
+    async function restart() {
+        agent = await agent.restart();
+        await connectAndLogin(agent, mock.baseUrl);
+    }
 
     function expectEditPermission(target: string) {
         const requests = agent.readPermissionRequests(target, "edit");
@@ -53,6 +70,7 @@ describeIntegration("integration: file edit approval", () => {
     }
 
     it("writes the file when the user allows the edit", async () => {
+        await open("read-only");
         mock.enqueue(applyPatchResponse(CALL_ID, ADD_HELLO_PATCH), textResponse("done"));
         answerPermissions(agent, "edit", ApprovalOptionId.AllowOnce);
 
@@ -71,13 +89,16 @@ describeIntegration("integration: file edit approval", () => {
         expectNoUnscriptedModelRequests(mock);
     });
 
-    it.each(["resume", "fork"] as const)("still asks before editing on the first turn after %s", async operation => {
-        mock.enqueue(textResponse("OK"));
-        await sendPrompt(agent, sessionId, "Reply OK");
-        if (operation === "resume") {
-            agent = await agent.restart();
-            await connectAndLogin(agent, mock.baseUrl);
-        }
+    it.each([
+        {initial: "read-only", operation: "fork"},
+        {initial: "read-only", operation: "restart"},
+        {initial: "agent-full-access", operation: "close"},
+        {initial: "agent-full-access", operation: "restart"},
+    ])("asks before editing after $operation with the first turn in $initial", async ({initial, operation}) => {
+        await openSaved(initial);
+        if (initial !== "read-only") await selectMode("read-only");
+        if (operation === "close") await agent.connection.request("session/close", {sessionId});
+        if (operation === "restart") await restart();
         const preview = await agent.connection.request<SessionOptionsResponse>("session/options", {...workspace, sessionId});
         const params = {...workspace, mcpServers: [], sessionId, configOptions: [model]};
         const restored = operation === "fork"
@@ -93,5 +114,41 @@ describeIntegration("integration: file edit approval", () => {
         expectEditPermission(restored.sessionId);
         expect(fs.existsSync(path.join(workspace.cwd, "hello.txt"))).toBe(false);
         expectNoUnscriptedModelRequests(mock);
+    });
+
+    it("saves Read-only without changing the permissions of a running turn", async () => {
+        await openSaved("agent-full-access");
+        mock.setResponseHandler(async request => {
+            if (!mock.promptRequests.includes(request)) return textResponse('{"title":"Integration test"}');
+            if (mock.promptRequests.length === 2) {
+                await selectMode("read-only");
+                return applyPatchResponse(CALL_ID, ADD_HELLO_PATCH);
+            }
+            return textResponse("done");
+        });
+        await sendPrompt(agent, sessionId, "patch file");
+        expect(agent.readPermissionRequests(sessionId, "edit")).toEqual([]);
+        expect(fs.readFileSync(path.join(workspace.cwd, "hello.txt"), "utf8")).toBe("edit-ok\n");
+
+        await restart();
+        const resumed = await agent.connection.request("session/resume", {...workspace, mcpServers: [], sessionId});
+        expect(resumed.configOptions).toContainEqual(expect.objectContaining({id: "mode", currentValue: "read-only"}));
+    });
+
+    it.each([
+        {from: "agent-full-access", to: "permission-profile:review"},
+        {from: "permission-profile:review", to: "agent-full-access"},
+    ])("restores $to selected after a turn in $from", async ({from, to}) => {
+        // The fixture recreates config.toml on restart. Neither selected mode is the default.
+        const config = path.join(agent.codexHome, "config.toml");
+        const profile = '\ndefault_permissions = ":workspace"\npermissions.review.extends = ":read-only"\n';
+        fs.appendFileSync(config, profile);
+        await openSaved(from);
+        await selectMode(to);
+
+        await restart();
+        fs.appendFileSync(config, profile);
+        const resumed = await agent.connection.request("session/resume", {...workspace, mcpServers: [], sessionId});
+        expect(resumed.configOptions).toContainEqual(expect.objectContaining({id: "mode", currentValue: to}));
     });
 });

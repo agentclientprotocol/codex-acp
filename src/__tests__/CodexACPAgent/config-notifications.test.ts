@@ -78,14 +78,12 @@ describe.each([1, 2] as const)("ACP v%s config notifications", version => {
         const h = await connect(version);
         try {
             if (nativeFailure) h.setCodexResponse("thread/settings/update", async () => { throw new Error("Settings failed"); });
-            const {agentMode} = h.agent.getSessionState(sessionId);
             const start = h.wireMessages.length;
             await expect(h.request("session/set_config_option", {sessionId, configId, value,
                 ...(version === 2 ? {type: "id"} : {}),
             })).rejects.toMatchObject({code});
             expect(configUpdates(h.wireMessages.slice(start))).toEqual([]);
             expect(h.agent.getSessionState(sessionId).collaborationMode).toBe("default");
-            expect(h.agent.getSessionState(sessionId).agentMode).toBe(agentMode);
         } finally { h.connection.close(); }
     });
 

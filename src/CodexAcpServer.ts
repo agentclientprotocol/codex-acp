@@ -284,6 +284,7 @@ import {
 import type {SessionOptionMetadata} from "./SessionMetadata";
 import {SessionIndexService} from "./SessionIndexService";
 import type {SessionIndexTitleState} from "./SessionIndexTitles";
+import {SessionWriteQueue} from "./SessionWriteQueue";
 import {ASYNC_TASK_STOP_METHOD} from "./async-tasks/AsyncTaskExtension";
 import {CodexBackgroundTasks} from "./async-tasks/CodexBackgroundTasks";
 import {clientSupportsCompaction, CodexSessionCompactions, createCompactionUpdate} from "./CodexSessionCompactions";
@@ -617,6 +618,7 @@ export class CodexAcpServer {
     private replaceClientLogin: AbortController | null = null;
 
     private readonly sessions: Map<string, SessionState>;
+    private readonly modeWrites = new SessionWriteQueue();
     private readonly subagentAssociations = new SubagentAssociations();
     private readonly subagentInteractionHandlers = new WeakMap<StandardSubagentEventRouter, SubagentInteractionHandlers>();
     private readonly pendingTurnStarts: Map<string, PendingTurnStart>;
@@ -3693,8 +3695,26 @@ export class CodexAcpServer {
         return {configOptions: toV2ConfigOptions(response.configOptions)};
     }
 
-    private async applySessionConfigOption(sessionState: SessionState, params: acp.SetSessionConfigOptionRequest): Promise<void> {
-        await this.updateSessionConfig(sessionState, () => this.changeConfigOption(sessionState, params));
+    private async applySessionConfigOption(state: SessionState, params: acp.SetSessionConfigOptionRequest): Promise<void> {
+        if (params.configId !== MODE_CONFIG_ID) {
+            return this.updateSessionConfig(state, () => this.changeConfigOption(state, params));
+        }
+
+        // Prompts use the latest choice immediately. Publish it only after Codex accepts it.
+        const pending = {mode: this.modeConfigValue(state, params)};
+        state.pendingMode = pending;
+        const save = async () => {
+            if (this.sessions.get(state.sessionId) !== state || this.sessionIsClosing(state.sessionId)) {
+                throw sessionNotFoundRequestError(state.sessionId);
+            }
+            await this.saveMode(state, pending.mode);
+            this.applyModeChange(state, pending.mode);
+        };
+        try {
+            await this.modeWrites.run(state.sessionId, () => this.updateSessionConfig(state, save));
+        } finally {
+            if (state.pendingMode === pending) delete state.pendingMode;
+        }
     }
 
     private async applyInitialConfigOptions(
@@ -3709,7 +3729,9 @@ export class CodexAcpServer {
             const option = options.find(option => option.id === entry.configId);
             if (!option || typeof option.currentValue !== typeof entry.value) continue;
             try {
-                await this.changeConfigOption(state, entry, true);
+                await this.changeConfigOption(state, entry);
+                // Keep the initial mode for the next turn even if Codex cannot save it now.
+                if (entry.configId === MODE_CONFIG_ID) await this.saveMode(state, state.agentMode);
             } catch (error) {
                 if (isAppServerUnavailableError(error)) {
                     settleTrackerReady?.(null);
@@ -3720,47 +3742,24 @@ export class CodexAcpServer {
                     }
                     throw error;
                 }
-                // A stale choice or a runtime refusal leaves the resolved value in place.
-                logger.log("Ignoring unavailable initial config value", {configId: entry.configId, error: String(error)});
-                continue;
+                logger.log("Failed to apply initial config value", {configId: entry.configId, error: String(error)});
             }
             // An applied entry can change the choices and even remove an option.
             options = this.createSessionConfigOptions(state);
         }
     }
 
-    private changeConfigOption(sessionState: SessionState, params: acp.InitialSessionConfigOption, initial = false): void | Promise<void> {
+    private changeConfigOption(sessionState: SessionState, params: acp.InitialSessionConfigOption): void | Promise<void> {
         if (params.configId === COLLABORATION_MODE_CONFIG_ID) {
             return this.applyCollaborationModeChange(sessionState, this.stringConfigValue(params));
-        }
-        if (params.configId === MODE_CONFIG_ID) {
-            return this.applySessionModeChange(sessionState, params, initial);
         }
         this.changeLocalConfigOption(sessionState, params);
     }
 
-    /** Saves the mode with the Codex thread, so that reopening the session before its next prompt keeps it. */
-    private async applySessionModeChange(sessionState: SessionState, params: acp.InitialSessionConfigOption, initial: boolean): Promise<void> {
-        const {agentMode: previousMode, restoredPermissions} = sessionState;
-        // A prompt can start before Codex answers, and must already use the new mode.
-        this.changeLocalConfigOption(sessionState, params);
-        const mode = sessionState.agentMode;
-        // A thread that is not loaded gets the mode with its next turn.
-        if (this.recovery !== null && !this.recovery.sessionIsLive(sessionState)) return;
-        try {
-            await this.runWithProcessCheck(() => this.codexAcpClient.setPermissionMode(sessionState.sessionId, mode));
-        } catch (error) {
-            if (initial && !isAppServerUnavailableError(error)) {
-                // Setup does not report the failure, so keep the requested mode: the next turn sends it again.
-                logger.log("Failed to save the initial mode", {mode: mode.id, error: String(error)});
-                return;
-            }
-            if (sessionState.agentMode === mode) {
-                sessionState.agentMode = previousMode;
-                if (restoredPermissions) sessionState.restoredPermissions = restoredPermissions;
-            }
-            throw error;
-        }
+    private async saveMode(state: SessionState, mode: AgentMode): Promise<void> {
+        // An unloaded thread receives the mode on its next turn.
+        if (this.recovery !== null && !this.recovery.sessionIsLive(state)) return;
+        await this.runWithProcessCheck(() => this.codexAcpClient.setPermissionMode(state.sessionId, mode));
     }
 
     private changeLocalConfigOption(state: SessionOptionState, params: acp.InitialSessionConfigOption, preferredEffort?: string): void {
@@ -3769,8 +3768,7 @@ export class CodexAcpServer {
                 this.applySpeedChange(state, params);
                 break;
             case MODE_CONFIG_ID:
-                this.applyModeChange(state, this.stringConfigValue(params));
-                break;
+                return this.applyModeChange(state, this.modeConfigValue(state, params));
             case MODEL_CONFIG_ID:
                 this.applyModelChange(state, this.stringConfigValue(params), preferredEffort);
                 break;
@@ -3811,13 +3809,16 @@ export class CodexAcpServer {
         return params.value;
     }
 
-    private applyModeChange(sessionState: SessionOptionState, value: string): void {
-        const newMode = AgentMode.find(value, sessionState.availableAgentModes);
-        if (!newMode) {
-            throw RequestError.invalidParams();
-        }
-        sessionState.agentMode = newMode;
-        delete sessionState.restoredPermissions;
+    private modeConfigValue(state: SessionOptionState, params: acp.InitialSessionConfigOption): AgentMode {
+        const mode = AgentMode.find(this.stringConfigValue(params), state.availableAgentModes);
+        if (!mode) throw RequestError.invalidParams();
+        return mode;
+    }
+
+    private applyModeChange(state: SessionOptionState, mode: AgentMode): void {
+        state.agentMode = mode;
+        delete state.restoredPermissions;
+        (state.localConfigOverrides ??= new Set()).add(MODE_CONFIG_ID);
     }
 
     private async applyCollaborationModeChange(sessionState: SessionState, value: string): Promise<void> {

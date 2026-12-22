@@ -1329,8 +1329,9 @@ export class CodexAcpClient {
             } finally {
                 if (session.pendingGoalStart === start) delete session.pendingGoalStart;
             }
-            if (mode === session.agentMode) break;
-            mode = AgentMode.selected(session);
+            const currentMode = AgentMode.selected(session);
+            if (mode === currentMode) break;
+            mode = currentMode;
         }
         return await this.codexClient.runGoalSet({
             threadId,
