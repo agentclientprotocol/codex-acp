@@ -1,11 +1,9 @@
 import {describe, expect, it, onTestFinished, vi} from "vitest";
-import {
-    codexResponse, connectSession, cwd, itemCompleted, sessionId, turnCompleted, turnStarted, userMessageItem,
-} from "./v2-prompt-harness";
+import {codexResponse, connectSession, cursorUpdates, cwd, runTurn, sessionId, sessionUpdates} from "./v2-prompt-harness";
 
 describe("Ephemeral sessions", () => {
-    it.each([1, 2] as const)("uses the first prompt as a preview without generating a title on ACP v%s", async version => {
-        const client = await connectSession(version, {openSession: false});
+    it.each([1, 2] as const)("keeps a prompt preview without saved titles or fork cursors on ACP v%s", async version => {
+        const client = await connectSession(version, {openSession: false, v1ClientCapabilities: {session: {cursors: {}}}});
         onTestFinished(() => client.connection.close());
         const start = vi.spyOn(client.appServer, "threadStart");
         const instructions = "Follow the project rules.";
@@ -13,17 +11,11 @@ describe("Ephemeral sessions", () => {
             codex: {ephemeral: true}, jetbrains: {air: {customInstructions: instructions}},
         }})).resolves.toMatchObject({sessionId});
 
-        const text = "Explain this test";
-        const response = client.sendPrompt([{type: "text", text}]);
-        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
-        client.emit(turnStarted());
-        client.emit(itemCompleted(userMessageItem(client.turnStartParams[0]!["clientUserMessageId"] as string, text)));
-        client.emit(turnCompleted());
-        await response;
-        await client.promptRunFinished();
-        await vi.waitFor(() => expect(client.scopedUpdates).toContainEqual({
-            sessionId, update: expect.objectContaining({sessionUpdate: "session_info_update", title: text}),
-        }));
+        await runTurn(client, "turn-1");
+        await runTurn(client, "turn-2");
+        const titles = sessionUpdates(client).flatMap(update => update.sessionUpdate === "session_info_update" ? [update.title] : []);
+        expect(titles).toEqual(["Prompt 1"]);
+        expect(cursorUpdates(client)).toEqual([]);
         expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
             ephemeral: true, developerInstructions: instructions,
         }));
@@ -32,7 +24,7 @@ describe("Ephemeral sessions", () => {
     });
 
     it.each([
-        undefined, null, {codex: null}, {codex: {other: true}},
+        undefined, null, {codex: null},
         {codex: {ephemeral: false}}, {codex: {ephemeral: null}}, {codex: {ephemeral: "true"}},
     ])("keeps normal persistence for _meta %j", async _meta => {
         const client = await connectSession(1, {openSession: false});

@@ -72,9 +72,8 @@ describeIntegration("integration: text reply", () => {
 
         agent = await agent.restart();
         await connectAndLogin(agent, mock.baseUrl);
-        const rollouts = (id: string) => globSync(`{sessions,archived_sessions}/**/*-${id}.jsonl{,.zst}`, {cwd: agent.codexHome});
-        expect(rollouts(ephemeralId)).toEqual([]);
-        expect(rollouts(sessionId)).toHaveLength(1);
+        const rollouts = globSync("{sessions,archived_sessions}/**/*.jsonl{,.zst}", {cwd: agent.codexHome});
+        expect(rollouts).toEqual([expect.stringContaining(sessionId)]);
         const {sessions} = await agent.connection.request("session/list", {cwd});
         expect(sessions.map(session => session.sessionId)).toEqual([sessionId]);
         await agent.connection.request("session/resume", {cwd, sessionId, mcpServers: []});

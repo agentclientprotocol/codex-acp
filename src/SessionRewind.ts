@@ -1,6 +1,5 @@
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
 import type {CodexAppServerClient} from "./CodexAppServerClient";
-import type {Thread} from "./app-server/v2";
 import {logger} from "./Logger";
 import type {CursorTurn} from "./SessionCursors";
 
@@ -27,15 +26,9 @@ export type SessionRewindResponse =
     | {rewound: true}
     | {rewound: false; reason: SessionRewindReason};
 
-/** Only a thread with paginated history can be reverted. */
-export function isRewindableThread(thread: Pick<Thread, "ephemeral" | "historyMode">): boolean {
-    return !thread.ephemeral && thread.historyMode === "paginated";
-}
-
 export type SessionRewindDependencies = {
     codexClient: Pick<CodexAppServerClient, "threadRevert" | "threadTurnPages" | "backgroundTerminalPages">;
     threadId: string;
-    /** See {@link isRewindableThread}. */
     rewindable: boolean;
     /** Codex runs a turn, also one that it started on its own. */
     isCodexTurnRunning(): boolean;

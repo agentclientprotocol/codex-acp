@@ -5,6 +5,7 @@ import {createAcpAgentRouter} from '../../AcpAgentRouter';
 import {CodexAcpServer} from '../../CodexAcpServer';
 import {CodexAcpClient, type JsonObject} from '../../CodexAcpClient';
 import {CodexAppServerClient} from '../../CodexAppServerClient';
+import type {CursorUpdate} from '../../SessionCursors';
 import {ZERO_TOKEN_COUNT} from '../../TokenCount';
 import type {ServerNotification} from '../../app-server';
 import type {Thread, ThreadGoal, ThreadItem, Turn, TurnStatus} from '../../app-server/v2';
@@ -199,7 +200,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     codexResponses?: Record<string, (params: unknown) => Promise<unknown>>,
     beforeInitializeResponseWrite?: () => Promise<void>,
     beforeSetupResponseWrite?: () => Promise<void>,
-    newSessionMeta?: acp.NewSessionRequest["_meta"],
+    newSessionMeta?: {mcpStartupAwaitTimeoutMs: number},
     onAgent?: (agent: CodexAcpServer) => void,
 } = {}): Promise<PromptSession> {
     const mocks = createMockConnections();
@@ -565,6 +566,33 @@ export const isState = (state: string) => (entry: TranscriptEntry) =>
 
 export function turnFinished(status: TurnStatus, id = turnId, error: Turn["error"] = null): ServerNotification {
     return {method: "turn/completed", params: {threadId: sessionId, turn: createTurn(status, id, error)}};
+}
+
+/** Run a prompt through its reply, or interrupt the turn before it produces output. */
+export async function runTurn(client: PromptSession, id: string, {output = true} = {}) {
+    const from = client.transcript.length;
+    const index = client.turnStartParams.length;
+    const text = `Prompt ${index + 1}`;
+    client.setTurnStart(async () => ({turn: createTurn("inProgress", id)}));
+    const response = client.sendPrompt([{type: "text", text}]);
+    await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(index + 1));
+    client.emit(turnStarted(id));
+    const clientId = client.turnStartParams[index]!["clientUserMessageId"] as string | undefined;
+    client.emit(itemCompleted(userMessageItem(clientId ?? null, text), id));
+    if (output) client.emit(agentMessageDelta("Reply", id, `agent-${index + 1}`));
+    client.emit(turnFinished(output ? "completed" : "interrupted", id));
+    await response;
+    if (client.agent.protocolVersion === 2) {
+        await vi.waitFor(() => expect(client.transcript.slice(from).some(isState("idle"))).toBe(true));
+    }
+}
+
+export function sessionUpdates(client: PromptSession): Array<acp.SessionUpdate | acpV2.SessionUpdate> {
+    return client.scopedUpdates.map(({update}) => update);
+}
+
+export function cursorUpdates(client: PromptSession): CursorUpdate[] {
+    return sessionUpdates(client).filter((update): update is CursorUpdate => update.sessionUpdate === "cursor_update");
 }
 
 export function dump(value: unknown, messageId?: string): string {

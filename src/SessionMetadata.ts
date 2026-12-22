@@ -8,12 +8,11 @@ import type {
 } from "./app-server/v2";
 import type {SessionInstructions} from "./ClientSystemPrompt";
 import type {McpStartupFailure} from "./mcp/McpStartupTracker";
-import {isRewindableThread} from "./SessionRewind";
 
 export function sessionHistoryMetadata(thread: Thread) {
     return {
         ephemeral: thread.ephemeral,
-        rewindable: isRewindableThread(thread),
+        rewindable: !thread.ephemeral && thread.historyMode === "paginated",
         rolloutPath: thread.path,
     };
 }
@@ -39,7 +38,6 @@ export type SessionMetadata = SessionOptionMetadata & {
     /** Codex's display preview for a resumed thread without a saved name. */
     sessionPreviewTitle?: string | null,
     ephemeral?: boolean,
-    /** Whether `thread/revert` takes the thread, see `isRewindableThread`. */
     rewindable?: boolean,
     rolloutPath?: string | null,
 }

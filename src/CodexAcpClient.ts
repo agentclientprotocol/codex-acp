@@ -1094,7 +1094,7 @@ export class CodexAcpClient {
             ...(additionalDirectories.length > 0 && {runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories]}),
             modelProvider: this.getModelProvider(),
             cwd: request.cwd,
-            ...(ephemeral && {ephemeral: true}),
+            ...(ephemeral && {ephemeral}),
             ...(developerInstructions !== undefined && {developerInstructions}),
             ...(skillRoots.length > 0 && {selectedCapabilityRoots: selectedCapabilityRoots(skillRoots)}),
         });
