@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.17.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.16.2...v2.17.0) (2026-12-22)
+
+
+### Features
+
+* declare the minimum supported Codex version ([#927](https://github.com/agentclientprotocol/codex-acp/issues/927)) ([a356d97](https://github.com/agentclientprotocol/codex-acp/commit/a356d97b1ed61302e8c82409af337c88700e2631))
+* report Codex sleep items as ACP tool calls ([#916](https://github.com/agentclientprotocol/codex-acp/issues/916)) ([6f9a4b9](https://github.com/agentclientprotocol/codex-acp/commit/6f9a4b9c4e2b5a88f4b425f23a21701a50dc7444))
+* support ephemeral ACP sessions ([#391](https://github.com/agentclientprotocol/codex-acp/issues/391)) ([b8f3f22](https://github.com/agentclientprotocol/codex-acp/commit/b8f3f224b2b44d0076650beb026e42525ec7e2cc))
+* support host-provided sandboxes with user approvals ([#925](https://github.com/agentclientprotocol/codex-acp/issues/925)) ([c84a6a4](https://github.com/agentclientprotocol/codex-acp/commit/c84a6a47af7c1f3dad93836449acbe3eef93deac))
+
+
+### Bug Fixes
+
+* deliver async question forms after session resume ([#838](https://github.com/agentclientprotocol/codex-acp/issues/838)) ([611b381](https://github.com/agentclientprotocol/codex-acp/commit/611b381b8c01c54f1b1ba1c2fa7a2a9d94c96b31))
+* find sessions through symlinked working directories ([#785](https://github.com/agentclientprotocol/codex-acp/issues/785)) ([9460f13](https://github.com/agentclientprotocol/codex-acp/commit/9460f13a1f99c0033cc223e8467f23dea1b550ca))
+* keep a selected mode when a session reopens before its next prompt ([#926](https://github.com/agentclientprotocol/codex-acp/issues/926)) ([9a298a8](https://github.com/agentclientprotocol/codex-acp/commit/9a298a8976d1bacee7f3fda98aa14b041771092a))
+* run commands in symlinked workspaces on macOS ([#929](https://github.com/agentclientprotocol/codex-acp/issues/929)) ([5eab494](https://github.com/agentclientprotocol/codex-acp/commit/5eab494b92b2dc92a65faffb383cd092a537c19f))
+* wait for session MCP servers to stop on close ([#922](https://github.com/agentclientprotocol/codex-acp/issues/922)) ([a457d7b](https://github.com/agentclientprotocol/codex-acp/commit/a457d7b679e8dfde0ef12021933d54c969786a93))
+
 ## [2.16.2](https://github.com/agentclientprotocol/codex-acp/compare/v2.16.1...v2.16.2) (2026-12-21)
 
 
