@@ -320,6 +320,7 @@ type HistoryReplayState = {
     sessionId: string;
     cwd: string;
     clientCapabilities: ClientCapabilities;
+    ephemeral: boolean;
     rewindable: boolean;
     hasTurn: boolean;
     lastEndedTurnId: string | null;
@@ -370,6 +371,7 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
     lastEndedTurnId: string | null;
     /** The last entity that the client held when it got the newest end cursor. */
     endCursorEntity: CursorEntity | null;
+    ephemeral: boolean;
     /** Whether `thread/revert` takes the thread: not ephemeral, with paginated history. */
     rewindable: boolean;
     rolloutPath: string | null;
@@ -985,20 +987,27 @@ export class CodexAcpServer {
         }
     }
 
-    async initialize(params: acp.InitializeRequest, replacement?: AcpClientConnection): Promise<acp.InitializeResponse> {
-        await this.initializeClient(1, params, replacement);
-        const sessionCapabilities: SubagentAwareSessionCapabilities = {
-            resume: { },
-            list: { },
-            close: { },
-            delete: { },
-            fork: { },
+    private sessionCapabilities() {
+        return {
+            delete: {},
+            fork: {},
             ...(this.isSessionConfigEnabled() && {options: {}}),
             title: {},
             additionalDirectories: {},
+            systemPrompt: {},
+            _meta: {ephemeral: {}},
+        };
+    }
+
+    async initialize(params: acp.InitializeRequest, replacement?: AcpClientConnection): Promise<acp.InitializeResponse> {
+        await this.initializeClient(1, params, replacement);
+        const sessionCapabilities: SubagentAwareSessionCapabilities = {
+            resume: {},
+            list: {},
+            close: {},
+            ...this.sessionCapabilities(),
             // Standard subagent sessions have no Agent-side capability. Only AIR's contract negotiates both sides.
             ...(isAirClient(params.clientCapabilities) ? {subagents: {}} : {}),
-            systemPrompt: {},
         };
         return {
             protocolVersion: acp.PROTOCOL_VERSION,
@@ -1070,12 +1079,7 @@ export class CodexAcpServer {
                         http: {},
                         ...(this.codexAcpClient.supportsMcpOverAcp && {acp: {}}),
                     },
-                    delete: {},
-                    additionalDirectories: {},
-                    fork: {},
-                    ...(this.isSessionConfigEnabled() && {options: {}}),
-                    title: {},
-                    systemPrompt: {},
+                    ...this.sessionCapabilities(),
                 },
             },
             authMethods: getCodexAuthMethodsV2(clientCapabilities),
@@ -1580,6 +1584,7 @@ export class CodexAcpServer {
             hasTurn: false,
             lastEndedTurnId: null,
             endCursorEntity: null,
+            ephemeral: sessionMetadata.ephemeral ?? false,
             rewindable: sessionMetadata.rewindable ?? false,
             rolloutPath: sessionMetadata.rolloutPath ?? null,
             rewinding: false,
@@ -1812,7 +1817,8 @@ export class CodexAcpServer {
                 sessionState.sessionTitle = previous.sessionTitle;
                 sessionState.sessionTitleSource = previous.sessionTitleSource;
             }
-        } else {
+        } else if (!sessionState.ephemeral) {
+            // Codex cannot save a thread name for an ephemeral session. Use the first prompt as its preview.
             sessionState.titleGen = this.createTitleGenerator(sessionState);
         }
         this.sessions.set(sessionState.sessionId, sessionState);
@@ -2347,6 +2353,7 @@ export class CodexAcpServer {
             sessionId,
             cwd,
             clientCapabilities: this.capabilities,
+            ephemeral: read.thread.ephemeral,
             rewindable: false,
             hasTurn: false,
             lastEndedTurnId: null,
@@ -2677,6 +2684,9 @@ export class CodexAcpServer {
     }
 
     async forkSession(params: WithAcpMcpServers<acp.ForkSessionRequest>): Promise<acp.ForkSessionResponse> {
+        if (this.sessions.get(params.sessionId)?.ephemeral) {
+            throw RequestError.invalidRequest({sessionId: params.sessionId}, "Codex cannot fork an ephemeral session.");
+        }
         if (params.cursorId != null && this.isRestrictedChild(params.sessionId)) {
             throw RequestError.invalidParams(undefined, "Subagent sessions have no cursors to fork at");
         }
@@ -4563,6 +4573,7 @@ export class CodexAcpServer {
             hasTurn: false,
             lastEndedTurnId: null,
             endCursorEntity: null,
+            ephemeral: sessionMetadata.ephemeral ?? false,
             rewindable: sessionMetadata.rewindable ?? false,
             rolloutPath: sessionMetadata.rolloutPath ?? null,
             rewinding: false,
@@ -5121,6 +5132,11 @@ export class CodexAcpServer {
         return this.protocolVersion === 1 && clientSupportsAirCapability(this.clientCapabilities, AIR_SESSION_REWIND_KEY);
     }
 
+    /** Every cursor offers a fork, which needs a saved thread. */
+    private canPublishCursors(session: HistoryReplayState): boolean {
+        return !session.ephemeral && clientSupportsCursors(this.clientCapabilities);
+    }
+
     /** The cursor as the client gets it: with `rewind` where `session/rewind` or `_session/rewind` can act. */
     private cursorForClient(cursor: CursorUpdate, sessionState: Pick<HistoryReplayState, "rewindable">): CursorUpdate {
         return sessionState.rewindable && (clientSupportsRewind(this.clientCapabilities) || this.supportsAirSessionRewind())
@@ -5155,7 +5171,7 @@ export class CodexAcpServer {
         const last = entities.last(sessionState.sessionId);
         const anchor = entities.after(sessionState.sessionId);
         if (sessionState.lastEndedTurnId === null || last === undefined || anchor === null) return;
-        if (last === sessionState.endCursorEntity || !clientSupportsCursors(this.clientCapabilities)) return;
+        if (last === sessionState.endCursorEntity || !this.canPublishCursors(sessionState)) return;
         sessionState.endCursorEntity = last;
         const cursor = endCursorUpdate(sessionState.lastEndedTurnId, anchor);
         entities.recordCursor(sessionState.sessionId, cursor.cursorId, last);
@@ -5177,7 +5193,7 @@ export class CodexAcpServer {
             await session.replayUpdate(update, replayedEntities);
         }
         const cursor = cursors.cursorAfter(item, updates);
-        if (cursor !== null && clientSupportsCursors(this.clientCapabilities)) {
+        if (cursor !== null && this.canPublishCursors(sessionState)) {
             entities.recordCursor(session.sessionId, cursor.cursorId, before);
             await session.replayUpdate(this.cursorForClient(cursor, sessionState), replayedEntities);
         }
@@ -6301,7 +6317,7 @@ export class CodexAcpServer {
                         activePrompt.currentTurn = turn;
                         // A turn the prompt joined as a steer starts nothing, so it has no cursor.
                         const adopted = turnId === priorRunningTurnId;
-                        const cursor = sessionState.hasTurn && !adopted;
+                        const cursor = sessionState.hasTurn && !adopted && this.canPublishCursors(sessionState);
                         sessionState.hasTurn = true;
                         insertion?.onTurnStarted?.({...turn, adopted, cursor});
                         if (this.promptShouldStop(params.sessionId, activePrompt)) {

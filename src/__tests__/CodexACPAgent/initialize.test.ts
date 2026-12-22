@@ -72,6 +72,7 @@ describe('CodexACPAgent - initialize', () => {
                     title: {},
                     additionalDirectories: {},
                     systemPrompt: {},
+                    _meta: {ephemeral: {}},
                 },
                 mcpCapabilities: {
                     acp: false,

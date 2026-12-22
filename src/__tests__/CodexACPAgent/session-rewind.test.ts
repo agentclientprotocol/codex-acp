@@ -719,15 +719,12 @@ describe("_session/rewind, live cursor capabilities", () => {
     let client: PromptSession;
     afterEach(() => client?.connection.close());
 
-    it.each([
-        ["legacy history", {historyMode: "legacy"}],
-        ["an ephemeral thread", {ephemeral: true}],
-    ] as const)("a live cursor has no rewind: %s", async (_name, thread) => {
+    it("a live cursor has no rewind for legacy history", async () => {
         client = await connectSession(1, {
             v1ClientCapabilities: rewindClient as never,
             codexResponses: {
                 "thread/start": async () => ({
-                    thread: {...createThread(), ...thread},
+                    thread: {...createThread(), historyMode: "legacy"},
                     model: "gpt-5", modelProvider: "openai", reasoningEffort: "medium", serviceTier: null,
                 }),
             },

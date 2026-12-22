@@ -92,12 +92,12 @@ function titleGenerationResponse(method: string, params?: {ephemeral?: boolean; 
 }
 
 /** Canned Codex app-server responses, keyed by method. */
-export function codexResponse(method: string): unknown {
+export function codexResponse(method: string, params?: {ephemeral?: boolean}): unknown {
     switch (method) {
         case "thread/start":
         case "thread/resume":
             return {
-                thread: createThread(),
+                thread: {...createThread(), ephemeral: params?.ephemeral === true},
                 ...(method === "thread/start" && {
                     activePermissionProfile: {id: ":workspace"}, approvalPolicy: "on-request", approvalsReviewer: "auto_review",
                 }),
@@ -199,7 +199,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     codexResponses?: Record<string, (params: unknown) => Promise<unknown>>,
     beforeInitializeResponseWrite?: () => Promise<void>,
     beforeSetupResponseWrite?: () => Promise<void>,
-    newSessionMeta?: {mcpStartupAwaitTimeoutMs: number},
+    newSessionMeta?: acp.NewSessionRequest["_meta"],
     onAgent?: (agent: CodexAcpServer) => void,
 } = {}): Promise<PromptSession> {
     const mocks = createMockConnections();
@@ -218,7 +218,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
         if (titleResponse) return titleResponse;
         if (method !== "turn/start") {
             const override = codexResponseOverrides.get(method);
-            return override ? await override(params) : codexResponse(method);
+            return override ? await override(params) : codexResponse(method, params);
         }
         turnStartParams.push(params as Record<string, unknown>);
         transcript.push({codexRequest: method, params});
@@ -469,7 +469,7 @@ export function createReplacementCodexAcpClient(): {
         const titleResponse = titleGenerationResponse(method, params);
         if (titleResponse) return titleResponse;
         if (method !== "turn/start") {
-            return codexResponse(method);
+            return codexResponse(method, params);
         }
         turnStartParams.push(params as Record<string, unknown>);
         return await turnStart(params as Record<string, unknown>);

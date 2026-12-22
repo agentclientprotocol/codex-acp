@@ -67,6 +67,16 @@ describe.each([1, 2] as const)("session cursors, live, ACP v%s", version => {
 
     const connect = () => connectSession(version, version === 1 ? {v1ClientCapabilities: cursorCapabilities} : {});
 
+    it("offers no fork or rewind cursors for an ephemeral thread", async () => {
+        client = await connectSession(version, {
+            v1ClientCapabilities: cursorCapabilities,
+            newSessionMeta: {codex: {ephemeral: true}},
+        });
+        await runTurn(client, version, 0, "turn-1");
+        await runTurn(client, version, 1, "turn-2");
+        expect(cursors(client)).toEqual([]);
+    });
+
     it("announces the cursor before each turn but the first and the end cursor of each prompt, and keeps the anchor of a turn without output", async () => {
         client = await connect();
         await runTurn(client, version, 0, "turn-1");

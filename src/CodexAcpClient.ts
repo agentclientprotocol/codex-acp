@@ -74,9 +74,10 @@ import type {ModeKind} from "./app-server/ModeKind";
 import {arePathBasenamesEqual, arePathsEqual, isAbsolutePathLike, isAbsoluteProtocolPath} from "./PathUtils";
 import {CodexSubagentSubscriptions} from "./subagents/CodexSubagentSubscriptions";
 import type {SubagentProtocol} from "./subagents/AcpSubagents";
-import {isRewindableThread} from "./SessionRewind";
 import {forkSession as runForkSession, type SessionForkDependencies} from "./SessionFork";
-import type {SessionMetadata, SessionMetadataWithThread, SessionOptionMetadata} from "./SessionMetadata";
+import {
+    sessionHistoryMetadata, type SessionMetadata, type SessionMetadataWithThread, type SessionOptionMetadata,
+} from "./SessionMetadata";
 import {StoredSessionSettings} from "./StoredSessionSettings";
 import {onlySkillsInRoots, selectedCapabilityRoots, skillRootDirectory, skillRootsOf, ThreadSkillRoots} from "./SkillRoots";
 import {isArchivedRolloutPath} from "./SessionIndexMutations";
@@ -724,16 +725,9 @@ export class CodexAcpClient {
     }
 
     /**
-     * `thread/resume`, with a fallback for a thread Codex has not materialized
-     * on disk yet.
-     *
-     * Codex writes a thread's rollout file on its first user message, so
-     * `thread/resume` fails with "no rollout found" for a session that was
-     * created but never prompted. Such a thread is still live in the
-     * app-server -- and still subscribed, since `thread/start` subscribed it --
-     * so `thread/read` answers for it and gives back the same state resume
-     * would have. A thread id Codex has genuinely never seen fails both calls,
-     * and the original resume error is what the caller sees.
+     * `thread/resume` needs a rollout. Ephemeral threads never have one and
+     * persistent threads get one on their first user message. While Codex
+     * still holds the thread, `thread/read` can recover its live state.
      *
      * A thread that another Codex client has loaded, or that cannot continue
      * on the current model provider, fails with a clear ACP error instead of
@@ -767,7 +761,7 @@ export class CodexAcpClient {
             } catch {
                 throw err;
             }
-            logger.log("Thread has no rollout yet; resumed it from its live app-server state", {
+            logger.log("Resumed a thread without a rollout from its live app-server state", {
                 threadId: params.threadId,
             });
             return {
@@ -825,8 +819,7 @@ export class CodexAcpClient {
             sessionId: request.sessionId,
             ...settings,
             threadStatus: response.thread.status,
-            rewindable: isRewindableThread(response.thread),
-            rolloutPath: response.thread.path,
+            ...sessionHistoryMetadata(response.thread),
             modelProvider: response.modelProvider,
             additionalDirectories,
             skippedMcpServers,
@@ -1085,7 +1078,7 @@ export class CodexAcpClient {
     }
 
     async newSession(request: WithAcpMcpServers<acp.NewSessionRequest>): Promise<SessionMetadata> {
-        const ephemeral = readEphemeralSession(request._meta);
+        const ephemeral = recordOrNull(request._meta?.["codex"])?.["ephemeral"] === true;
         const instructions = await this.resolveSessionInstructions(request, undefined, true);
         const additionalDirectories = readAdditionalDirectories(request);
         const developerInstructions = instructions?.developerInstructions;
@@ -1105,6 +1098,10 @@ export class CodexAcpClient {
             ...(developerInstructions !== undefined && {developerInstructions}),
             ...(skillRoots.length > 0 && {selectedCapabilityRoots: selectedCapabilityRoots(skillRoots)}),
         });
+        if (ephemeral && response.thread.ephemeral !== true) {
+            await this.codexClient.threadUnsubscribe({threadId: response.thread.id});
+            throw RequestError.invalidRequest(undefined, "Codex did not create an ephemeral session.");
+        }
         this.threadSkillRoots.remember(response.thread.id, skillRoots);
 
         const codexModels = await this.fetchAvailableModels();
@@ -1118,8 +1115,7 @@ export class CodexAcpClient {
             models: codexModels,
             collaborationMode: this.getCollaborationMode(response.thread.id),
             ...(response.thread.status?.type === "active" ? {threadStatus: response.thread.status} : {}),
-            rewindable: isRewindableThread(response.thread),
-            rolloutPath: response.thread.path,
+            ...sessionHistoryMetadata(response.thread),
             modelProvider: response.modelProvider,
             currentServiceTier: response.serviceTier ?? null,
             additionalDirectories,
@@ -2092,17 +2088,6 @@ function buildGatewayConfig(params: GatewayRoutingParams): GatewayConfig {
  */
 function sameProviderConfig(left: GatewayConfig, right: GatewayConfig): boolean {
     return left.modelProvider === right.modelProvider && isDeepStrictEqual(left.config, right.config);
-}
-
-function readEphemeralSession(meta?: Record<string, unknown> | null): boolean {
-    const codexMeta = recordOrNull(meta?.["codex"]);
-    if (!codexMeta || !Object.hasOwn(codexMeta, "ephemeral")) return false;
-
-    const ephemeral = codexMeta["ephemeral"];
-    if (typeof ephemeral !== "boolean") {
-        throw RequestError.invalidParams(undefined, "_meta.codex.ephemeral must be a boolean");
-    }
-    return ephemeral;
 }
 
 function readAdditionalDirectories(

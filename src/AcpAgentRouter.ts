@@ -127,12 +127,17 @@ function connectAgent(
     };
     type SetupState = {tail: Promise<void>; publication: Promise<void>; epoch: number; pending: number};
     const setups = new Map<string, SetupState>();
-    const setup = <T>(params: acp.LoadSessionRequest | acp.ResumeSessionRequest | acpV2.ResumeSessionRequest, requestId: acpV2.JsonRpcId, operation: () => Promise<T>, signal: AbortSignal): Promise<T> => {
+    const setup = <T>(
+        params: acp.LoadSessionRequest | acp.ResumeSessionRequest | acpV2.ResumeSessionRequest,
+        requestId: acpV2.JsonRpcId,
+        operation: (agent: CodexAcpServer) => Promise<T>,
+        signal: AbortSignal,
+    ): Promise<T> => {
         const {sessionId} = params;
         const agent = getAgent({sessionId});
         validateInitialConfigOptions(params.configOptions, agent.protocolVersion);
         if (!agent.usesStandardSubagents()) {
-            return operation().then(result => {
+            return forStoredSession(params, operation).then(result => {
                 const publish = agent.captureSessionSetupPublication(sessionId);
                 responses.afterWrite(requestId, successful => { if (successful) void publish(); });
                 return result;
@@ -166,7 +171,7 @@ function connectAgent(
                     void state.publication.then(finish, finish);
                 });
                 registered = true;
-                const result = await operation();
+                const result = await forStoredSession(params, operation);
                 if (signal.aborted) throw new acp.RequestError(-32800, "Session setup was cancelled");
                 publish = agent.captureSessionSetupPublication(sessionId);
                 resolve(result);
@@ -211,11 +216,11 @@ function connectAgent(
             (agent, replacement) => agent.initialize(ctx.params, replacement)))
         .onRequest(acp.methods.agent.session.options, ctx => getAgentForPaths(ctx.params).sessionOptions(ctx.params))
         .onRequest(acp.methods.agent.session.new, (ctx) => createdSetup(ctx.requestId, () => getAgentForPaths(ctx.params).newSession(ctx.params)))
-        .onRequest(acp.methods.agent.session.load, (ctx) => setup(ctx.params, ctx.requestId, () => getAgentForPaths(ctx.params).loadSession(ctx.params), ctx.signal))
+        .onRequest(acp.methods.agent.session.load, ctx => setup(ctx.params, ctx.requestId, agent => agent.loadSession(ctx.params), ctx.signal))
         .onRequest(acp.methods.agent.session.fork, (ctx) => createdSetup(ctx.requestId, () => forStoredSession(ctx.params, agent => agent.forkSession(ctx.params))))
         .onRequest(acp.methods.agent.session.list, (ctx) => getAgentForPaths({cwd: ctx.params.cwd ?? null}).listSessions(ctx.params))
         .onRequest(acp.methods.agent.session.delete, (ctx) => getAgent(ctx.params).deleteSession(ctx.params))
-        .onRequest(acp.methods.agent.session.resume, (ctx) => setup(ctx.params, ctx.requestId, () => getAgentForPaths(ctx.params).resumeSession(ctx.params), ctx.signal))
+        .onRequest(acp.methods.agent.session.resume, ctx => setup(ctx.params, ctx.requestId, agent => agent.resumeSession(ctx.params), ctx.signal))
         .onRequest(acp.methods.agent.session.close, (ctx) => getAgent(ctx.params).closeSession(ctx.params))
         .onRequest(acp.methods.agent.session.rewind, (ctx) => getAgent(ctx.params).rewindSession(ctx.params))
         .onRequest(acp.methods.agent.session.setMode, (ctx) => getAgent(ctx.params).setSessionMode(ctx.params))
@@ -274,7 +279,7 @@ function connectAgent(
         .onRequest(acpV2.methods.agent.session.list, (ctx) => getAgentForPaths({cwd: ctx.params.cwd ?? null}).listSessions(ctx.params))
         .onRequest(acpV2.methods.agent.session.delete, (ctx) => getAgent(ctx.params).deleteSession(ctx.params))
         .onRequest(acpV2.methods.agent.session.resume, withSupportedMcpServers(ctx =>
-            setup(ctx.params, ctx.requestId, () => forStoredSession(ctx.params, agent => agent.resumeSessionV2(ctx.params, ctx.signal)), ctx.signal)))
+            setup(ctx.params, ctx.requestId, agent => agent.resumeSessionV2(ctx.params, ctx.signal), ctx.signal)))
         .onRequest(acpV2.methods.agent.session.fork, withSupportedMcpServers(ctx =>
             createdSetup(ctx.requestId, () => forStoredSession(ctx.params, agent => agent.forkSessionV2(ctx.params)))))
         .onRequest(acpV2.methods.agent.session.close, (ctx) => getAgent(ctx.params).closeSession(ctx.params))
