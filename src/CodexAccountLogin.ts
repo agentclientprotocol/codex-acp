@@ -2,6 +2,26 @@ import type {CodexAppServerClient} from "./CodexAppServerClient";
 import type {AccountLoginCompletedNotification, LoginAccountParams, LoginAccountResponse} from "./app-server/v2";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
 import {logger} from "./Logger";
+import {RequestError} from "@agentclientprotocol/sdk/unstable";
+
+/** Reads the actual callback port from the authorization URL returned by Codex. */
+export function browserLoginPorts(authUrl: string): number[] {
+    let redirects: string[];
+    try {
+        redirects = new URL(authUrl).searchParams.getAll("redirect_uri");
+    } catch {
+        throw RequestError.internalError(undefined, "Codex returned an invalid browser sign-in URL");
+    }
+    // Codex exposes the bound port through redirect_uri, including its fallback port.
+    const callback = redirects.length === 1
+        ? /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([1-9]\d*)(?:\/|$)/.exec(redirects[0]!)
+        : null;
+    const port = callback ? Number(callback[1]) : 0;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw RequestError.internalError(undefined, "Codex returned an unsupported browser callback URL");
+    }
+    return [port];
+}
 
 /** One native login owns its completion listener and any interactive login ID. */
 export async function runAccountLogin(

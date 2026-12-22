@@ -80,7 +80,8 @@ import type {SessionMetadata, SessionMetadataWithThread, SessionOptionMetadata} 
 import {StoredSessionSettings} from "./StoredSessionSettings";
 import {onlySkillsInRoots, selectedCapabilityRoots, skillRootDirectory, skillRootsOf, ThreadSkillRoots} from "./SkillRoots";
 import {isArchivedRolloutPath} from "./SessionIndexMutations";
-import {runAccountLogin} from "./CodexAccountLogin";
+import {browserLoginPorts, runAccountLogin} from "./CodexAccountLogin";
+import {randomUUID} from "node:crypto";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
 import {isKeyedPromptId} from "./AcpV2Prompt";
 import {
@@ -169,6 +170,7 @@ export interface AuthRequirement {
 }
 
 export interface UrlElicitationRequester {
+    readonly remoteBrowserAuth?: boolean;
     elicitUrl(request: UrlElicitationRequest): Promise<acp.CreateElicitationResponse>;
     completeElicitation(): Promise<void>;
 }
@@ -319,7 +321,7 @@ export class CodexAcpClient {
             case "api-key":
                 return await this.authenticateWithApiKey(authRequest, signal);
             case "chat-gpt":
-                return await this.authenticateWithChatGpt(signal);
+                return await this.authenticateWithChatGpt(urlElicitationRequester, signal);
             case "chat-gpt-device-code":
                 return await this.authenticateWithChatGptDeviceCode(urlElicitationRequester, signal);
             case "gateway":
@@ -332,7 +334,7 @@ export class CodexAcpClient {
         return runAccountLogin(this.codexClient, {type: "apiKey", apiKey}, async () => true, signal);
     }
 
-    private async authenticateWithChatGpt(signal?: AbortSignal): Promise<boolean> {
+    private async authenticateWithChatGpt(urlElicitationRequester?: UrlElicitationRequester, signal?: AbortSignal): Promise<boolean> {
         if (await this.hasWorkingChatGptLogin()) {
             throwIfRequestCancelled(signal);
             return true;
@@ -340,6 +342,15 @@ export class CodexAcpClient {
         return runAccountLogin(this.codexClient, {type: "chatgpt"}, async response => {
             if (response.type !== "chatgpt") return false;
             throwIfRequestCancelled(signal);
+            if (urlElicitationRequester?.remoteBrowserAuth) {
+                const answer = await urlElicitationRequester.elicitUrl({
+                    url: response.authUrl,
+                    message: "Sign in to ChatGPT in your browser.",
+                    elicitationId: randomUUID(),
+                    _meta: {"loopback-ports": browserLoginPorts(response.authUrl)},
+                });
+                return acp.CreateElicitationResponse.isAccept(answer);
+            }
             await open(response.authUrl);
             return true;
         }, signal);

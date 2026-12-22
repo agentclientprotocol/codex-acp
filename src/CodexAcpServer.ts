@@ -10,7 +10,7 @@ import {PermissionLifecycleContext} from "./permissions/lifecycle";
 import {CodexElicitationHandler} from "./CodexElicitationHandler";
 import {renderAgentMessageText} from "./agent-message-text/AgentMessageText";
 import {type CodexAuthRequest, getCodexAuthMethods, getCodexAuthMethodsV2, isCodexAuthRequest} from "./CodexAuthMethod";
-import {clientSupportsUrlElicitation} from "./ElicitationCapabilities";
+import {clientSupportsRemoteBrowserAuth, clientSupportsUrlElicitation} from "./ElicitationCapabilities";
 import type {ProviderStartupConfig} from "./CodexConfigOverride";
 import {isDeepStrictEqual} from "node:util";
 import {createMcpServerSignIn} from "./mcp/McpServerSignIn";
@@ -3009,6 +3009,7 @@ export class CodexAcpServer {
         const cancellationSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
         let elicitationId: string | null = null;
         return {
+            remoteBrowserAuth: clientSupportsRemoteBrowserAuth(this.clientCapabilities),
             elicitUrl: async (request) => {
                 elicitationId = request.elicitationId;
                 try {

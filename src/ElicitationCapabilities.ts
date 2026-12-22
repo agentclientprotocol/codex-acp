@@ -12,3 +12,10 @@ export function clientSupportsUrlElicitation(
 ): boolean {
     return clientCapabilities?.elicitation?.url != null;
 }
+
+/** Whether the client can open a remote login URL and forward its loopback ports. */
+export function clientSupportsRemoteBrowserAuth(clientCapabilities?: acp.ClientCapabilities | null): boolean {
+    return clientSupportsUrlElicitation(clientCapabilities)
+        && clientCapabilities?._meta?.["user-colocated"] === false
+        && clientCapabilities?._meta?.["loopback-ports"] === true;
+}
