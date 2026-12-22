@@ -6,7 +6,7 @@ import type {SessionConfig} from "./CodexAcpClient";
 import type {CodexAppServerClient} from "./CodexAppServerClient";
 import type {ModeKind} from "./app-server/ModeKind";
 import type {Model} from "./app-server/v2";
-import {sessionHistoryMetadata, type SessionMetadata} from "./SessionMetadata";
+import {sessionHistoryMetadata, sessionWorkspace, type SessionMetadata} from "./SessionMetadata";
 import type {AcpMcpServer, WithAcpMcpServers} from "./McpServerConfig";
 import type {SessionInstructions} from "./ClientSystemPrompt";
 
@@ -36,6 +36,7 @@ export async function forkSession(
     instructions?: SessionInstructions,
     sourceMode?: AgentMode,
 ): Promise<SessionMetadata> {
+    const {runtimeWorkspaceRoots, ...workspace} = sessionWorkspace(request.cwd, additionalDirectories);
     const lastTurnId = await resolveForkTurnId(request, dependencies);
     const {config, skippedMcpServers, defaultPermissionProfileId: _defaultPermissionProfileId, ...permissionProfileMetadata} = await dependencies.createSessionConfig(
         request.cwd,
@@ -46,7 +47,7 @@ export async function forkSession(
         excludeTurns: true,
         config,
         cwd: request.cwd,
-        runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],
+        runtimeWorkspaceRoots,
         ...(sourceMode?.codexProfileId && {
             // The :workspace profile ignores the workspace's sandbox_workspace_write settings. See docs/permissions.md.
             ...(sourceMode.sandboxMode === "workspace-write" && permissionProfileMetadata.workspaceWritePolicy
@@ -88,7 +89,7 @@ export async function forkSession(
         collaborationMode: dependencies.getCollaborationMode(response.thread.id),
         modelProvider: response.modelProvider,
         currentServiceTier: response.serviceTier ?? null,
-        additionalDirectories,
+        ...workspace,
         skippedMcpServers,
         ...AgentMode.threadPermissions(response),
         ...sessionHistoryMetadata(response.thread),

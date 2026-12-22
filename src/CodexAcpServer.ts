@@ -379,6 +379,7 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
     authConfigured: boolean;
     authProvider: string | null;
     cwd: string;
+    resolvedCwd?: string;
     additionalDirectories: string[];
     mcpServers: AcpMcpServer[];
     currentGoal?: ThreadGoalSnapshot | null;
@@ -1799,6 +1800,7 @@ export class CodexAcpServer {
             modelContextWindow: null,
             rateLimits: null,
             additionalDirectories: metadata.additionalDirectories,
+            ...(metadata.resolvedCwd && {resolvedCwd: metadata.resolvedCwd}),
             goalRevision: 0,
             asyncTasks: this.createAsyncTasks(sessionId),
             compactions: new CodexSessionCompactions(),
@@ -3255,7 +3257,9 @@ export class CodexAcpServer {
                     };
                     let resumed: SessionMetadata | null = null;
                     const resume = async (onSubscribed?: () => void) => {
-                        resumed = await replacement.resumeSession(request, onSubscribed, {instructions: session.instructions});
+                        resumed = await replacement.resumeSession(request, onSubscribed, {
+                            instructions: session.instructions, resolvedCwd: session.resolvedCwd,
+                        });
                         return resumed;
                     };
                     await (this.recovery?.resumeForReplacement(session, replacementGeneration, replacement, resume) ?? resume());
@@ -3427,7 +3431,7 @@ export class CodexAcpServer {
                     cwd: session.cwd,
                     additionalDirectories: session.additionalDirectories,
                     mcpServers: session.mcpServers,
-                }, onSubscribed, {instructions: session.instructions});
+                }, onSubscribed, {instructions: session.instructions, resolvedCwd: session.resolvedCwd});
                 // A session the provider restart failed to resume gets the models of the routing here.
                 await this.applySessionModels(session, client, metadata.models);
                 return {collaborationMode: metadata.collaborationMode};
@@ -3747,7 +3751,7 @@ export class CodexAcpServer {
     private async saveMode(state: SessionState, mode: AgentMode): Promise<void> {
         // An unloaded thread receives the mode on its next turn.
         if (this.recovery !== null && !this.recovery.sessionIsLive(state)) return;
-        await this.runWithProcessCheck(() => this.codexAcpClient.setPermissionMode(state.sessionId, mode));
+        await this.runWithProcessCheck(() => this.codexAcpClient.setThreadDefaults(state.sessionId, mode));
     }
 
     private changeLocalConfigOption(state: SessionOptionState, params: acp.InitialSessionConfigOption, preferredEffort?: string): void {
@@ -6019,7 +6023,7 @@ export class CodexAcpServer {
             : null;
         const agentFileChangeWorkspace = agentFileChangeReportRequest === null
             ? null
-            : captureAgentFileChangeWorkspace(sessionState.cwd, sessionState.additionalDirectories);
+            : captureAgentFileChangeWorkspace(sessionState.resolvedCwd ?? sessionState.cwd, sessionState.additionalDirectories);
         let agentFileChangeReportTurnId: string | null = null;
         let agentFileChangeReportUnavailableReason: AgentFileChangeReportUnavailableReason = "providerError";
         let promptWasCancelled = false;
@@ -6302,8 +6306,7 @@ export class CodexAcpServer {
                     modelId,
                     serviceTier,
                     disableSummary,
-                    sessionState.cwd,
-                    sessionState.additionalDirectories,
+                    sessionState,
                     (turnId) => {
                         const turn = {threadId: params.sessionId, turnId};
                         activePrompt.currentTurn = turn;
@@ -6405,8 +6408,7 @@ export class CodexAcpServer {
                             modelId,
                             serviceTier,
                             disableSummary,
-                            sessionState.cwd,
-                            sessionState.additionalDirectories,
+                            sessionState,
                             (turnId) => {
                                 const turn = {threadId: params.sessionId, turnId};
                                 activePrompt.currentTurn = turn;

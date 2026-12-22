@@ -1513,7 +1513,7 @@ export type ExperimentalThreadStartParams = ThreadStartParams & ExperimentalPerm
 export type ExperimentalThreadResumeParams = ThreadResumeParams & ExperimentalPermissionParams;
 export type ExperimentalTurnStartParams = TurnStartParams & ExperimentalPermissionParams;
 export type ExperimentalThreadSettingsUpdateParams = Pick<ExperimentalTurnStartParams,
-    "threadId" | "approvalPolicy" | "approvalsReviewer" | "sandboxPolicy" | "permissions"
+    "threadId" | "cwd" | "approvalPolicy" | "approvalsReviewer" | "sandboxPolicy" | "permissions"
 > & {collaborationMode?: ThreadSettings["collaborationMode"] | null};
 
 // `thread/sample` is an experimental app-server method missing from the stable generated schema.

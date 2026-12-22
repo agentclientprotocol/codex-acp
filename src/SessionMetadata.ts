@@ -1,3 +1,4 @@
+import os from "node:os";
 import type {ModeConfig, RestoredPermissions} from "./AgentMode";
 import type {ModeKind} from "./app-server/ModeKind";
 import type {
@@ -8,6 +9,18 @@ import type {
 } from "./app-server/v2";
 import type {SessionInstructions} from "./ClientSystemPrompt";
 import type {McpStartupFailure} from "./mcp/McpStartupTracker";
+import {canonicalCwds} from "./SessionIndexWorktrees";
+
+export function sessionWorkspace(cwd: string, additionalDirectories: string[], previousCwd?: string) {
+    // macOS Seatbelt rejects symlinked writable roots. Keep the requested cwd for project trust,
+    // but bind commands and their workspace root to the same directory when the session opens.
+    const resolvedCwd = previousCwd ?? (os.platform() === "darwin" ? canonicalCwds(cwd)[1] : undefined);
+    return {
+        runtimeWorkspaceRoots: [resolvedCwd ?? cwd, ...additionalDirectories],
+        additionalDirectories,
+        ...(resolvedCwd && {resolvedCwd}),
+    };
+}
 
 export function sessionHistoryMetadata(thread: Thread) {
     return {
@@ -31,6 +44,7 @@ export type SessionMetadata = SessionOptionMetadata & {
     modelProvider?: string | null,
     threadStatus?: ThreadStatus,
     additionalDirectories: string[],
+    resolvedCwd?: string,
     skippedMcpServers?: string[],
     mcpStartupFailures?: McpStartupFailure[],
     instructions?: SessionInstructions,

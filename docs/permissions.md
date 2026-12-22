@@ -102,6 +102,8 @@ After the check, Codex drops the writable roots, and the workspace roots grant t
 
 Session setup passes `additionalDirectories` alongside `cwd` as `runtimeWorkspaceRoots`, so Codex applies the thread's permissions to the extra directories.
 
+On macOS, the Codex sandbox can reject a writable root that contains a symlink. The adapter resolves the project's `cwd` when the session opens and uses that directory for the primary workspace root, prompts and goals, even if the symlink changes later. Project settings and trust checks still use the requested path. The adapter leaves symlinks in `additionalDirectories` and configured `writable_roots` for Codex to handle.
+
 Until a mode is explicitly selected, prompts and goals send no `sandboxPolicy`, `permissions` or approval settings. The thread keeps what Codex resolved from the configuration, including restrictions the picker cannot express.
 
 After a mode is selected, ordinary prompts and goals use the same permission settings.

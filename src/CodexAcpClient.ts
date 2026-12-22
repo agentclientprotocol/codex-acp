@@ -76,7 +76,7 @@ import {CodexSubagentSubscriptions} from "./subagents/CodexSubagentSubscriptions
 import type {SubagentProtocol} from "./subagents/AcpSubagents";
 import {forkSession as runForkSession, type SessionForkDependencies} from "./SessionFork";
 import {
-    sessionHistoryMetadata, type SessionMetadata, type SessionMetadataWithThread, type SessionOptionMetadata,
+    sessionHistoryMetadata, sessionWorkspace, type SessionMetadata, type SessionMetadataWithThread, type SessionOptionMetadata,
 } from "./SessionMetadata";
 import {StoredSessionSettings} from "./StoredSessionSettings";
 import {onlySkillsInRoots, selectedCapabilityRoots, skillRootDirectory, skillRootsOf, ThreadSkillRoots} from "./SkillRoots";
@@ -120,6 +120,7 @@ type LiveSessionOptions = Required<Pick<SessionOptionMetadata, "collaborationMod
 export type SessionReloadReason = "mcpServers" | "systemPrompt";
 
 type SessionRestoreOptions = {
+    resolvedCwd?: string | undefined;
     instructions?: SessionInstructions | undefined;
     live?: LiveSessionOptions | undefined;
     reload?: SessionReloadReason | undefined;
@@ -780,7 +781,9 @@ export class CodexAcpClient {
         options?: SessionRestoreOptions,
     ) {
         const instructions = await this.resolveSessionInstructions(request, options?.instructions);
-        const additionalDirectories = readAdditionalDirectories(request);
+        const {runtimeWorkspaceRoots, ...workspace} = sessionWorkspace(
+            request.cwd, readAdditionalDirectories(request), options?.resolvedCwd,
+        );
 
         const reload = options?.reload;
         // Reloading requires the thread's status. Otherwise a cold resume only needs a provider hint.
@@ -788,7 +791,7 @@ export class CodexAcpClient {
         if (reload) metadata = this.readSessionThread(request.sessionId);
         else if (!options?.live) metadata = this.readSessionThread(request.sessionId).catch(() => null);
         const [sessionConfig, modelProvider, thread] = await Promise.all([
-            this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []),
+            this.createSessionConfig(request.cwd, workspace.additionalDirectories, request.mcpServers ?? []),
             this.getResumeModelProvider(),
             metadata,
         ]);
@@ -800,7 +803,7 @@ export class CodexAcpClient {
             excludeTurns: true,
             config,
             cwd: request.cwd,
-            runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],
+            runtimeWorkspaceRoots,
             ...(!restoreModel && {modelProvider}),
             threadId: request.sessionId,
             ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
@@ -821,7 +824,7 @@ export class CodexAcpClient {
             threadStatus: response.thread.status,
             ...sessionHistoryMetadata(response.thread),
             modelProvider: response.modelProvider,
-            additionalDirectories,
+            ...workspace,
             skippedMcpServers,
             ...(instructions ? {instructions} : {}),
             ...permissionProfileMetadata,
@@ -1083,18 +1086,18 @@ export class CodexAcpClient {
     async newSession(request: WithAcpMcpServers<acp.NewSessionRequest>): Promise<SessionMetadata> {
         const ephemeral = recordOrNull(request._meta?.["codex"])?.["ephemeral"] === true;
         const instructions = await this.resolveSessionInstructions(request, undefined, true);
-        const additionalDirectories = readAdditionalDirectories(request);
+        const {runtimeWorkspaceRoots, ...workspace} = sessionWorkspace(request.cwd, readAdditionalDirectories(request));
         const developerInstructions = instructions?.developerInstructions;
-        const skillRoots = skillRootsOf(additionalDirectories);
+        const skillRoots = skillRootsOf(workspace.additionalDirectories);
 
         const {config, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata} =
-            await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
+            await this.createSessionConfig(request.cwd, workspace.additionalDirectories, request.mcpServers ?? []);
         // Set the adapter's default reviewer once, without replacing the sandbox on each prompt.
         const autoReview = !defaultPermissionProfileId && AgentMode.Agent.isAllowedBy(permissionProfileMetadata.modeRequirements ?? {});
         const response = await this.codexClient.threadStart({
             config,
             ...(autoReview && {approvalsReviewer: AgentMode.Agent.approvalsReviewer}),
-            ...(additionalDirectories.length > 0 && {runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories]}),
+            ...((workspace.resolvedCwd || workspace.additionalDirectories.length > 0) && {runtimeWorkspaceRoots}),
             modelProvider: this.getModelProvider(),
             cwd: request.cwd,
             ...(ephemeral && {ephemeral}),
@@ -1121,7 +1124,7 @@ export class CodexAcpClient {
             ...sessionHistoryMetadata(response.thread),
             modelProvider: response.modelProvider,
             currentServiceTier: response.serviceTier ?? null,
-            additionalDirectories,
+            ...workspace,
             skippedMcpServers,
             ...(instructions ? {instructions} : {}),
             ...AgentMode.threadPermissions(response),
@@ -1318,13 +1321,13 @@ export class CodexAcpClient {
         },
     ): Promise<TurnCompletedNotification | null> {
         const threadId = session.sessionId;
-        // Codex starts goal turns itself, without the turn/start that normally carries the selected mode.
+        // Codex starts goal turns itself, without the turn/start that carries the mode and cwd.
         let mode = AgentMode.selected(session);
-        while (mode) {
+        while (mode || session.resolvedCwd) {
             const start = Symbol("goalStart");
             session.pendingGoalStart = start;
             try {
-                await this.setPermissionMode(threadId, mode);
+                await this.setThreadDefaults(threadId, mode, session.resolvedCwd);
                 if (options.signal?.aborted || session.pendingGoalStart !== start) return null;
             } finally {
                 if (session.pendingGoalStart === start) delete session.pendingGoalStart;
@@ -1663,8 +1666,7 @@ export class CodexAcpClient {
         modelId: ModelId,
         serviceTier: SpeedTier | null,
         disableSummary: boolean,
-        cwd: string,
-        additionalDirectories: string[],
+        {cwd, resolvedCwd, additionalDirectories}: Pick<SessionState, "cwd" | "resolvedCwd" | "additionalDirectories">,
         onTurnStarted?: (turnId: string) => void,
         shouldCancel?: () => boolean,
         clientUserMessageId?: string,
@@ -1679,7 +1681,8 @@ export class CodexAcpClient {
             threadId: request.sessionId,
             input: input,
             // A live resume can keep old roots. Send the current set separately from persistent write grants.
-            runtimeWorkspaceRoots: [...new Set([cwd, ...additionalDirectories, ...writableRoots])],
+            ...(resolvedCwd && {cwd: resolvedCwd}),
+            runtimeWorkspaceRoots: [...new Set([resolvedCwd ?? cwd, ...additionalDirectories, ...writableRoots])],
             ...agentMode?.permissionSettings,
             summary: disableSummary ? "none" : "auto",
             effort: effort,
@@ -1712,8 +1715,8 @@ export class CodexAcpClient {
         return null;
     }
 
-    async setPermissionMode(sessionId: string, mode: AgentMode): Promise<void> {
-        await this.codexClient.threadSettingsUpdate({threadId: sessionId, ...mode.permissionSettings});
+    async setThreadDefaults(threadId: string, mode: AgentMode | null, cwd?: string): Promise<void> {
+        await this.codexClient.threadSettingsUpdate({threadId, ...mode?.permissionSettings, ...(cwd && {cwd})});
     }
 
     async setCollaborationMode(sessionId: string, mode: ModeKind, currentModelId: string): Promise<void> {
