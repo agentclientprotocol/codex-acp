@@ -267,17 +267,12 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         expect(await prompt(child.sessionId)).toMatchObject({approvalPolicy: "on-request", sandboxPolicy: {type: "readOnly"}});
     });
 
-    async function openSymlinkedProject() {
+    it("keeps macOS goals and prompts in the workspace opened through a symlink", async () => {
         const {alias, project} = createSymlinkedMacWorkspace();
         const {start} = await connect();
         h.setCodexResponse("config/read", async () => ({config: {projects: {[alias]: {trust_level: "untrusted"}}}}));
-        h.setCodexResponse("permissionProfile/list", async () => ({data: [{id: "review", allowed: true}], nextCursor: null}));
         await h.request("session/new", {cwd: alias, mcpServers: []});
-        return {alias, project, request: start.mock.calls[0]![0]};
-    }
-
-    it("keeps macOS goals and prompts in the workspace opened through a symlink", async () => {
-        const {alias, project, request} = await openSymlinkedProject();
+        const [request] = start.mock.calls[0]!;
         expect(request).toMatchObject({cwd: alias, runtimeWorkspaceRoots: [project]});
         expect(request.config).not.toHaveProperty("projects");
 
@@ -290,7 +285,10 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
     });
 
     it("loads named profiles through the original macOS project path until its target changes", async () => {
-        const {alias, project} = await openSymlinkedProject();
+        const {alias, project} = createSymlinkedMacWorkspace();
+        await connect();
+        h.setCodexResponse("permissionProfile/list", async () => ({data: [{id: "review", allowed: true}], nextCursor: null}));
+        await h.request("session/new", {cwd: alias, mcpServers: []});
         await selectMode("permission-profile:review");
         const profile = {cwd: alias, permissions: "review"};
         expect(h.backend).toHaveBeenCalledWith("thread/settings/update", expect.objectContaining(profile));

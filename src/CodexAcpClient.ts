@@ -29,13 +29,13 @@ import type {SpeedTier} from "./FastModeConfig";
 import type {JsonValue} from "./app-server/serde_json/JsonValue";
 import {ModelId} from "./ModelId";
 import {AgentMode, type ModeConfig} from "./AgentMode";
-import {homedir} from "node:os";
+import os from "node:os";
 import path from "node:path";
 import {isDeepStrictEqual} from "node:util";
 import {logger} from "./Logger";
 import {isAccountReadAuthFailureError, isAccountReadUnavailableError} from "./CodexThreadErrors";
 import {listedSessionTitle, normalizeSessionTitle} from "./SessionTitle";
-import {type AcpMcpServer, type McpOverAcpToHttp, type WithAcpMcpServers, normalizeMcpServers, prepareMcpServer} from "./McpServerConfig";
+import {type McpOverAcpToHttp, type WithAcpMcpServers, normalizeMcpServers, prepareMcpServer} from "./McpServerConfig";
 import type {
     AccountUpdatedNotification,
     ConfigReadResponse,
@@ -76,14 +76,14 @@ import {CodexSubagentSubscriptions} from "./subagents/CodexSubagentSubscriptions
 import type {SubagentProtocol} from "./subagents/AcpSubagents";
 import {forkSession as runForkSession, type SessionForkDependencies} from "./SessionFork";
 import {
-    sessionHistoryMetadata, sessionPermissionSettings, sessionWorkspace,
-    type SessionMetadata, type SessionMetadataWithThread, type SessionOptionMetadata,
+    sessionHistoryMetadata, type SessionMetadata, type SessionMetadataWithThread, type SessionOptionMetadata,
 } from "./SessionMetadata";
 import {StoredSessionSettings} from "./StoredSessionSettings";
 import {
     LOCAL_ENVIRONMENT_ID, onlySkillsInRoots, selectedCapabilityRoots, skillRootDirectory, skillRootsOf, ThreadSkillRoots,
 } from "./SkillRoots";
 import {isArchivedRolloutPath} from "./SessionIndexMutations";
+import {canonicalCwds} from "./SessionIndexWorktrees";
 import {runAccountLogin} from "./CodexAccountLogin";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
 import {isKeyedPromptId} from "./AcpV2Prompt";
@@ -784,21 +784,17 @@ export class CodexAcpClient {
         options?: SessionRestoreOptions,
     ) {
         const instructions = await this.resolveSessionInstructions(request, options?.instructions);
-        const {runtimeWorkspaceRoots, ...workspace} = sessionWorkspace(
-            request.cwd, readAdditionalDirectories(request), options?.resolvedCwd,
-        );
-
         const reload = options?.reload;
         // Reloading requires the thread's status. Otherwise a cold resume only needs a provider hint.
         let metadata = null;
         if (reload) metadata = this.readSessionThread(request.sessionId);
         else if (!options?.live) metadata = this.readSessionThread(request.sessionId).catch(() => null);
         const [sessionConfig, modelProvider, thread] = await Promise.all([
-            this.createSessionConfig(request.cwd, workspace.additionalDirectories, request.mcpServers ?? []),
+            this.createSessionConfig(request, options?.resolvedCwd),
             this.getResumeModelProvider(),
             metadata,
         ]);
-        const {config, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata} = sessionConfig;
+        const {config, runtimeWorkspaceRoots, defaultPermissionProfileId, ...sessionMetadata} = sessionConfig;
         // Either form of provider override tells Codex to reset the model and effort.
         const restoreModel = this.canRestoreModel(thread, modelProvider);
         if (restoreModel) delete config["model_provider"];
@@ -827,10 +823,8 @@ export class CodexAcpClient {
             threadStatus: response.thread.status,
             ...sessionHistoryMetadata(response.thread),
             modelProvider: response.modelProvider,
-            ...workspace,
-            skippedMcpServers,
+            ...sessionMetadata,
             ...(instructions ? {instructions} : {}),
-            ...permissionProfileMetadata,
         };
     }
 
@@ -860,11 +854,9 @@ export class CodexAcpClient {
         sourceMode?: AgentMode,
     ): Promise<SessionMetadata> {
         const instructions = await this.resolveSessionInstructions(request, previousInstructions);
-        const additionalDirectories = readAdditionalDirectories(request);
-        return await runForkSession(request, additionalDirectories, {
+        return await runForkSession(request, {
             codexClient: this.codexClient,
-            createSessionConfig: (cwd, directories, mcpServers) =>
-                this.createSessionConfig(cwd, directories, mcpServers),
+            createSessionConfig: () => this.createSessionConfig(request),
             getResumeModelProvider: () => this.getResumeModelProvider(),
             fetchAvailableModels: () => this.fetchAvailableModels(),
             createCurrentModelId: (models, model, reasoningEffort) =>
@@ -1089,18 +1081,15 @@ export class CodexAcpClient {
     async newSession(request: WithAcpMcpServers<acp.NewSessionRequest>): Promise<SessionMetadata> {
         const ephemeral = recordOrNull(request._meta?.["codex"])?.["ephemeral"] === true;
         const instructions = await this.resolveSessionInstructions(request, undefined, true);
-        const {runtimeWorkspaceRoots, ...workspace} = sessionWorkspace(request.cwd, readAdditionalDirectories(request));
         const developerInstructions = instructions?.developerInstructions;
-        const skillRoots = skillRootsOf(workspace.additionalDirectories);
-
-        const {config, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata} =
-            await this.createSessionConfig(request.cwd, workspace.additionalDirectories, request.mcpServers ?? []);
+        const {config, runtimeWorkspaceRoots, defaultPermissionProfileId, ...metadata} = await this.createSessionConfig(request);
+        const skillRoots = skillRootsOf(metadata.additionalDirectories);
         // Set the adapter's default reviewer once, without replacing the sandbox on each prompt.
-        const autoReview = !defaultPermissionProfileId && AgentMode.Agent.isAllowedBy(permissionProfileMetadata.modeRequirements ?? {});
+        const autoReview = !defaultPermissionProfileId && AgentMode.Agent.isAllowedBy(metadata.modeRequirements ?? {});
         const response = await this.codexClient.threadStart({
             config,
             ...(autoReview && {approvalsReviewer: AgentMode.Agent.approvalsReviewer}),
-            ...((workspace.resolvedCwd || workspace.additionalDirectories.length > 0) && {runtimeWorkspaceRoots}),
+            ...((metadata.resolvedCwd || metadata.additionalDirectories.length > 0) && {runtimeWorkspaceRoots}),
             modelProvider: this.getModelProvider(),
             cwd: request.cwd,
             ...(ephemeral && {ephemeral}),
@@ -1127,11 +1116,9 @@ export class CodexAcpClient {
             ...sessionHistoryMetadata(response.thread),
             modelProvider: response.modelProvider,
             currentServiceTier: response.serviceTier ?? null,
-            ...workspace,
-            skippedMcpServers,
+            ...metadata,
             ...(instructions ? {instructions} : {}),
             ...AgentMode.threadPermissions(response),
-            ...permissionProfileMetadata,
         };
     }
 
@@ -1371,10 +1358,13 @@ export class CodexAcpClient {
     }
 
     private async createSessionConfig(
-        projectPath: string,
-        additionalDirectories: string[],
-        mcpServers: Array<AcpMcpServer>
+        request: WithAcpMcpServers<acp.NewSessionRequest>,
+        previousCwd?: string,
     ): Promise<SessionConfig> {
+        const {cwd: projectPath} = request;
+        const mcpServers = request.mcpServers ?? [];
+        const additionalDirectories = readAdditionalDirectories(request);
+        const resolvedCwd = resolveWorkspaceAlias(projectPath, previousCwd);
         const activeProvider = this.gatewayConfig
             ? {
                 apiType: gatewayApiTypeFromConfig(this.gatewayConfig),
@@ -1392,8 +1382,14 @@ export class CodexAcpClient {
         const mergedConfig = disableUnsupportedSkills(forceGitRootTurnDiffPaths(mergeGatewayConfig(overrides, this.gatewayConfig)));
         const {effectiveConfig, projects, permissionProfileMetadata} = await this.readWorkspaceConfig(projectPath, additionalDirectories);
         const config = projects ? {...mergedConfig, projects} : mergedConfig;
+        const metadata = {
+            ...permissionProfileMetadata,
+            additionalDirectories,
+            ...(resolvedCwd && {resolvedCwd}),
+            runtimeWorkspaceRoots: [resolvedCwd ?? projectPath, ...additionalDirectories],
+        };
         if (mcpServers.length === 0) {
-            return {config, skippedMcpServers: [], ...permissionProfileMetadata};
+            return {config, skippedMcpServers: [], ...metadata};
         }
 
         // config/read sees Codex's layers, but not the per-thread overrides from CODEX_CONFIG.
@@ -1436,7 +1432,7 @@ export class CodexAcpClient {
             },
             skippedMcpServers,
             ...(failures.length > 0 && {mcpStartupFailures: failures}),
-            ...permissionProfileMetadata,
+            ...metadata,
         };
     }
 
@@ -1469,7 +1465,7 @@ export class CodexAcpClient {
             type: "workspaceWrite" as const,
             // Codex resolves paths from files. CODEX_CONFIG roots may still be relative.
             writableRoots: (workspace("writable_roots") ?? []).map(root =>
-                root === "~" || root.startsWith("~/") ? path.join(homedir(), root.slice(1)) : path.resolve(projectPath, root)),
+                root === "~" || root.startsWith("~/") ? path.join(os.homedir(), root.slice(1)) : path.resolve(projectPath, root)),
             networkAccess: workspace("network_access") ?? false,
             excludeTmpdirEnvVar: workspace("exclude_tmpdir_env_var") ?? false,
             excludeSlashTmp: workspace("exclude_slash_tmp") ?? false,
@@ -1944,8 +1940,9 @@ export class CodexAcpClient {
 
 export type JsonObject = { [key in string]?: JsonValue }
 
-export type SessionConfig = ModeConfig & {
+export type SessionConfig = ModeConfig & Pick<SessionMetadata, "additionalDirectories" | "resolvedCwd"> & {
     config: JsonObject,
+    runtimeWorkspaceRoots: string[],
     skippedMcpServers: string[],
     mcpStartupFailures?: McpStartupResult["failed"],
     defaultPermissionProfileId?: string | null,
@@ -2107,6 +2104,22 @@ function buildGatewayConfig(params: GatewayRoutingParams): GatewayConfig {
  */
 function sameProviderConfig(left: GatewayConfig, right: GatewayConfig): boolean {
     return left.modelProvider === right.modelProvider && isDeepStrictEqual(left.config, right.config);
+}
+
+// macOS Seatbelt rejects symlinked workspace roots. Keep the requested path for project trust.
+function resolveWorkspaceAlias(cwd: string, previousCwd?: string) {
+    const resolvedCwd = os.platform() === "darwin" ? canonicalCwds(cwd)[1] : undefined;
+    if (previousCwd && resolvedCwd !== previousCwd) {
+        throw RequestError.invalidRequest(undefined, "The workspace symlink changed. Reopen the session to load its settings.");
+    }
+    return resolvedCwd;
+}
+
+function sessionPermissionSettings(mode: AgentMode | null, cwd: string, resolvedCwd?: string) {
+    if (!mode?.permissionProfileId || !resolvedCwd) return mode?.permissionSettings;
+    // Reapplying a named profile reloads the project's permission settings.
+    resolveWorkspaceAlias(cwd, resolvedCwd);
+    return {...mode.permissionSettings, cwd};
 }
 
 function readAdditionalDirectories(

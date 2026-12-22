@@ -6,17 +6,13 @@ import type {SessionConfig} from "./CodexAcpClient";
 import type {CodexAppServerClient} from "./CodexAppServerClient";
 import type {ModeKind} from "./app-server/ModeKind";
 import type {Model} from "./app-server/v2";
-import {sessionHistoryMetadata, sessionWorkspace, type SessionMetadata} from "./SessionMetadata";
-import type {AcpMcpServer, WithAcpMcpServers} from "./McpServerConfig";
+import {sessionHistoryMetadata, type SessionMetadata} from "./SessionMetadata";
+import type {WithAcpMcpServers} from "./McpServerConfig";
 import type {SessionInstructions} from "./ClientSystemPrompt";
 
 export type SessionForkDependencies = {
     codexClient: CodexAppServerClient;
-    createSessionConfig(
-        cwd: string,
-        additionalDirectories: string[],
-        mcpServers: AcpMcpServer[],
-    ): Promise<SessionConfig>;
+    createSessionConfig(): Promise<SessionConfig>;
     getResumeModelProvider(): Promise<string>;
     fetchAvailableModels(): Promise<Model[]>;
     createCurrentModelId(models: Model[], model: string, reasoningEffort: string | null): string;
@@ -31,18 +27,13 @@ export type SessionForkDependencies = {
 
 export async function forkSession(
     request: WithAcpMcpServers<acp.ForkSessionRequest>,
-    additionalDirectories: string[],
     dependencies: SessionForkDependencies,
     instructions?: SessionInstructions,
     sourceMode?: AgentMode,
 ): Promise<SessionMetadata> {
-    const {runtimeWorkspaceRoots, ...workspace} = sessionWorkspace(request.cwd, additionalDirectories);
     const lastTurnId = await resolveForkTurnId(request, dependencies);
-    const {config, skippedMcpServers, defaultPermissionProfileId: _defaultPermissionProfileId, ...permissionProfileMetadata} = await dependencies.createSessionConfig(
-        request.cwd,
-        additionalDirectories,
-        request.mcpServers ?? [],
-    );
+    const {config, runtimeWorkspaceRoots, defaultPermissionProfileId: _defaultPermissionProfileId, ...metadata} =
+        await dependencies.createSessionConfig();
     const response = await dependencies.codexClient.threadFork({
         excludeTurns: true,
         config,
@@ -50,7 +41,7 @@ export async function forkSession(
         runtimeWorkspaceRoots,
         ...(sourceMode?.codexProfileId && {
             // The :workspace profile ignores the workspace's sandbox_workspace_write settings. See docs/permissions.md.
-            ...(sourceMode.sandboxMode === "workspace-write" && permissionProfileMetadata.workspaceWritePolicy
+            ...(sourceMode.sandboxMode === "workspace-write" && metadata.workspaceWritePolicy
                 ? {sandbox: sourceMode.sandboxMode}
                 : {permissions: sourceMode.codexProfileId}),
             approvalPolicy: sourceMode.approvalPolicy,
@@ -89,11 +80,9 @@ export async function forkSession(
         collaborationMode: dependencies.getCollaborationMode(response.thread.id),
         modelProvider: response.modelProvider,
         currentServiceTier: response.serviceTier ?? null,
-        ...workspace,
-        skippedMcpServers,
+        ...metadata,
         ...AgentMode.threadPermissions(response),
         ...sessionHistoryMetadata(response.thread),
-        ...permissionProfileMetadata,
         ...(instructions ? {instructions} : {}),
     };
 }
