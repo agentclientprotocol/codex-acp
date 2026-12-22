@@ -37,6 +37,10 @@ export type CursorEntity =
 /** The side of its {@link CursorEntity} that a cursor lies on. */
 export type CursorAnchor = CursorEntity & {position: "before" | "after"};
 
+export function afterEntity(entity: CursorEntity): CursorAnchor {
+    return {...entity, position: "after"};
+}
+
 export function cursorIdForTurn(turnId: string): string {
     return `${BEFORE_TURN}${turnId}`;
 }
@@ -144,12 +148,6 @@ export class LastReportedEntity {
             case "session_rewound":
                 break;
         }
-    }
-
-    /** The position after the last entity of the session, or `null` if the client holds none. */
-    after(sessionId: string): CursorAnchor | null {
-        const entity = this.bySession.get(sessionId);
-        return entity ? {...entity, position: "after"} : null;
     }
 
     /** The last entity of the session that the client holds, if any. */

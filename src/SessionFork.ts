@@ -6,10 +6,9 @@ import type {SessionConfig} from "./CodexAcpClient";
 import type {CodexAppServerClient} from "./CodexAppServerClient";
 import type {ModeKind} from "./app-server/ModeKind";
 import type {Model} from "./app-server/v2";
-import type {SessionMetadata} from "./SessionMetadata";
+import {sessionHistoryMetadata, type SessionMetadata} from "./SessionMetadata";
 import type {AcpMcpServer, WithAcpMcpServers} from "./McpServerConfig";
 import type {SessionInstructions} from "./ClientSystemPrompt";
-import {isRewindableThread} from "./SessionRewind";
 
 export type SessionForkDependencies = {
     codexClient: CodexAppServerClient;
@@ -92,8 +91,7 @@ export async function forkSession(
         additionalDirectories,
         skippedMcpServers,
         ...AgentMode.threadPermissions(response),
-        rewindable: isRewindableThread(response.thread),
-        rolloutPath: response.thread.path,
+        ...sessionHistoryMetadata(response.thread),
         ...permissionProfileMetadata,
         ...(instructions ? {instructions} : {}),
     };

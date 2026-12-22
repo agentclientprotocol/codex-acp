@@ -65,6 +65,9 @@ export class SessionIndexTitles {
             throw RequestError.invalidParams({sessionId}, "title must be a non-empty string");
         }
         const sessionState = this.host.session(sessionId);
+        if (sessionState?.ephemeral) {
+            throw RequestError.invalidRequest({sessionId}, "Codex cannot save a title for an ephemeral session.");
+        }
         const previousTitleSource = sessionState?.sessionTitleSource;
         if (sessionState) {
             sessionState.sessionTitleSource = "explicit";

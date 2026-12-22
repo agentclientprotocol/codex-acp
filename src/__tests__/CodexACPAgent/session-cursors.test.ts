@@ -1,8 +1,8 @@
 import {afterEach, describe, expect, it, vi} from "vitest";
 import type {Thread, ThreadItem} from "../../app-server/v2";
 import {
-    agentMessageDelta, connectSession, createThread, createTurn, dump, itemCompleted, sessionId, settle,
-    turnFinished, turnStarted, userMessageItem, type PromptSession,
+    agentMessageDelta, connectSession, createThread, createTurn, cursorUpdates, dump, itemCompleted, runTurn,
+    sessionId, sessionUpdates, settle, turnFinished, turnStarted, userMessageItem, type PromptSession,
 } from "./v2-prompt-harness";
 import {ACPSessionConnection} from "../../ACPSessionConnection";
 import {cursorIdForTurn, turnIdOfCursor} from "../../SessionCursors";
@@ -10,47 +10,19 @@ import {cursorIdForTurn, turnIdOfCursor} from "../../SessionCursors";
 const cursorCapabilities = {session: {cursors: {}}};
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 
-type Update = {sessionUpdate: string} & Record<string, unknown>;
-
-function updates(client: PromptSession): Update[] {
-    return client.transcript.flatMap(entry => "sessionUpdate" in entry ? [entry.sessionUpdate as unknown as Update] : []);
-}
-
-function cursors(client: PromptSession): Update[] {
-    return updates(client).filter(update => update.sessionUpdate === "cursor_update");
-}
-
 /** The ids of the cursors before a turn, without the end cursors that a prompt with output gets. */
 function beforeCursorIds(client: PromptSession): string[] {
-    return cursors(client).map(cursor => cursor["cursorId"] as string).filter(id => id.startsWith("before:"));
+    return cursorUpdates(client).map(cursor => cursor.cursorId).filter(id => id.startsWith("before:"));
 }
 
 /** The cursor updates, with the minted message ids replaced by numbered placeholders. */
 function cursorDump(client: PromptSession): string {
     const ids = new Map<string, string>();
-    const json = dump(cursors(client));
+    const json = dump(cursorUpdates(client));
     return json.replace(UUID, id => {
         if (!ids.has(id)) ids.set(id, `<messageId ${ids.size + 1}>`);
         return ids.get(id)!;
     });
-}
-
-/** A prompt that Codex runs as turn `id`. On v2 the prompt is answered once Codex records its message. */
-async function runTurn(client: PromptSession, version: 1 | 2, index: number, id: string, options: {output?: boolean} = {}) {
-    client.setTurnStart(async () => ({turn: createTurn("inProgress", id)}));
-    const response = client.sendPrompt([{type: "text", text: `Prompt ${index + 1}`}]);
-    await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(index + 1));
-    client.emit(turnStarted(id));
-    if (version === 2) {
-        const clientUserMessageId = client.turnStartParams[index]!["clientUserMessageId"] as string;
-        client.emit(itemCompleted(userMessageItem(clientUserMessageId, `Prompt ${index + 1}`), id));
-        await response;
-    }
-    if (options.output ?? true) client.emit(agentMessageDelta("Reply", id, `agent-${index + 1}`));
-    client.emit(turnFinished(options.output === false ? "interrupted" : "completed", id));
-    await client.promptRunFinished(index);
-    await response.catch(() => {});
-    await settle();
 }
 
 describe("session cursors: cursor ids", () => {
@@ -65,14 +37,14 @@ describe.each([1, 2] as const)("session cursors, live, ACP v%s", version => {
     let client: PromptSession;
     afterEach(() => client?.connection.close());
 
-    const connect = () => connectSession(version, version === 1 ? {v1ClientCapabilities: cursorCapabilities} : {});
+    const connect = () => connectSession(version, {v1ClientCapabilities: cursorCapabilities});
 
     it("announces the cursor before each turn but the first and the end cursor of each prompt, and keeps the anchor of a turn without output", async () => {
         client = await connect();
-        await runTurn(client, version, 0, "turn-1");
+        await runTurn(client, "turn-1");
         expect(beforeCursorIds(client)).toEqual([]);
-        await runTurn(client, version, 1, "turn-2", {output: false});
-        await runTurn(client, version, 2, "turn-3");
+        await runTurn(client, "turn-2", {output: false});
+        await runTurn(client, "turn-3");
 
         await expect(cursorDump(client)).toMatchFileSnapshot(`data/session-cursors-live-v${version}.json`);
     });
@@ -84,10 +56,10 @@ describe.each([1, 2] as const)("session cursors, live, ACP v%s", version => {
         client.emit(turnFinished("completed", "goal-turn"));
         await settle();
 
-        await runTurn(client, version, 0, "turn-1");
+        await runTurn(client, "turn-1");
 
         // v2 reports the end of a turn that Codex started itself, with its `idle`. v1 has no such state.
-        expect(cursors(client).map(cursor => cursor["cursorId"])).toEqual([
+        expect(cursorUpdates(client).map(cursor => cursor.cursorId)).toEqual([
             ...(version === 2 ? ["after:goal-turn"] : []),
             "before:turn-1",
             "after:turn-1",
@@ -96,7 +68,7 @@ describe.each([1, 2] as const)("session cursors, live, ACP v%s", version => {
 
     it("sends no cursor before a command turn", async () => {
         client = await connect();
-        await runTurn(client, version, 0, "turn-1");
+        await runTurn(client, "turn-1");
 
         const start = vi.fn(async () => ({turn: createTurn("inProgress", "compact-turn")}));
         client.setCodexResponse("thread/compact/start", start);
@@ -114,7 +86,7 @@ describe.each([1, 2] as const)("session cursors, live, ACP v%s", version => {
 
     it("sends no cursor before a prompt that steers a running turn", async () => {
         client = await connect();
-        await runTurn(client, version, 0, "turn-1");
+        await runTurn(client, "turn-1");
 
         // Codex already runs a turn that no prompt started: the prompt joins it as a steer.
         client.emit(turnStarted("goal-turn"));
@@ -137,8 +109,8 @@ describe.each([1, 2] as const)("session cursors, live, ACP v%s", version => {
 
     it("has no v1 anchor when the session reported no entity", async () => {
         client = await connect();
-        await runTurn(client, version, 0, "turn-1", {output: false});
-        await runTurn(client, version, 1, "turn-2", {output: false});
+        await runTurn(client, "turn-1", {output: false});
+        await runTurn(client, "turn-2", {output: false});
 
         // v1 has no entity to anchor to, v2 anchors before the user message.
         await expect(cursorDump(client)).toMatchFileSnapshot(`data/session-cursors-live-no-output-v${version}.json`);
@@ -154,14 +126,14 @@ describe("session cursors, live, ACP v2, user message not sent", () => {
 
     it("announces no cursor before a message that the client does not hold", async () => {
         client = await connectSession(2);
-        await runTurn(client, 2, 0, "turn-1");
+        await runTurn(client, "turn-1");
         const update = ACPSessionConnection.prototype.update;
         vi.spyOn(ACPSessionConnection.prototype, "update").mockImplementation(function (this: ACPSessionConnection, event, ...rest) {
             if (event.sessionUpdate === "user_message_chunk") return Promise.reject(new Error("connection lost"));
             return update.call(this, event, ...rest);
         });
 
-        await runTurn(client, 2, 1, "turn-2");
+        await runTurn(client, "turn-2");
 
         expect(beforeCursorIds(client)).toEqual([]);
     });
@@ -171,8 +143,8 @@ describe("session cursors, live, ACP v1 without the capability", () => {
     it("sends no cursor", async () => {
         const client = await connectSession(1);
         try {
-            await runTurn(client, 1, 0, "turn-1");
-            await runTurn(client, 1, 1, "turn-2");
+            await runTurn(client, "turn-1");
+            await runTurn(client, "turn-2");
             expect(cursorDump(client)).toBe("[]\n");
         } finally {
             client.connection.close();
@@ -209,12 +181,6 @@ const replayTurns = [
     turn("turn-5", [userItem("u5"), agentItem("a5")]),
 ];
 
-function replayedMessages(client: PromptSession): string {
-    return dump(updates(client).filter(update => [
-        "user_message_chunk", "agent_message_chunk", "cursor_update",
-    ].includes(update.sessionUpdate)));
-}
-
 describe("session cursors, replay", () => {
     let client: PromptSession;
     afterEach(() => client?.connection.close());
@@ -237,32 +203,34 @@ describe("session cursors, replay", () => {
     ] as const)("announces a cursor after the first user message of a turn, %s", async (_label, version, capabilities, name) => {
         await load(version, capabilities);
 
-        const messages = replayedMessages(client);
-        await expect(messages).toMatchFileSnapshot(`data/session-cursors-replay-${name}.json`);
+        const messages = sessionUpdates(client).filter(update => [
+            "user_message_chunk", "agent_message_chunk", "cursor_update",
+        ].includes(update.sessionUpdate));
+        await expect(dump(messages)).toMatchFileSnapshot(`data/session-cursors-replay-${name}.json`);
     });
 
     it.each([1, 2] as const)("announces no cursor before the first prompt of a session resumed without a replay, ACP v%s", async version => {
         client = await connectSession(version, {
             openSession: false,
-            ...(version === 1 ? {v1ClientCapabilities: cursorCapabilities} : {}),
+            v1ClientCapabilities: cursorCapabilities,
         });
         client.setCodexResponse("thread/read", async () => ({thread: {...createThread(), turns: replayTurns}}));
         await client.request("session/resume", {sessionId, cwd: "/workspace", mcpServers: []});
         await settle();
 
-        await runTurn(client, version, 0, "turn-6");
+        await runTurn(client, "turn-6");
         expect(beforeCursorIds(client)).toEqual([]);
 
         // v1 anchors after the reply of the first prompt, v2 before the user message.
-        await runTurn(client, version, 1, "turn-7");
+        await runTurn(client, "turn-7");
         expect(beforeCursorIds(client)).toEqual(["before:turn-7"]);
     });
 
     it("anchors the live cursor of a v1 prompt after the last replayed entity", async () => {
         await load(1, cursorCapabilities);
-        await runTurn(client, 1, 0, "turn-6");
+        await runTurn(client, "turn-6");
 
-        expect(cursors(client).find(cursor => cursor["cursorId"] === "before:turn-6")).toEqual({
+        expect(cursorUpdates(client).find(cursor => cursor.cursorId === "before:turn-6")).toEqual({
             sessionUpdate: "cursor_update",
             cursorId: "before:turn-6",
             capabilities: {fork: {}},
