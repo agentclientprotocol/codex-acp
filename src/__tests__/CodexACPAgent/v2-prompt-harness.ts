@@ -7,7 +7,7 @@ import {CodexAcpClient, type JsonObject} from '../../CodexAcpClient';
 import {CodexAppServerClient} from '../../CodexAppServerClient';
 import {ZERO_TOKEN_COUNT} from '../../TokenCount';
 import type {ServerNotification} from '../../app-server';
-import type {Thread, ThreadItem, Turn, TurnStatus} from '../../app-server/v2';
+import type {Thread, ThreadGoal, ThreadItem, Turn, TurnStatus} from '../../app-server/v2';
 import type {McpStartupResult} from '../../mcp/McpStartupTracker';
 import type {McpOverAcpToHttp} from '../../McpServerConfig';
 import {createTestModel} from '../acp-test-utils';
@@ -49,6 +49,20 @@ export function createThread(): Thread {
         gitInfo: null,
         name: null,
         turns: [],
+    };
+}
+
+export function createThreadGoal(overrides?: Partial<ThreadGoal>): ThreadGoal {
+    return {
+        threadId: sessionId,
+        objective: "Ship it",
+        status: "active",
+        tokenBudget: null,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: 0,
+        updatedAt: 0,
+        ...overrides,
     };
 }
 

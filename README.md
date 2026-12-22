@@ -10,7 +10,7 @@ Use [OpenAI Codex](https://github.com/openai/codex) from [Agent Client Protocol]
 
 - ChatGPT, API key, and client-provided custom gateway authentication.
 - Connection-wide [account quotas and spend limits](docs/account-quota.md) in ACP v1 and v2.
-- Preview and select model, reasoning effort, speed (Standard, Fast, or Ultrafast), approval, sandbox mode, and configured [Codex permission profiles](docs/permission-profiles.md) through [session options](docs/session-options.md).
+- Preview and select model, reasoning effort, speed (Standard, Fast, or Ultrafast), approval, sandbox mode, and configured [Codex permission profiles](docs/permissions.md) through [session options](docs/session-options.md).
 - Concrete recommended model and reasoning-effort values through the opt-in [AIR recommended config values](docs/air-extensions.md#recommended-config-values) capability.
 - Text prompts, embedded context, images, resource links, and additional workspace directories.
 - Shell command, file change, [permission request](docs/air-extensions.md#permission-presentation), MCP tool call, terminal output, reasoning, [plan](docs/plans.md), web search, image generation, image view, token usage, and review events.
