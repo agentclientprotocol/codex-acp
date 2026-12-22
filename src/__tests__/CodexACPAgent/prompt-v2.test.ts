@@ -1,3 +1,4 @@
+import {CodexEventHandler} from '../../CodexEventHandler';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {ResponseError} from 'vscode-jsonrpc';
 import {
@@ -10,6 +11,7 @@ import {
     userMessageItem,
     itemStarted,
     itemCompleted,
+    agentMessageDelta,
     turnStarted,
     turnCompleted,
     settle,
@@ -75,6 +77,19 @@ describe('session/prompt over ACP v2', () => {
         closeClient = null;
         vi.clearAllMocks();
         expectConformingV2SessionUpdates();
+    });
+
+    it('reports an incomplete turn after insertion when a notification handler fails', async () => {
+        const client = await connectSession();
+        closeClient = () => client.connection.close();
+        await insertPrompt(client, 0);
+        using handler = vi.spyOn(CodexEventHandler.prototype, "handleNotification").mockRejectedValueOnce(new Error("mapping failed"));
+        client.emit(agentMessageDelta("lost"));
+        client.emit(turnCompleted());
+        await client.promptRunFinished();
+        await settle();
+        expect(handler).toHaveBeenCalledWith(turnCompleted());
+        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "error"}]);
     });
 
     it('answers with the messageId only once Codex records the user message', async () => {

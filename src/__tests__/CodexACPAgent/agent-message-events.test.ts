@@ -1,3 +1,4 @@
+import { CodexEventHandler } from "../../CodexEventHandler";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerNotification } from "../../app-server";
 import type { SessionState } from "../../CodexAcpServer";
@@ -22,6 +23,25 @@ describe("CodexEventHandler - agent message events", () => {
         sessionId,
         currentModelId: "model-id[effort]",
         agentMode: AgentMode.DEFAULT_AGENT_MODE
+    });
+
+    it("rejects only the prompt whose notification failed", async () => {
+        const agent = mockFixture.getCodexAcpAgent();
+        const app = mockFixture.getCodexAppServerClient();
+        const turn = { id: "turn-id", items: [], status: "inProgress" as const, error: null };
+        vi.spyOn(agent, "getSessionState").mockReturnValue(createTestSessionState({ sessionId }));
+        app.turnStart = vi.fn().mockResolvedValue({ turn });
+        app.awaitTurnCompleted = vi.fn().mockImplementation(async () => {
+            mockFixture.sendServerNotification({
+                method: "item/agentMessage/delta",
+                params: { threadId: sessionId, turnId: turn.id, itemId: "message", delta: "text" },
+            });
+            return { threadId: sessionId, turn: { ...turn, status: "completed" } };
+        });
+        using handler = vi.spyOn(CodexEventHandler.prototype, "handleNotification").mockRejectedValueOnce(new Error("mapping failed"));
+        const prompt = () => agent.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] });
+        await expect(prompt()).rejects.toThrow("Some Codex updates were lost");
+        await expect(prompt()).resolves.toMatchObject({ stopReason: "end_turn" });
     });
 
     it("includes Codex message phase metadata on streamed agent message chunks", async () => {

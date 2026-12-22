@@ -6145,8 +6145,20 @@ export class CodexAcpServer {
                 if (insertion === undefined && (await pendingTurnStart?.promise) !== turnId) return;
                 await this.publishTitleForUserMessage(sessionState, params.prompt);
             };
+            let notificationFailed = false;
+            const trackNotificationFailure = (handle: (event: ServerNotification) => Promise<void>) =>
+                async (event: ServerNotification) => {
+                    const duringTurn = promptNotificationsActive;
+                    try {
+                        await handle(event);
+                    } catch (error) {
+                        // Let the queue log the error and drain before reporting an incomplete turn.
+                        if (duringTurn) notificationFailed = true;
+                        throw error;
+                    }
+                };
             await promptClient.subscribeToSessionEvents(params.sessionId,
-                async (event) => {
+                trackNotificationFailure(async (event) => {
                     // Tracks turns this prompt doesn't own too (a `/goal` continuation after this
                     // prompt's own turn already went idle): the same subscription keeps receiving
                     // notifications for as long as no later prompt replaces it.
@@ -6179,7 +6191,7 @@ export class CodexAcpServer {
                         promptNotificationsActive = false;
                     }
                     await this.trackCodexTurnCompletion(sessionState, event, promptEventHandler);
-                },
+                }),
                 this.routeChildApprovals(approvalHandler),
                 this.routeChildElicitations(elicitationHandler),
                 this.subagentProtocol,
@@ -6242,7 +6254,11 @@ export class CodexAcpServer {
                     if (failure) insertion.onFailure?.(failure);
                 }
                 if (error) throw error;
-                return this.terminalFailurePromptResponse(sessionState, promptEventHandler, turn?.id ?? sessionState.currentTurnId);
+                const failure = this.terminalFailurePromptResponse(sessionState, promptEventHandler, turn?.id ?? sessionState.currentTurnId);
+                if (!failure && notificationFailed) {
+                    throw RequestError.internalError(undefined, "Some Codex updates were lost. Check the session history before retrying.");
+                }
+                return failure;
             };
             if (commandResult.handled) {
                 promptNotificationsActive = false;
