@@ -71,7 +71,7 @@ import {
 } from "./AuthStatusMeta";
 import {createCodexCollaborationMode} from "./CollaborationModeConfig";
 import type {ModeKind} from "./app-server/ModeKind";
-import {arePathBasenamesEqual, arePathsEqual, isAbsolutePathLike, isAbsoluteProtocolPath} from "./PathUtils";
+import {arePathBasenamesEqual, arePathsEqual, isAbsoluteProtocolPath} from "./PathUtils";
 import {CodexSubagentSubscriptions} from "./subagents/CodexSubagentSubscriptions";
 import type {SubagentProtocol} from "./subagents/AcpSubagents";
 import {forkSession as runForkSession, type SessionForkDependencies} from "./SessionFork";
@@ -1824,21 +1824,11 @@ export class CodexAcpClient {
             "appServer",
             "unknown",
         ];
-        const requestedCwd = request.cwd?.trim() ?? null;
-        const absoluteCwds = requestedCwd && isAbsolutePathLike(requestedCwd) ? canonicalCwds(requestedCwd) : null;
-        const filterByCwd = (thread: Thread): boolean => {
-            if (!requestedCwd) return true;
-            if (absoluteCwds) {
-                return absoluteCwds.some(cwd => arePathsEqual(thread.cwd, cwd));
-            }
-            return arePathBasenamesEqual(thread.cwd, requestedCwd);
-        };
-
         const preferredProvider = this.getModelProvider();
         const modelProviders = preferredProvider ? [preferredProvider] : [];
         // The state DB answers in milliseconds. Without the flag, Codex scans and repairs every rollout file on
         // each call, which took about 4 s per page.
-        const listResponse = await this.codexClient.threadList({
+        const {data, nextCursor} = await this.codexClient.threadList({
             cursor: request.cursor ?? null,
             sortKey: "recency_at",
             modelProviders: modelProviders,
@@ -1846,28 +1836,25 @@ export class CodexAcpClient {
             useStateDbOnly: true,
         });
 
-        const mapThreadToSession = (thread: Thread) => ({
-            sessionId: thread.id,
-            cwd: thread.cwd,
-            title: listedSessionTitle(thread),
-            updatedAt: new Date(thread.updatedAt * 1000).toISOString(),
-        });
-
-        let sessions = listResponse.data.map(mapThreadToSession);
-        if (requestedCwd) {
-            const filtered = listResponse.data
-                .filter(filterByCwd)
-                .map(mapThreadToSession);
-            if (filtered.length > 0 || absoluteCwds) {
-                sessions = filtered;
-            } else {
-                logger.log("Ignoring non-absolute cwd filter for session/list", {cwd: requestedCwd});
-            }
+        const cwd = request.cwd?.trim();
+        let threads = data;
+        if (cwd && isAbsoluteProtocolPath(cwd)) {
+            const paths = canonicalCwds(cwd);
+            threads = data.filter(thread => paths.some(path => arePathsEqual(thread.cwd, path)));
+        } else if (cwd) {
+            const matches = data.filter(thread => arePathBasenamesEqual(thread.cwd, cwd));
+            if (matches.length > 0) threads = matches;
+            else logger.log("Ignoring non-absolute cwd filter for session/list", {cwd});
         }
 
         return {
-            sessions,
-            nextCursor: listResponse.nextCursor ?? null,
+            sessions: threads.map(thread => ({
+                sessionId: thread.id,
+                cwd: thread.cwd,
+                title: listedSessionTitle(thread),
+                updatedAt: new Date(thread.updatedAt * 1000).toISOString(),
+            })),
+            nextCursor,
         };
     }
 

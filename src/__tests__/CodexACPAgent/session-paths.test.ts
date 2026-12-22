@@ -1,7 +1,28 @@
-import {describe, expect, it, vi} from "vitest";
-import {connectSession, cwd, sessionId} from "./v2-prompt-harness";
+import {mkdir, mkdtemp, realpath, rm, symlink, unlink} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {describe, expect, it, onTestFinished, vi} from "vitest";
+import {connectSession, createThread, cwd, sessionId} from "./v2-prompt-harness";
 
 describe.each([1, 2] as const)("ACP v%s session paths", version => {
+    it("lists sessions stored under the real path of a symlinked workspace", async () => {
+        const root = await realpath(await mkdtemp(join(tmpdir(), "codex-acp-list-")));
+        onTestFinished(() => rm(root, {recursive: true, force: true}));
+        const workspace = join(root, "workspace");
+        const alias = join(root, "alias");
+        await mkdir(workspace);
+        await symlink(workspace, alias, "junction");
+
+        const h = await connectSession(version, {openSession: false});
+        onTestFinished(() => h.connection.close());
+        h.setCodexResponse("thread/list", async () => ({
+            data: [{...createThread(), cwd: workspace}], nextCursor: null,
+        }));
+        expect((await h.request("session/list", {cwd: alias})).sessions).toMatchObject([{sessionId, cwd: workspace}]);
+        await unlink(alias);
+        expect((await h.request("session/list", {cwd: alias})).sessions).toEqual([]);
+    });
+
     it.each(["session/options", "session/new", "session/resume", "session/fork", "session/list", ...(version === 1 ? ["session/load"] : [])])(
         "rejects a relative cwd before dispatching %s", async method => {
             const h = await connectSession(version);
