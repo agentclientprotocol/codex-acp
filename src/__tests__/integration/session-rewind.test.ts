@@ -116,6 +116,11 @@ describeIntegration("integration: _session/rewind", () => {
         await start();
         const [, beforeThird] = await markedTurns();
 
+        // Title generation from the first prompt can still be in flight after these turns.
+        await expect.poll(() => agent.readSessionUpdates(sessionId).some(update =>
+            update.sessionUpdate === "session_info_update" && Boolean(update.title),
+        ), {timeout: 10_000}).toBe(true);
+
         const updatesBefore = agent.readSessionUpdates(sessionId).length;
         await expect(rewind(beforeThird!)).resolves.toEqual({rewound: true});
 
