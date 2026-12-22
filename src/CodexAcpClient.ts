@@ -54,7 +54,6 @@ import type {
     SandboxWorkspaceWrite,
     Thread,
     ThreadGoal,
-    ThreadSourceKind,
     ThreadItem,
     ThreadItemEntry,
     ThreadItemsListResponse,
@@ -71,7 +70,7 @@ import {
 } from "./AuthStatusMeta";
 import {createCodexCollaborationMode} from "./CollaborationModeConfig";
 import type {ModeKind} from "./app-server/ModeKind";
-import {arePathBasenamesEqual, arePathsEqual, isAbsolutePathLike, isAbsoluteProtocolPath} from "./PathUtils";
+import {arePathsEqual, isAbsoluteProtocolPath} from "./PathUtils";
 import {CodexSubagentSubscriptions} from "./subagents/CodexSubagentSubscriptions";
 import type {SubagentProtocol} from "./subagents/AcpSubagents";
 import {forkSession as runForkSession, type SessionForkDependencies} from "./SessionFork";
@@ -81,6 +80,7 @@ import {
 import {StoredSessionSettings} from "./StoredSessionSettings";
 import {onlySkillsInRoots, selectedCapabilityRoots, skillRootDirectory, skillRootsOf, ThreadSkillRoots} from "./SkillRoots";
 import {isArchivedRolloutPath} from "./SessionIndexMutations";
+import {canonicalCwds} from "./SessionIndexWorktrees";
 import {runAccountLogin} from "./CodexAccountLogin";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
 import {isKeyedPromptId} from "./AcpV2Prompt";
@@ -1816,56 +1816,28 @@ export class CodexAcpClient {
     }
 
     async listSessions(request: acp.ListSessionsRequest): Promise<acp.ListSessionsResponse> {
-        // `codex exec` and `codex review` runs are not chats, so the list leaves them out, as the Codex TUI does.
-        const sourceKinds: ThreadSourceKind[] = [
-            "cli",
-            "vscode",
-            "appServer",
-            "unknown",
-        ];
-        const requestedCwd = request.cwd?.trim() ?? null;
-        const filterByCwd = (thread: Thread): boolean => {
-            if (!requestedCwd) return true;
-            if (isAbsolutePathLike(requestedCwd)) {
-                return arePathsEqual(thread.cwd, requestedCwd);
-            }
-            return arePathBasenamesEqual(thread.cwd, requestedCwd);
-        };
-
         const preferredProvider = this.getModelProvider();
-        const modelProviders = preferredProvider ? [preferredProvider] : [];
-        // The state DB answers in milliseconds. Without the flag, Codex scans and repairs every rollout file on
-        // each call, which took about 4 s per page.
-        const listResponse = await this.codexClient.threadList({
+        const {data, nextCursor} = await this.codexClient.threadList({
             cursor: request.cursor ?? null,
             sortKey: "recency_at",
-            modelProviders: modelProviders,
-            sourceKinds: sourceKinds,
+            modelProviders: preferredProvider ? [preferredProvider] : [],
+            // Exclude non-interactive runs such as `codex exec` and `codex review`.
+            sourceKinds: ["cli", "vscode", "appServer", "unknown"],
+            // Scanning and repairing every rollout file took about 4 s per page.
             useStateDbOnly: true,
         });
 
-        const mapThreadToSession = (thread: Thread) => ({
-            sessionId: thread.id,
-            cwd: thread.cwd,
-            title: listedSessionTitle(thread),
-            updatedAt: new Date(thread.updatedAt * 1000).toISOString(),
-        });
-
-        let sessions = listResponse.data.map(mapThreadToSession);
-        if (requestedCwd) {
-            const filtered = listResponse.data
-                .filter(filterByCwd)
-                .map(mapThreadToSession);
-            if (filtered.length > 0 || isAbsolutePathLike(requestedCwd)) {
-                sessions = filtered;
-            } else {
-                logger.log("Ignoring non-absolute cwd filter for session/list", {cwd: requestedCwd});
-            }
-        }
+        const cwds = request.cwd ? canonicalCwds(request.cwd) : null;
+        const threads = cwds ? data.filter(thread => cwds.some(cwd => arePathsEqual(thread.cwd, cwd))) : data;
 
         return {
-            sessions,
-            nextCursor: listResponse.nextCursor ?? null,
+            sessions: threads.map(thread => ({
+                sessionId: thread.id,
+                cwd: thread.cwd,
+                title: listedSessionTitle(thread),
+                updatedAt: new Date(thread.updatedAt * 1000).toISOString(),
+            })),
+            nextCursor,
         };
     }
 
