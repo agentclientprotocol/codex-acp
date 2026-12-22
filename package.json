@@ -3,7 +3,7 @@
   "publishConfig": {
     "access": "public"
   },
-  "version": "2.16.2",
+  "version": "2.17.0",
   "description": "",
   "main": "dist/index.js",
   "bin": {
