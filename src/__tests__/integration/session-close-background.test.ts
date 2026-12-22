@@ -7,10 +7,11 @@ import path from "node:path";
 import {Readable, Writable} from "node:stream";
 import {expect, it, vi} from "vitest";
 import {AgentMode} from "../../AgentMode";
+import {ASYNC_TASK_STOP_METHOD} from "../../async-tasks/AsyncTaskExtension";
 import {removeDirectoryWithRetry, writeCodexHomeConfig} from "../acp-test-utils";
 import {
     connectAndLogin, describeIntegration, expectNoUnscriptedModelRequests, INTEGRATION_MODEL_ID,
-    openSession, processStatus, sendPrompt, spawnAgent, stopAll,
+    openSession, processStatus, runningPid, sendPrompt, spawnAgent, stopAll,
 } from "./integration-fixture";
 import {execCommandResponse, startMockResponsesServer, textResponse} from "./mock-responses-server";
 
@@ -21,23 +22,17 @@ function sleepCommand(name: string, yieldTimeMs: number) {
 // Cancelling before Codex reports the launch can stop the command during startup.
 const foregroundStarted = expect.objectContaining({toolCallId: "foreground", status: "in_progress"});
 
-async function runningPid(cwd: string, name: string) {
-    return vi.waitFor(() => {
-        const pid = Number(fs.readFileSync(path.join(cwd, `${name}.pid`), "utf8"));
-        expect(pid).toBeGreaterThan(0);
-        expect(processStatus(pid).running).toBe(true);
-        return pid;
-    }, {timeout: 10_000});
-}
-
 describeIntegration("integration: session cancellation and close", () => {
-    it("stops the foreground command on cancel and the background process on close without AIR async tasks", async () => {
+    it.each([
+        {method: acp.methods.agent.session.close},
+        {method: ASYNC_TASK_STOP_METHOD, meta: {jetbrains: {air: {version: 1, capabilities: ["asyncTasks"]}}}},
+    ])("stops the foreground command on cancel and the background command on $method", async ({method, meta}) => {
         const mock = await startMockResponsesServer();
         let agent: Awaited<ReturnType<typeof spawnAgent>> | undefined;
         const pids: number[] = [];
         try {
             agent = await spawnAgent(AgentMode.AgentFullAccess);
-            await connectAndLogin(agent, mock.baseUrl);
+            await connectAndLogin(agent, mock.baseUrl, meta);
             const sessionId = await openSession(agent);
             mock.enqueue(sleepCommand("background", 1_000), textResponse("Background process started"));
             const response = await sendPrompt(agent, sessionId, "Start the background test process");
@@ -55,7 +50,12 @@ describeIntegration("integration: session cancellation and close", () => {
             expect(processStatus(foreground).running).toBe(false);
             expect(processStatus(pid).running).toBe(true);
 
-            await agent.connection.request(acp.methods.agent.session.close, {sessionId});
+            if (method === ASYNC_TASK_STOP_METHOD) {
+                const stop = await agent.connection.request(method, {sessionId, asyncTaskId: "background"});
+                expect(stop).toEqual({stopped: true});
+            } else {
+                await agent.connection.request(method, {sessionId});
+            }
 
             expect(processStatus(pid).running).toBe(false);
             expectNoUnscriptedModelRequests(mock);
