@@ -1323,7 +1323,7 @@ export class CodexAcpClient {
             const start = Symbol("goalStart");
             session.pendingGoalStart = start;
             try {
-                await this.codexClient.threadSettingsUpdate({threadId, ...mode.permissionSettings});
+                await this.setPermissionMode(threadId, mode);
                 if (options.signal?.aborted || session.pendingGoalStart !== start) return null;
             } finally {
                 if (session.pendingGoalStart === start) delete session.pendingGoalStart;
@@ -1708,6 +1708,10 @@ export class CodexAcpClient {
             }
         }
         return null;
+    }
+
+    async setPermissionMode(sessionId: string, mode: AgentMode): Promise<void> {
+        await this.codexClient.threadSettingsUpdate({threadId: sessionId, ...mode.permissionSettings});
     }
 
     async setCollaborationMode(sessionId: string, mode: ModeKind, currentModelId: string): Promise<void> {

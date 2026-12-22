@@ -88,6 +88,8 @@ Until a mode is explicitly selected, prompts and goals send no `sandboxPolicy`, 
 
 After a mode is selected, ordinary prompts and goals use the same permission settings.
 
+Selecting a mode also sends these settings with `thread/settings/update`, and Codex saves them with the thread. A session that closes or restarts before its next prompt therefore reopens in the selected mode. The update does not affect a turn that is already running. If Codex rejects it, the request fails and the session keeps its previous mode. A mode requested during session setup stays selected instead, and the next turn sends it again. While the thread is not loaded, for example after the app-server crashed, the adapter only applies the mode to the next turn.
+
 - `workspace-write` and `agent` send a `workspaceWrite` sandbox policy. Since it replaces the configured details, the adapter copies `writable_roots`, `network_access`, `exclude_slash_tmp` and `exclude_tmpdir_env_var` from `[sandbox_workspace_write]` in the Codex configuration and `CODEX_CONFIG`.
 - `read-only` and `agent-full-access` send their fixed sandbox policy.
 - A custom profile sends its ID as `permissions` without a `sandboxPolicy`. Custom modes take `approval_policy` and `approvals_reviewer` from the workspace configuration. Absent or null values default to `on-request` and `user`. The previous turn's approval overrides do not change these defaults.

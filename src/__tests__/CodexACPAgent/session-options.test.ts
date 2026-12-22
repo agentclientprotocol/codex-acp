@@ -96,6 +96,7 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
             await h.promptRunFinished();
         }
         await selectMode(mode);
+        h.backend.mockClear();
         const goal = createThreadGoal();
         h.setCodexResponse("thread/goal/set", async () => {
             setImmediate(() => {
@@ -593,6 +594,16 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
             expect.objectContaining({[idKey]: "reasoning_effort", currentValue: "medium"}),
             expect.objectContaining({[idKey]: "collaboration_mode", currentValue: "default"}),
         ]));
+    });
+
+    it("keeps an initial mode that Codex could not save, and sends it with the next turn", async () => {
+        await connect();
+        const refused = vi.fn(async () => { throw new Error("Settings refused by Codex"); });
+        h.setCodexResponse("thread/settings/update", refused);
+        const response = await h.request("session/new", {cwd, mcpServers: [], configOptions: [idValue("mode", "read-only")]});
+        expect(refused).toHaveBeenCalledOnce();
+        expect(response.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: "read-only"}));
+        expect(await prompt(sessionId)).toMatchObject({sandboxPolicy: {type: "readOnly"}, approvalPolicy: "on-request"});
     });
 
     it("rejects malformed and duplicate values before creating a thread", async () => {

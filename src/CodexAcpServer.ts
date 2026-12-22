@@ -3691,7 +3691,7 @@ export class CodexAcpServer {
             const option = options.find(option => option.id === entry.configId);
             if (!option || typeof option.currentValue !== typeof entry.value) continue;
             try {
-                await this.changeConfigOption(state, entry);
+                await this.changeConfigOption(state, entry, true);
             } catch (error) {
                 if (isAppServerUnavailableError(error)) {
                     settleTrackerReady?.(null);
@@ -3711,11 +3711,38 @@ export class CodexAcpServer {
         }
     }
 
-    private changeConfigOption(sessionState: SessionState, params: acp.InitialSessionConfigOption): void | Promise<void> {
+    private changeConfigOption(sessionState: SessionState, params: acp.InitialSessionConfigOption, initial = false): void | Promise<void> {
         if (params.configId === COLLABORATION_MODE_CONFIG_ID) {
             return this.applyCollaborationModeChange(sessionState, this.stringConfigValue(params));
         }
+        if (params.configId === MODE_CONFIG_ID) {
+            return this.applySessionModeChange(sessionState, params, initial);
+        }
         this.changeLocalConfigOption(sessionState, params);
+    }
+
+    /** Saves the mode with the Codex thread, so that reopening the session before its next prompt keeps it. */
+    private async applySessionModeChange(sessionState: SessionState, params: acp.InitialSessionConfigOption, initial: boolean): Promise<void> {
+        const {agentMode: previousMode, restoredPermissions} = sessionState;
+        // A prompt can start before Codex answers, and must already use the new mode.
+        this.changeLocalConfigOption(sessionState, params);
+        const mode = sessionState.agentMode;
+        // A thread that is not loaded gets the mode with its next turn.
+        if (this.recovery !== null && !this.recovery.sessionIsLive(sessionState)) return;
+        try {
+            await this.runWithProcessCheck(() => this.codexAcpClient.setPermissionMode(sessionState.sessionId, mode));
+        } catch (error) {
+            if (initial && !isAppServerUnavailableError(error)) {
+                // Setup does not report the failure, so keep the requested mode: the next turn sends it again.
+                logger.log("Failed to save the initial mode", {mode: mode.id, error: String(error)});
+                return;
+            }
+            if (sessionState.agentMode === mode) {
+                sessionState.agentMode = previousMode;
+                if (restoredPermissions) sessionState.restoredPermissions = restoredPermissions;
+            }
+            throw error;
+        }
     }
 
     private changeLocalConfigOption(state: SessionOptionState, params: acp.InitialSessionConfigOption, preferredEffort?: string): void {

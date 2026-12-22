@@ -73,16 +73,19 @@ describe.each([1, 2] as const)("ACP v%s config notifications", version => {
         {configId: "missing", value: "anything", nativeFailure: false, code: -32602},
         {configId: "mode", value: "missing", nativeFailure: false, code: -32602},
         {configId: "collaboration_mode", value: "plan", nativeFailure: true, code: -32603},
+        {configId: "mode", value: "read-only", nativeFailure: true, code: -32603},
     ])("does not publish a rejected $configId change (native failure: $nativeFailure)", async ({configId, value, nativeFailure, code}) => {
         const h = await connect(version);
         try {
             if (nativeFailure) h.setCodexResponse("thread/settings/update", async () => { throw new Error("Settings failed"); });
+            const {agentMode} = h.agent.getSessionState(sessionId);
             const start = h.wireMessages.length;
             await expect(h.request("session/set_config_option", {sessionId, configId, value,
                 ...(version === 2 ? {type: "id"} : {}),
             })).rejects.toMatchObject({code});
             expect(configUpdates(h.wireMessages.slice(start))).toEqual([]);
             expect(h.agent.getSessionState(sessionId).collaborationMode).toBe("default");
+            expect(h.agent.getSessionState(sessionId).agentMode).toBe(agentMode);
         } finally { h.connection.close(); }
     });
 
