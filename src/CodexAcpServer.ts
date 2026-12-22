@@ -10,7 +10,7 @@ import {PermissionLifecycleContext} from "./permissions/lifecycle";
 import {CodexElicitationHandler} from "./CodexElicitationHandler";
 import {renderAgentMessageText} from "./agent-message-text/AgentMessageText";
 import {type CodexAuthRequest, getCodexAuthMethods, getCodexAuthMethodsV2, isCodexAuthRequest} from "./CodexAuthMethod";
-import {clientSupportsUrlElicitation} from "./ElicitationCapabilities";
+import {clientSupportsFormElicitation, clientSupportsUrlElicitation} from "./ElicitationCapabilities";
 import type {ProviderStartupConfig} from "./CodexConfigOverride";
 import {isDeepStrictEqual} from "node:util";
 import {createMcpServerSignIn} from "./mcp/McpServerSignIn";
@@ -1883,6 +1883,7 @@ export class CodexAcpServer {
                 // Codex-started turns carry no `userMessage` item; `handleSessionScopedNotification`
                 // already drops that item type, so nothing is synthesized here.
                 await baselineEventHandler.handleSessionScopedNotification(event);
+                this.handleAsyncQuestion(sessionState, event);
                 await this.trackCodexTurnCompletion(sessionState, event, baselineEventHandler);
             },
             this.routeChildApprovals(DENY_ALL_APPROVALS),
@@ -6155,7 +6156,7 @@ export class CodexAcpServer {
                     await observeInteraction(event);
                     if (!promptNotificationsActive) {
                         await promptEventHandler.handleSessionScopedNotification(event);
-                        this.asyncQuestionsFor(sessionState).handleNotification(event);
+                        this.handleAsyncQuestion(sessionState, event);
                         await this.trackCodexTurnCompletion(sessionState, event, promptEventHandler);
                         return;
                     }
@@ -6164,7 +6165,7 @@ export class CodexAcpServer {
                         && event.params.turn.id === sessionState.currentTurnId;
                     await promptEventHandler.handleNotification(event);
                     // After the question text is shown.
-                    this.asyncQuestionsFor(sessionState).handleNotification(event);
+                    this.handleAsyncQuestion(sessionState, event);
                     if (completesActiveTurn) {
                         // The prompt may remain open for plan approval after its turn has ended. Switch at
                         // the causal boundary so a queued late error cannot enter the completed turn's buffer.
@@ -6600,9 +6601,15 @@ export class CodexAcpServer {
         throw this.recovery.errorForGeneration(generation);
     }
 
-    /** The async questions of a session, created on first use. */
-    private asyncQuestionsFor(sessionState: SessionState): AsyncQuestionElicitations {
-        const sessionId = sessionState.sessionId;
+    /** Opens the form after the question text has been published. */
+    private handleAsyncQuestion(sessionState: SessionState, event: ServerNotification): void {
+        if (event.method !== "item/completed" || event.params.threadId !== sessionState.sessionId) return;
+        const {item, turnId, threadId: sessionId} = event.params;
+        if (item.type !== "agentMessage" || item.delivery !== "async" || !item.questions?.length
+            || !clientSupportsFormElicitation(this.clientCapabilities)) return;
+
+        // A client that resumes mid-turn can receive the question without seeing turn/started.
+        sessionState.currentTurnId ??= turnId;
         let questions = this.asyncQuestions.get(sessionId);
         if (questions === undefined) {
             questions = new AsyncQuestionElicitations(sessionId, this.clientCapabilities, new AsyncQuestionClient(
@@ -6610,7 +6617,7 @@ export class CodexAcpServer {
             ));
             this.asyncQuestions.set(sessionId, questions);
         }
-        return questions;
+        questions.ask(item);
     }
 
     /**
