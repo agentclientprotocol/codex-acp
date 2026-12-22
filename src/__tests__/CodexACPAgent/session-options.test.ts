@@ -1,9 +1,9 @@
-import {mkdtemp, rm, writeFile} from "node:fs/promises";
+import {mkdtemp, rm, symlink, unlink, writeFile} from "node:fs/promises";
 import {homedir, tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {afterEach, describe, expect, it, onTestFinished, vi} from "vitest";
 import {OPENAI_PROVIDER_ID} from "../../CodexAcpClient";
-import {createTestModel, deferred} from "../acp-test-utils";
+import {createSymlinkedMacWorkspace, createTestModel, deferred} from "../acp-test-utils";
 import {codexResponse, connectSession, createThread, createThreadGoal, createTurn, cwd, sessionId, turnCompleted, turnStarted, userMessageItem, type PromptSession} from "./v2-prompt-harness";
 
 vi.mock("../../ModelCatalog", async (importOriginal) => ({
@@ -77,6 +77,20 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         return h.turnStartParams.at(-1)!;
     }
 
+    async function runGoal(command: string, previousPrompts = 0) {
+        const goal = createThreadGoal();
+        h.setCodexResponse("thread/goal/set", async () => {
+            setImmediate(() => {
+                h.emit({method: "thread/goal/updated", params: {threadId: sessionId, turnId: null, goal}});
+                h.emit(turnStarted("goal-turn"));
+                h.emit(turnCompleted("goal-turn"));
+            });
+            return {goal};
+        });
+        await h.sendPrompt([{type: "text", text: `/goal ${command}`}]);
+        await h.promptRunFinished(previousPrompts);
+    }
+
     function expectInheritedPermissions(turn: Record<string, unknown>) {
         for (const key of ["sandboxPolicy", "permissions", "approvalsReviewer", "approvalPolicy"]) {
             expect(turn).not.toHaveProperty(key);
@@ -108,17 +122,7 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         const settings = {threadId: sessionId, approvalPolicy, approvalsReviewer: "user", sandboxPolicy};
         expect(h.backend).toHaveBeenCalledWith("thread/settings/update", settings);
         h.backend.mockClear();
-        const goal = createThreadGoal();
-        h.setCodexResponse("thread/goal/set", async () => {
-            setImmediate(() => {
-                h.emit({method: "thread/goal/updated", params: {threadId: sessionId, turnId: null, goal}});
-                h.emit(turnStarted("goal-turn"));
-                h.emit(turnCompleted("goal-turn"));
-            });
-            return {goal};
-        });
-        await h.sendPrompt([{type: "text", text: `/goal ${command}`}]);
-        await h.promptRunFinished(command === "resume" ? 1 : 0);
+        await runGoal(command, command === "resume" ? 1 : 0);
         expect(h.backend.mock.calls.filter(([method]: [string]) =>
             method === "thread/settings/update" || method === "thread/goal/set",
         )).toEqual([
@@ -261,6 +265,40 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         const child = await h.request("session/fork", {cwd, sessionId, mcpServers: []});
         expect(child.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: "read-only"}));
         expect(await prompt(child.sessionId)).toMatchObject({approvalPolicy: "on-request", sandboxPolicy: {type: "readOnly"}});
+    });
+
+    it("keeps macOS goals and prompts in the workspace opened through a symlink", async () => {
+        const {alias, project} = createSymlinkedMacWorkspace();
+        const {start} = await connect();
+        h.setCodexResponse("config/read", async () => ({config: {projects: {[alias]: {trust_level: "untrusted"}}}}));
+        await h.request("session/new", {cwd: alias, mcpServers: []});
+        const [request] = start.mock.calls[0]!;
+        expect(request).toMatchObject({cwd: alias, runtimeWorkspaceRoots: [project]});
+        expect(request.config).not.toHaveProperty("projects");
+
+        await unlink(alias);
+        await runGoal("Ship it");
+        expect(h.backend).toHaveBeenCalledWith("thread/settings/update", {threadId: sessionId, cwd: project});
+        const turn = await prompt(sessionId);
+        expect(turn["environments"]).toEqual([{environmentId: "local", cwd: project, runtimeWorkspaceRoots: [project]}]);
+        expectInheritedPermissions(turn);
+    });
+
+    it("loads named profiles through the original macOS project path until its target changes", async () => {
+        const {alias, project} = createSymlinkedMacWorkspace();
+        await connect();
+        h.setCodexResponse("permissionProfile/list", async () => ({data: [{id: "review", allowed: true}], nextCursor: null}));
+        await h.request("session/new", {cwd: alias, mcpServers: []});
+        await selectMode("permission-profile:review");
+        const profile = {cwd: alias, permissions: "review"};
+        expect(h.backend).toHaveBeenCalledWith("thread/settings/update", expect.objectContaining(profile));
+        expect(await prompt(sessionId)).toMatchObject({...profile, environments: [{cwd: project}]});
+        await h.promptRunFinished();
+
+        await unlink(alias);
+        await symlink(resolve(project, ".."), alias, "junction");
+        await expect(prompt(sessionId)).rejects.toMatchObject({code: -32600});
+        expect(h.turnStartParams).toHaveLength(1);
     });
 
     it("honors workspace settings from config and CODEX_CONFIG when switching from read-only", async () => {

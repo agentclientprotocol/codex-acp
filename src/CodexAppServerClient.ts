@@ -98,6 +98,7 @@ import type {
     ToolRequestUserInputParams,
     ToolRequestUserInputResponse,
     TurnCompletedNotification,
+    TurnEnvironmentParams,
     TurnInterruptParams,
     TurnInterruptResponse,
     TurnStartParams,
@@ -1511,9 +1512,11 @@ export type ExperimentalThreadStartParams = ThreadStartParams & ExperimentalPerm
     selectedCapabilityRoots?: SelectedCapabilityRoot[] | null;
 };
 export type ExperimentalThreadResumeParams = ThreadResumeParams & ExperimentalPermissionParams;
-export type ExperimentalTurnStartParams = TurnStartParams & ExperimentalPermissionParams;
+export type ExperimentalTurnStartParams = TurnStartParams & ExperimentalPermissionParams & {
+    environments?: TurnEnvironmentParams[];
+};
 export type ExperimentalThreadSettingsUpdateParams = Pick<ExperimentalTurnStartParams,
-    "threadId" | "approvalPolicy" | "approvalsReviewer" | "sandboxPolicy" | "permissions"
+    "threadId" | "cwd" | "approvalPolicy" | "approvalsReviewer" | "sandboxPolicy" | "permissions"
 > & {collaborationMode?: ThreadSettings["collaborationMode"] | null};
 
 // `thread/sample` is an experimental app-server method missing from the stable generated schema.

@@ -1,10 +1,11 @@
+import {unlink} from "node:fs/promises";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {describe, expect, it, vi} from "vitest";
 import {ConnectionError, ConnectionErrors, ResponseError} from "vscode-jsonrpc/node";
 import {createRecoveryFixture, defaultAnswer, initialize, MODEL, type RecoveryFixture, requestsOf} from "./recovery-fixture";
 import {AppServerRecovery} from "../../app-server-recovery/AppServerRecovery";
 import type {CodexAcpClient} from "../../CodexAcpClient";
-import {stubGatewayModelListing} from "../acp-test-utils";
+import {createSymlinkedMacWorkspace, stubGatewayModelListing} from "../acp-test-utils";
 
 const resumed = (id: string) => ({
     thread: {id, turns: [], historyMode: "paginated", status: {type: "idle"}, preview: "", ephemeral: false, modelProvider: "openai",
@@ -520,6 +521,20 @@ describe("app-server recovery", () => {
 
         await expect(list).rejects.toMatchObject({code: 1001});
         await vi.waitFor(() => expect(restarted.rpc.disposed).toBe(true));
+    });
+
+    it("does not recover a session from a changed macOS workspace link", async () => {
+        const {alias} = createSymlinkedMacWorkspace();
+        const fixture = createRecoveryFixture();
+        await initialize(fixture);
+        const {sessionId} = await fixture.agent.newSession({cwd: alias, mcpServers: []});
+        await fixture.kill();
+        await unlink(alias);
+
+        await expect(fixture.agent.prompt({sessionId, prompt: [{type: "text", text: "hi"}]})).rejects.toMatchObject({
+            code: 1001, message: expect.stringContaining("workspace symlink changed"),
+        });
+        expect(requestsOf(fixture.current(), "thread/resume")).toEqual([]);
     });
 
     it("resumes a session once for concurrent uses after a crash", async () => {

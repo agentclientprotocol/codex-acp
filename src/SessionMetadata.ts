@@ -31,6 +31,7 @@ export type SessionMetadata = SessionOptionMetadata & {
     modelProvider?: string | null,
     threadStatus?: ThreadStatus,
     additionalDirectories: string[],
+    resolvedCwd?: string,
     skippedMcpServers?: string[],
     mcpStartupFailures?: McpStartupFailure[],
     instructions?: SessionInstructions,
