@@ -65,6 +65,31 @@ describeIntegration("integration: session cancellation and close", () => {
         }
     });
 
+    it("releases a stdio MCP server on close and can immediately reopen the session", async () => {
+        const mock = await startMockResponsesServer();
+        let agent: Awaited<ReturnType<typeof spawnAgent>> | undefined;
+        try {
+            agent = await spawnAgent();
+            await connectAndLogin(agent, mock.baseUrl);
+            const cwd = agent.workspaceDir;
+            const {sessionId} = await agent.createSession([{
+                name: "test", command: process.execPath, env: [],
+                args: ["-e", "require('node:fs').writeFileSync(process.argv[1], String(process.pid)); import(process.argv[2])",
+                    path.join(cwd, "mcp.pid"), import.meta.resolve("mcp-hello-world/build/stdio.js")],
+            }]);
+            mock.enqueue(textResponse("OK"));
+            await sendPrompt(agent, sessionId, "Persist this session");
+            const pid = await runningPid(cwd, "mcp");
+            const methods = acp.methods.agent.session;
+            await agent.connection.request(methods.close, {sessionId});
+            expect(processStatus(pid).running).toBe(false);
+            await agent.connection.request(methods.resume, {sessionId, cwd, mcpServers: []});
+            expectNoUnscriptedModelRequests(mock);
+        } finally {
+            await stopAll(agent, mock);
+        }
+    });
+
     it("lists, resumes, and individually stops real ACP v2 background terminals", async () => {
         const mock = await startMockResponsesServer();
         const temp = path.join(process.cwd(), "tmp");

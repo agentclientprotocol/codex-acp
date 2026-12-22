@@ -1404,10 +1404,6 @@ export class CodexAcpClient {
                 skippedMcpServers,
             });
         }
-        if (serversToConfigure.length === 0) {
-            return {config, skippedMcpServers, ...permissionProfileMetadata};
-        }
-
         const prepared = await Promise.all(serversToConfigure.map(prepareMcpServer));
         const configured = prepared.filter(server => "config" in server);
         const failures = prepared.flatMap(server => "failure" in server ? [server.failure] : []);
@@ -1419,10 +1415,14 @@ export class CodexAcpClient {
                 ...(configured.some(server => server.bridged) && {
                     features: {...(isJsonObject(features) ? features : {}), [STATELESS_MCP_FEATURE]: true},
                 }),
-                ...(configured.length > 0 && {mcp_servers: {
-                    ...(isJsonObject(localServers) ? localServers : {}),
-                    ...Object.fromEntries(configured.map(({name, config}) => [name, config])),
-                }}),
+                ...(configured.length > 0 && {
+                    mcp_servers: {
+                        ...(isJsonObject(localServers) ? localServers : {}),
+                        ...Object.fromEntries(configured.map(({name, config}) => [name, config])),
+                    },
+                    // Stop session-scoped MCP servers as soon as the thread is unsubscribed.
+                    thread_unload_delay_secs: 0,
+                }),
             },
             skippedMcpServers,
             ...(failures.length > 0 && {mcpStartupFailures: failures}),
