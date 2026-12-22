@@ -17,6 +17,7 @@ import {
     stateUpdates,
     sessionId,
     turnCompleted,
+    turnId,
     turnStarted,
     userMessageItem,
 } from './v2-prompt-harness';
@@ -46,9 +47,10 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         vi.clearAllMocks();
     });
 
-    async function connect(onElicitation: Answer, steer: (params: unknown) => Promise<unknown> = async () => ({turnId: "turn-1"})) {
+    async function connect(onElicitation: Answer, {openSession = true, steer = async () => ({turnId})} = {}) {
         const capabilities = {elicitation: {form: {}}};
         const client = await connectSession(protocolVersion, {
+            openSession,
             clientCapabilities: capabilities,
             v1ClientCapabilities: {...capabilities, session: {notices: {}}},
             onElicitation,
@@ -57,7 +59,7 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         const steers: unknown[] = [];
         client.setCodexResponse("turn/steer", async params => {
             steers.push({...(params as object), clientUserMessageId: "<id>"});
-            return await steer(params);
+            return await steer();
         });
         return {client, steers};
     }
@@ -124,21 +126,41 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         await finishTurn(client);
     });
 
-    it('sends a form for a new async question after resuming a running turn', async () => {
-        const {client} = await connect(async () => ({action: "decline"}));
-        await askDuringTurn(client);
-        await vi.waitFor(() => expect(elicitationRequests(client)).toHaveLength(1));
-
+    async function resumeRunningTurn(client: PromptSession) {
         client.setCodexResponse("thread/resume", async () => ({
             ...(codexResponse("thread/resume") as Record<string, unknown>),
             thread: {...createThread(), status: {type: "active", activeFlags: []}},
         }));
         await client.request("session/resume", {sessionId, cwd});
-        client.emit(itemCompleted({...questionItem, id: "question-after-resume"}));
-        await client.waitForNotifications();
+    }
 
-        await vi.waitFor(() => expect(elicitationRequests(client)).toHaveLength(2));
-        expect(elicitationRequests(client)[1]).toEqual(elicitationRequests(client)[0]);
+    it('sends a form for a new async question after resuming a running turn', async () => {
+        const {client, steers} = await connect(async () => ({action: "decline"}));
+        await askDuringTurn(client);
+        await vi.waitFor(() => expect(steers).toHaveLength(1));
+
+        await resumeRunningTurn(client);
+        client.emit(itemCompleted({...questionItem, id: "question-after-resume"}));
+
+        await vi.waitFor(() => expect(steers).toHaveLength(2));
+        expect(elicitationRequests(client)).toHaveLength(2);
+        expect(steers[1]).toMatchObject({input: [{text: expect.stringContaining("question-after-resume")}]});
+        client.emit(turnCompleted());
+        await client.waitForNotifications();
+    });
+
+    it.each([
+        {action: "accept", content: {question_0: "Staging"}},
+        {action: "decline"},
+        {action: "cancel"},
+    ] as const)('steers the $action reply after resuming without turn/started', async response => {
+        const {client, steers} = await connect(async () => response, {openSession: false});
+        await resumeRunningTurn(client);
+        client.emit(itemCompleted(questionItem));
+
+        await vi.waitFor(() => expect(steers).toHaveLength(1));
+        expect(steers[0]).toMatchObject({threadId: sessionId, expectedTurnId: turnId});
+        expect(client.turnStartParams).toHaveLength(0);
         client.emit(turnCompleted());
         await client.waitForNotifications();
     });
@@ -254,7 +276,7 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
     it('reports an answer that Codex rejects while its turn still runs', async () => {
         const {client, steers} = await connect(
             async () => ({action: "accept", content: {question_1: "Rejected"}}),
-            async () => { throw new Error("Invalid answer"); },
+            {steer: async () => { throw new Error("Invalid answer"); }},
         );
         await askDuringTurn(client);
         await vi.waitFor(() => expect(notices(client)).toHaveLength(1));
