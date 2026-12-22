@@ -107,7 +107,7 @@ describeIntegration("integration: MCP-over-ACP", () => {
         const overrides = {mcp_servers: {legacy_stdio: {
             command: process.execPath, args: [fileURLToPath(import.meta.resolve("mcp-hello-world/build/stdio.js"))],
         }}};
-        const codex = startCodexConnection(undefined, {...process.env, CODEX_HOME: cwd});
+        const codex = startCodexConnection(process.env["CODEX_PATH"], {...process.env, CODEX_HOME: cwd});
         const exited = once(codex.process, "exit");
         const appServer = new CodexAppServerClient(codex.connection);
         const incoming = new TransformStream<Uint8Array, Uint8Array>();

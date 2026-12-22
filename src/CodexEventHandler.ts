@@ -48,6 +48,7 @@ import {PLAIN_TOOL_CALL_ITEM_TYPES} from "./CodexSessionToolCalls";
 import {ImageGenerationReporter} from "./tool-calls/reporters/ImageGenerationReporter";
 import {ImageViewReporter} from "./tool-calls/reporters/ImageViewReporter";
 import {McpToolReporter} from "./tool-calls/reporters/McpToolReporter";
+import {SleepReporter} from "./tool-calls/reporters/SleepReporter";
 import {WebSearchReporter} from "./tool-calls/reporters/WebSearchReporter";
 import {CodexPlanStream, structuredPlanUpdate} from "./CodexPlanStream";
 import {isWorkspaceRoutingUnavailableMessage} from "./CodexThreadErrors";
@@ -1035,6 +1036,8 @@ export class CodexEventHandler {
                 return this.renderer.render(DynamicToolReporter.started(event.item));
             case "webSearch":
                 return this.renderer.render(WebSearchReporter.started(event.item));
+            case "sleep":
+                return this.renderer.render(SleepReporter.started(event.item));
             case "imageView":
                 this.streamsFor(event.threadId).emittedImageViewItems.add(event.item.id);
                 return this.renderer.render(ImageViewReporter.viewed(event.item));
@@ -1055,7 +1058,6 @@ export class CodexEventHandler {
                     : this.renderer.render(CompactionReporter.started(event.item));
             case "subAgentActivity":
                 return this.renderer.render(this.subagents.legacyActivityStarted(event.item));
-            case "sleep":
             case "functionCallOutput":
             case "userMessage":
             case "hookPrompt":
@@ -1099,6 +1101,8 @@ export class CodexEventHandler {
                 return this.createCompletedReasoningEvent(event.item);
             case "webSearch":
                 return this.renderer.render(WebSearchReporter.completed(event.item));
+            case "sleep":
+                return this.renderer.render(SleepReporter.completed(event.item));
             case "collabAgentToolCall":
                 return this.renderer.render(this.subagents.legacyCollaborationCompleted(event.item));
             case "agentMessage":
@@ -1116,7 +1120,6 @@ export class CodexEventHandler {
             case "subAgentActivity":
                 return this.renderer.render(this.subagents.legacyActivityCompleted(event.item));
             //ignored types
-            case "sleep":
             case "functionCallOutput":
             case "userMessage":
             case "hookPrompt":

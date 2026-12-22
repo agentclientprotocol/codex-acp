@@ -69,8 +69,9 @@ Only these differences are allowed:
   The adapter advertises [`auth.status`](auth-status.md) and sends `auth/status_update` alongside the legacy `_auth/status_update`.
   Session `configOptions` list model, reasoning effort, speed (Standard, Fast, Ultrafast), permissions mode, and collaboration mode
   in that order, omitting unavailable options.
+  The adapter advertises [ephemeral sessions](ephemeral-sessions.md) to every client.
+  The first recorded text prompt starts automatic naming in a persistent session. Its text supplies the fallback title if generation or saving fails, and the display title in an ephemeral session.
   [Tool identity in reports and approvals](tool-identity.md) adds command and file-change names and repeats the server, tool, and arguments on correlated MCP approvals.
-  The first recorded text prompt starts automatic naming during the turn. Its text supplies the fallback title if generation or saving fails.
 - The client gets no AIR-only key.
   That is no `_meta.jetbrains.air` key and none of the earlier keys in [Removed keys](#removed-keys).
 - The output of a command arrives once, in the chunks or in `content`, as [Zed conventions](#zed-conventions) describe.
@@ -376,6 +377,7 @@ The other clients get the same fields as before the AIR extensions.
 | Guardian approval review | `toolCallId: guardian_assessment:<reviewId>`, `kind: think`, `title: "Guardian Review"`, `rawInput = {action}`. The verdict goes to `content`. Without `rawInputRendering`, one `Action: ...` text in `content`. | One text in `content` with the status, the action, the risk, the authorization, and the rationale. The start has the whole Codex event in `rawInput`, a later report in `rawOutput`. |
 | MCP elicitation shown as a permission | A standalone tool call with `rawInput = {serverName, description, schema}` or `{serverName, description, url}`. Without `rawInputRendering`, one copy of the question in `content`. | The same, with the question in `content`. |
 | `webSearch` | `kind: search`, a title that names the query or the page, `rawInput = {query, action}`. | A live report has `rawInput = {type, id, query, action}`. |
+| `sleep` | `kind: other`, a title such as `Sleep 60s` or `Sleep 500ms`, and `rawInput = {durationMs}`. A live call goes from `in_progress` to `completed`. Replay sends one completed call. | The same. |
 | `imageGeneration` | `kind: other`, `title: "Image generation"`. The revised prompt and the image go to `content`. A saved image without data goes to `content` as a resource link. | The start has `rawInput = {id}`. The end has `rawOutput = {status, revisedPrompt, result, savedPath}`, and no resource link. |
 | `plan` item (the Markdown plan of plan mode) | With `planContentDelta`, appended text in `plan_update`. | `plan_update` snapshots when the client shows plans. Otherwise the whole plan in one `agent_message_chunk` when the plan item completes. |
 | Turn plan (`turn/plan/updated`) | `plan_update` with an `items` plan when the client shows plans, otherwise standard `plan` with entries. See [Plans](plans.md). | The same. |
@@ -1571,7 +1573,7 @@ The client keeps its own history then.
 
 - ACP v1 only. The agent lists `sessionRewind` in its `initialize` capabilities only for an AIR client that declares it. Every other client, and every ACP v2 client, gets the method not found (`-32601`).
 - `cursorId` is a cursor that the session announced with the `rewind` capability: the cursor before a turn that starts with a visible user message.
-  The agent adds `rewind` to a cursor only for a declared v1 client or a client that declared [`session.rewind`](session-rewind.md#capability), and only when the thread has paginated history and is not ephemeral: Codex cannot revert another thread. Other cursors keep `{ "fork": {} }`, and a request that names one fails with `-32602`.
+  The agent adds `rewind` to a cursor only for a declared v1 client or a client that declared [`session.rewind`](session-rewind.md#capability), and only when the thread has paginated, persistent history. Other cursors keep `{ "fork": {} }`, and a request that names one fails with `-32602`. Ephemeral sessions have no cursors.
   The first turn has no cursor, so a client offers no edit for it.
 - The cut removes the cursor's turn and every later turn. The session no longer announces those cursors, and a request that names one fails with `-32602` as an unknown cursor.
 - A live v1 prompt is not reported to the client that sent it, so its cursor is anchored `after` the last entity that the client holds.

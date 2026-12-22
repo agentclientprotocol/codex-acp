@@ -9,6 +9,14 @@ import type {
 import type {SessionInstructions} from "./ClientSystemPrompt";
 import type {McpStartupFailure} from "./mcp/McpStartupTracker";
 
+export function sessionHistoryMetadata(thread: Thread) {
+    return {
+        ephemeral: thread.ephemeral,
+        rewindable: !thread.ephemeral && thread.historyMode === "paginated",
+        rolloutPath: thread.path,
+    };
+}
+
 export type SessionOptionMetadata = ModeConfig & {
     currentModelId: string,
     models: Model[],
@@ -23,13 +31,14 @@ export type SessionMetadata = SessionOptionMetadata & {
     modelProvider?: string | null,
     threadStatus?: ThreadStatus,
     additionalDirectories: string[],
+    resolvedCwd?: string,
     skippedMcpServers?: string[],
     mcpStartupFailures?: McpStartupFailure[],
     instructions?: SessionInstructions,
     sessionTitle?: string | null,
     /** Codex's display preview for a resumed thread without a saved name. */
     sessionPreviewTitle?: string | null,
-    /** Whether `thread/revert` takes the thread, see `isRewindableThread`. */
+    ephemeral?: boolean,
     rewindable?: boolean,
     rolloutPath?: string | null,
 }

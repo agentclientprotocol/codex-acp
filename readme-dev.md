@@ -1,5 +1,5 @@
 This package uses the bundled `@openai/codex` dependency by default.
-Set `CODEX_PATH` to run a different Codex binary; versions other than the one specified in `package.json` may not be compatible.
+Set `CODEX_PATH` to run a different Codex binary, `minimumCodexVersion` in `package.json` or newer. CI runs the integration tests with the bundled Codex and with that minimum.
 
 ### Runtime environment
 
@@ -9,7 +9,8 @@ Set `CODEX_PATH` to run a different Codex binary; versions other than the one sp
 - `CODEX_CONFIG` - JSON object merged into the Codex session config. The adapter passes `projects` and `hooks` to the app-server at startup so workspace discovery can use the configured trust decisions and AIR can review hooks. Codex reports invalid project trust levels and malformed hooks through `initialize`.
 - `MODEL_PROVIDER` - model provider to pass to Codex for new sessions.
 - `DEFAULT_AUTH_REQUEST` - ACP auth request JSON used when Codex requires authentication.
-- `INITIAL_AGENT_MODE` - initial mode id: `read-only`, `workspace-write`, `agent`, `agent-full-access`, or `permission-profile:<profile-id>`. See [permissions](docs/permissions.md).
+- `CODEX_ACP_EXTERNAL_SANDBOX` - set to exactly `true` to offer [Host sandbox](docs/permissions.md#host-sandbox) when the host already isolates the adapter and its children. The default mode stays the same.
+- `INITIAL_AGENT_MODE` - initial mode id: `read-only`, `workspace-write`, `agent`, `agent-full-access`, `external-sandbox` (when enabled), or `permission-profile:<profile-id>`. See [permissions](docs/permissions.md).
 - `NO_BROWSER` - hide browser-based ChatGPT auth when set.
 - `APP_SERVER_LOGS` - directory for adapter logs.
 - `CODEX_ACP_APP_SERVER_CRASH_LIMIT` - how many crashes of the Codex app-server in the crash window stop its automatic restart (default `5`).

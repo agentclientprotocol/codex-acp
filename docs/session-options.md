@@ -59,7 +59,8 @@ Use each option's `id` in v1 or `configId` in v2 as the entry's `configId`. For 
 When sending `configOptions`, use an array. Omit it or send `[]` to keep the setup defaults. Restore requests apply entries on top of the restored settings, before any v2 history replay. Fork requests apply them to the new fork. The requesting client receives the final values in the setup response without a separate `config_option_update` for these entries.
 
 - The adapter applies entries in order. Selecting a model can change the reasoning efforts and speed settings available to the next entry.
-- An unknown option, a stale value, a supported value type that no longer matches the option, or a value refused by Codex is skipped. Later entries still apply.
+- The adapter skips unknown options, stale values and mismatched value types. Later entries still apply.
+- If Codex refuses a value, the adapter skips it. The exception is an available [permission mode](permissions.md#initial-and-restored-modes), which the adapter keeps for the next turn even if Codex cannot save it.
 - A malformed entry, a duplicate `configId`, or an unsupported v2 value type fails the setup request with `-32602`.
 - If the Codex process exits while applying initial values, setup returns the process error and the adapter releases the incomplete session's local state.
 

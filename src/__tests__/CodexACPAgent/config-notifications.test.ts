@@ -73,6 +73,7 @@ describe.each([1, 2] as const)("ACP v%s config notifications", version => {
         {configId: "missing", value: "anything", nativeFailure: false, code: -32602},
         {configId: "mode", value: "missing", nativeFailure: false, code: -32602},
         {configId: "collaboration_mode", value: "plan", nativeFailure: true, code: -32603},
+        {configId: "mode", value: "read-only", nativeFailure: true, code: -32603},
     ])("does not publish a rejected $configId change (native failure: $nativeFailure)", async ({configId, value, nativeFailure, code}) => {
         const h = await connect(version);
         try {

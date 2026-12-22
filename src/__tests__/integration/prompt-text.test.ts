@@ -56,6 +56,33 @@ describeIntegration("integration: text reply", () => {
         await stopAll(agent, mock);
     });
 
+    it("keeps context across ephemeral prompts and saves only the ordinary session", async () => {
+        const cwd = agent.workspaceDir;
+        const {sessionId: ephemeralId} = await agent.connection.request("session/new", {
+            cwd, mcpServers: [], _meta: {codex: {ephemeral: true}},
+        });
+        mock.enqueue(textResponse("First reply"), textResponse("Second reply"), textResponse("Saved reply"));
+        await sendPrompt(agent, ephemeralId, "Remember the temporary marker");
+        await sendPrompt(agent, ephemeralId, "What was the marker?");
+        expect(mock.requests).toHaveLength(2);
+        expect(JSON.stringify(mock.promptRequests[1])).toContain("Remember the temporary marker");
+        await sendPrompt(agent, sessionId, "Save this conversation");
+        await agent.connection.request("session/close", {sessionId: ephemeralId});
+        await agent.connection.request("session/close", {sessionId});
+
+        agent = await agent.restart();
+        await connectAndLogin(agent, mock.baseUrl);
+        const rollouts = globSync("{sessions,archived_sessions}/**/*.jsonl{,.zst}", {cwd: agent.codexHome});
+        expect(rollouts).toEqual([expect.stringContaining(sessionId)]);
+        const {sessions} = await agent.connection.request("session/list", {cwd});
+        expect(sessions.map(session => session.sessionId)).toEqual([sessionId]);
+        await agent.connection.request("session/resume", {cwd, sessionId, mcpServers: []});
+        for (const method of ["session/resume", "session/load"] as const) {
+            await expect(agent.connection.request(method, {cwd, sessionId: ephemeralId, mcpServers: []}))
+                .rejects.toMatchObject({code: -32002, data: {sessionId: ephemeralId}});
+        }
+    });
+
     it("keeps the selected model and effort after a restart with different workspace defaults", async () => {
         mock.enqueue(textResponse("integ", "ration", "-ok"));
         const response = await sendPrompt(agent, sessionId, "say integration-ok");

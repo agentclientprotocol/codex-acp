@@ -18,6 +18,7 @@ Use [OpenAI Codex](https://github.com/openai/codex) from [Agent Client Protocol]
 - Compact file changes through the negotiated [AIR diff patch extension](docs/air-extensions.md#diff-patch).
 - For AIR, one tool call shape with each fact in one field, as the [tool call contract](docs/air-extensions.md#tool-call-contract) defines. Other clients keep the earlier fields.
 - [Native ACP subagent sessions](docs/subagent-sessions.md) with separate child histories and permissions. ACP v2 selects the standard route without capability negotiation.
+- [Ephemeral sessions](docs/ephemeral-sessions.md) for multi-turn work that stays out of Codex history.
 - [Session cursors](docs/session-cursors.md): `cursor_update` positions and `session/fork` at a cursor.
 - Editing a user message in place with [`session/rewind`](docs/session-rewind.md) in ACP v1 and v2, and with [`_session/rewind`](docs/air-extensions.md#session-rewind) for AIR.
 - Mid-turn input through the [_session/steering extension](docs/steering.md), with an opt-in host-owned fallback when no turn can accept it.
@@ -48,7 +49,7 @@ npm install -g @agentclientprotocol/codex-acp
 codex-acp --version
 ```
 
-The npm package includes a compatible `@openai/codex` dependency. Set `CODEX_PATH` only when you want the adapter to run a different Codex binary:
+The npm package includes a compatible `@openai/codex` dependency. Set `CODEX_PATH` only when you want the adapter to run a different Codex binary. It must be at least the `minimumCodexVersion` in the adapter's [`package.json`](package.json).
 
 ```bash
 CODEX_PATH=/path/to/codex npx -y @agentclientprotocol/codex-acp
@@ -63,6 +64,16 @@ replace queued previews. See
 ```bash
 npx -y @agentclientprotocol/codex-acp@preview
 ```
+
+### Reuse an installed Codex with npm
+
+If you already have a compatible Codex, you can skip the adapter's Codex download. Run this in a dedicated directory:
+
+```bash
+npm install --omit=optional @agentclientprotocol/codex-acp
+```
+
+Run `node_modules/.bin/codex-acp` with `CODEX_PATH` set to the path of your Codex executable. Leave the executable where it is installed, because Codex finds its bundled tools relative to it. To switch back to the adapter's copy, run `npm install --include=optional` there and unset `CODEX_PATH`.
 
 ## Authentication
 

@@ -18,7 +18,7 @@ import {logger} from "./Logger";
 
 const SKILLS_DIRECTORY = path.join(".agents", "skills");
 // Codex's id of the environment of the app-server's own machine.
-const LOCAL_ENVIRONMENT_ID = "local";
+export const LOCAL_ENVIRONMENT_ID = "local";
 
 export function skillRootsOf(directories: string[]): string[] {
     return directories.map(directory => path.join(directory, SKILLS_DIRECTORY));

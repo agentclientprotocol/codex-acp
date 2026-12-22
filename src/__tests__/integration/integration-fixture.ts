@@ -1,12 +1,13 @@
 import fs from "node:fs";
+import path from "node:path";
 import * as acp from "@agentclientprotocol/sdk/unstable";
-import {describe, expect} from "vitest";
+import {describe, expect, vi} from "vitest";
 import {AgentMode} from "../../AgentMode";
 import {ModelId} from "../../ModelId";
 import {legacySetSessionModel} from "../../AcpExtensions";
 import type {ApprovalOptionId} from "../../permissions/option-ids";
 import {createPermissionResponder} from "../CodexACPAgent/e2e/permission-responders";
-import {createSpawnedAgentFixture, type SpawnedAgentFixture} from "../CodexACPAgent/e2e/spawned-agent-fixture";
+import {createSpawnedAgentFixture, initializeClient, type SpawnedAgentFixture} from "../CodexACPAgent/e2e/spawned-agent-fixture";
 import type {MockResponsesServer} from "./mock-responses-server";
 
 // gpt-5.5 exposes exec_command/apply_patch directly; newer bundled models wrap tools in code-mode `exec`.
@@ -27,20 +28,20 @@ export type ToolCallUpdate = Extract<acp.SessionUpdate, {sessionUpdate: "tool_ca
  * Read-only mode by default, so shell commands and edits ask for permission.
  */
 export async function spawnAgent(mode: AgentMode = AgentMode.ReadOnly): Promise<SpawnedAgentFixture> {
-    return await createSpawnedAgentFixture(async () => {}, {INITIAL_AGENT_MODE: mode.id});
+    return await createSpawnedAgentFixture(async () => {}, {
+        INITIAL_AGENT_MODE: mode.id,
+        // AIR suggestions would consume the next scripted reply.
+        CODEX_ACP_PROMPT_SUGGESTIONS: "false",
+    });
 }
 
 /** ACP `initialize` + `authenticate` over the agent's stdin/stdout; `gateway` points Codex's model calls at the mock. */
-export async function connectAndLogin(agent: SpawnedAgentFixture, mockBaseUrl: string): Promise<void> {
-    await agent.connection.request(acp.methods.agent.initialize, {
-        protocolVersion: acp.PROTOCOL_VERSION,
-        clientCapabilities: {
-            fs: {readTextFile: true, writeTextFile: true},
-            terminal: true,
-            auth: {_meta: {gateway: true}},
-        },
-        clientInfo: {name: "vitest", version: "1.0.0"},
-    });
+export async function connectAndLogin(
+    agent: SpawnedAgentFixture,
+    mockBaseUrl: string,
+    meta?: acp.ClientCapabilities["_meta"],
+): Promise<void> {
+    await initializeClient(agent.connection, meta);
     await agent.connection.request(acp.methods.agent.authenticate, {
         methodId: "gateway",
         _meta: {gateway: {baseUrl: mockBaseUrl, headers: {}}},
@@ -76,6 +77,15 @@ export async function sendPrompt(agent: SpawnedAgentFixture, sessionId: string, 
 }
 
 // ---- What the client received ----
+
+export async function runningPid(cwd: string, name: string) {
+    return vi.waitFor(() => {
+        const pid = Number(fs.readFileSync(path.join(cwd, `${name}.pid`), "utf8"));
+        expect(pid).toBeGreaterThan(0);
+        expect(processStatus(pid).running).toBe(true);
+        return pid;
+    }, {timeout: 10_000});
+}
 
 /** Whether the process `pid` still executes. */
 export function processStatus(pid: number): {running: boolean; state: string} {
