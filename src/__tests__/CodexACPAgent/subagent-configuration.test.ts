@@ -2,7 +2,7 @@ import {afterEach, describe, expect, it, vi} from "vitest";
 import type {ReasoningEffort, ServerNotification} from "../../app-server";
 import type {ThreadSettings} from "../../app-server/v2";
 import {
-    agentMessageDelta, connectSession, createThread, createTurn, cwd, itemStarted, sessionId, turnStarted, type PromptSession,
+    agentMessageDelta, connectSession, createThread, createTurn, cwd, itemCompleted, itemStarted, sessionId, turnStarted, type PromptSession,
 } from "./v2-prompt-harness";
 import {expectConformingV2SessionUpdates} from "./v2-session-update-guard";
 
@@ -97,6 +97,10 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         await load();
         await flush(h);
         expect(directories(h).slice(start)).toEqual([]);
+        h.emit(onWorker(agentMessageDelta(':codex-file-citation{path="file.ts"}', "next-turn", "after-resume")));
+        await flush(h);
+        expect(h.scopedUpdates.find(entry => entry.sessionId === childId && entry.update.sessionUpdate === "agent_message_chunk"
+            && entry.update.messageId === "after-resume")?.update).toMatchObject({content: {text: "[file.ts](/worktrees/worker/file.ts)"}});
     });
 
     it("publishes a nested child's directory on its immediate parent", async () => {
@@ -107,6 +111,21 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
             agentPath: "/root/coordinator", model: null, reasoningEffort: null}));
         await vi.waitFor(() => expect(directories(h).at(-1)?.cwd).toBe("/worktrees/nested"));
         expect(directories(h).at(-1)?.parent).toBe(`${sessionId}:subagent:coordinator`);
+    });
+
+    it("resolves a whole child message in its immediate parent's directory when the child has no override", async () => {
+        await connect();
+        readback(null, null, {unloaded: true});
+        h.emit(itemStarted({type: "subAgentActivity", id: "coordinator", kind: "started", agentThreadId: "coordinator",
+            agentPath: "/root/coordinator", model: null, reasoningEffort: null}));
+        h.emit({method: "thread/settings/updated", params: {threadId: "coordinator",
+            threadSettings: {...settings("parent-model", null), cwd: "/coordinator"}}});
+        h.emit(activity(null, null, "/root/coordinator/worker"));
+        h.emit(onWorker(itemCompleted({type: "agentMessage", id: "file", text: ':codex-file-citation{path="file.ts"}',
+            phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null})));
+        await flush(h);
+        expect(h.scopedUpdates.find(entry => entry.sessionId === childId && entry.update.sessionUpdate === "agent_message_chunk"
+            && entry.update.messageId === "file")?.update).toMatchObject({content: {text: "[file.ts](/coordinator/file.ts)"}});
     });
 
     it("publishes complete singleton snapshots from child observations, clears unset effort, and grants no controls", async () => {
@@ -170,7 +189,9 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         readback(null, null);
         h.emit(activity("activity-model", "high", "/root/coordinator/worker"));
         h.emit({method: "thread/settings/updated", params: {threadId: worker, threadSettings: settings("older", "medium")}});
-        h.emit({method: "thread/settings/updated", params: {threadId: worker, threadSettings: settings("latest", "low")}});
+        h.emit({method: "thread/settings/updated", params: {threadId: worker,
+            threadSettings: {...settings("latest", "low"), cwd: "/nested/worktree"}}});
+        h.emit(onWorker(agentMessageDelta(':codex-file-citation{path="file.ts"}', "child-turn", "nested-file")));
         await flush(h);
         expect(configurations(h)).toEqual([]);
         h.emit(itemStarted({type: "subAgentActivity", id: "coordinator", kind: "started", agentThreadId: "coordinator",
@@ -182,6 +203,13 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         await flush(h);
         expect(configurations(h)).toHaveLength(1);
         expect(configurations(h)[0]!.configOptions.map(option => option.currentValue)).toEqual(["latest", "low"]);
+        expect(directories(h).map(update => update.cwd)).toEqual(["/nested/worktree"]);
+        const directory = h.scopedUpdates.findIndex(entry => entry.update.sessionUpdate === "subagent_update"
+            && entry.update.cwd === "/nested/worktree");
+        const citation = h.scopedUpdates.findIndex(entry => entry.sessionId === childId
+            && entry.update.sessionUpdate === "agent_message_chunk" && entry.update.messageId === "nested-file");
+        expect(citation).toBeGreaterThan(directory);
+        expect(h.scopedUpdates[citation]?.update).toMatchObject({content: {type: "text", text: "[file.ts](/nested/worktree/file.ts)"}});
     });
 
     it.each([false, true])("refreshes configuration after the complete replay response (values change: %s)", async change => {
@@ -241,13 +269,21 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         });
         try {
             h.emit(activity());
+            h.emit({method: "thread/started", params: {thread: {...createThread(), id: worker, parentThreadId: sessionId,
+                cwd: "/started/worktree"}}});
             h.emit(onWorker(turnStarted("child-turn")));
-            h.emit(onWorker(agentMessageDelta("Not blocked", "child-turn", "flowing")));
-            await vi.waitFor(() => expect(h.scopedUpdates.some(entry => entry.sessionId === childId
-                && entry.update.sessionUpdate === "agent_message_chunk" && entry.update.messageId === "flowing")).toBe(true));
+            h.emit(onWorker(agentMessageDelta(':codex-file-citation{path="first.ts"}', "child-turn", "flowing")));
+            await vi.waitFor(() => expect(h.scopedUpdates.find(entry => entry.sessionId === childId
+                && entry.update.sessionUpdate === "agent_message_chunk" && entry.update.messageId === "flowing")?.update)
+                .toMatchObject({content: {type: "text", text: "[first.ts](/started/worktree/first.ts)"}}));
+            expect(directories(h).map(update => update.cwd)).toEqual(["/started/worktree"]);
             h.emit({method: "thread/settings/updated", params: {threadId: worker,
                 threadSettings: {...settings("newer", "low"), cwd: "/current-cwd"}}});
             await vi.waitFor(() => expect(configurations(h)).toHaveLength(1));
+            h.emit(onWorker(agentMessageDelta(':codex-file-citation{path="next.ts"}', "child-turn", "flowing")));
+            await flush(h);
+            expect(h.scopedUpdates.filter(entry => entry.sessionId === childId && entry.update.sessionUpdate === "agent_message_chunk"
+                && entry.update.messageId === "flowing").at(-1)?.update).toMatchObject({content: {text: "[next.ts](/current-cwd/next.ts)"}});
         } finally { release(); }
         await vi.waitFor(() => expect(returned).toBe(true));
         await flush(h);

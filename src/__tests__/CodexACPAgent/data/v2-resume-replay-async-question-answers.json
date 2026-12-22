@@ -4,7 +4,7 @@
     "update": {
       "toolCallId": "async-question-reply:answer",
       "name": "request_user_input_async",
-      "title": "Answered questions",
+      "title": "Which environment?",
       "kind": "other",
       "status": "completed",
       "content": [
@@ -16,6 +16,7 @@
           "type": "content"
         }
       ],
+      "locations": null,
       "rawInput": {
         "questions": [
           {
@@ -31,6 +32,7 @@
           "answer": "Staging\n\nbut only for now"
         }
       ],
+      "capabilities": null,
       "_meta": null,
       "sessionUpdate": "tool_call_update"
     }

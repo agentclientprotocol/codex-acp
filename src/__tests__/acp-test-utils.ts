@@ -224,6 +224,12 @@ function createTestCodexHome(): string {
     return codexHome;
 }
 
+/**
+ * Keeps Codex from cloning the curated plugins repo (~100 MB) into every fresh test CODEX_HOME.
+ * A dotted key, so tests can still append other `features.*` keys at the top level.
+ */
+export const DISABLE_PLUGINS_TOML = "features.plugins = false";
+
 export function writeCodexHomeConfig(
     codexHome: string,
     extras: Record<string, string> = {},
@@ -236,6 +242,7 @@ export function writeCodexHomeConfig(
     let body = Object.entries(entries)
         .map(([key, value]) => `${key} = "${value}"`)
         .join("\n");
+    body += `\n${DISABLE_PLUGINS_TOML}`;
     for (const server of mcpServers) {
         body += `\n\n[mcp_servers."${escapeTOML(server.name)}"]`;
         body += `\ncommand = "${escapeTOML(server.command)}"`;
@@ -302,9 +309,11 @@ export function createCodexMockTestFixture(
     };
 
     const mockCodexConnection = {
-        sendRequest: (method: string) => Promise.resolve(
-            method === "thread/backgroundTerminals/list" ? {data: [], nextCursor: null} : undefined,
-        ),
+        sendRequest: async (method: string) => {
+            if (method === "thread/backgroundTerminals/list") return {data: [], nextCursor: null};
+            if (method === "config/read") return {config: {}, origins: {}, layers: null};
+            return undefined;
+        },
         onUnhandledNotification: (handler: (notification: any) => void) => {
             unhandledNotificationHandler = handler;
         },
@@ -438,7 +447,11 @@ export function createTestSessionState(overrides?: Partial<SessionState>): Sessi
         promptTokenUsage: null,
         threadHasHistory: true,
         hasTurn: false,
+        lastEndedTurnId: null,
+        endCursorEntity: null,
+        ephemeral: false,
         rewindable: false,
+        rolloutPath: null,
         rewinding: false,
         modelContextWindow: null,
         rateLimits: null,
@@ -447,6 +460,7 @@ export function createTestSessionState(overrides?: Partial<SessionState>): Sessi
         authProvider: null,
         cwd: "/test/cwd",
         additionalDirectories: [],
+        mcpServers: [],
         sessionId,
         currentModelId: "model-id[effort]",
         availableModels: [],
@@ -455,8 +469,8 @@ export function createTestSessionState(overrides?: Partial<SessionState>): Sessi
         agentMode: AgentMode.DEFAULT_AGENT_MODE,
         availableAgentModes: AgentMode.all(),
         collaborationMode: DEFAULT_COLLABORATION_MODE,
-        fastModeEnabled: false,
-        currentModelSupportsFast: false,
+        speedTier: null,
+        currentModelSpeedTiers: {fast: false, ultrafast: null},
         clientCapabilities: ClientCapabilities.from({_meta: {terminal_output_delta: true, jetbrains: {air: {version: 1}}}}),
         goalRevision: 0,
         sessionTitle: null,
@@ -534,7 +548,7 @@ export function setupPromptTestSession(sessionOverrides?: Partial<SessionState>)
 export function mockPromptTurn(fixture: CodexMockTestFixture, sessionId: string) {
     const codexAppServerClient = fixture.getCodexAppServerClient();
     const turn: Turn = {
-        id: "turn-id", items: [], rootTurnId: null, itemsView: "notLoaded", status: "inProgress",
+        id: "turn-id", items: [], clientTurnId: null, rootTurnId: null, itemsView: "notLoaded", status: "inProgress",
         error: null, startedAt: null, completedAt: null, durationMs: null,
     };
     const turnStartSpy = vi.spyOn(codexAppServerClient, "turnStart").mockResolvedValue({turn});

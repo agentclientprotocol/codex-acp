@@ -52,8 +52,18 @@ describe.each([1, 2] as const)("session/fork at a cursor, ACP v%s", version => {
         await expect(dump(forkParams)).toMatchFileSnapshot(`data/session-fork-cursor-v${version}.json`);
     });
 
+    it("forks with every turn up to the turn of an end cursor", async () => {
+        await connect();
+
+        await fork({cursorId: "after:turn-3"});
+
+        expect(forkParams).toMatchObject([{threadId: sessionId, lastTurnId: "turn-3"}]);
+    });
+
     it.each([
         ["an unknown cursor", {cursorId: "before:turn-nope"}],
+        ["the end cursor of an unknown turn", {cursorId: "after:turn-nope"}],
+        ["the end cursor of a turn in progress", {cursorId: "after:turn-running"}],
         ["a malformed cursor id", {cursorId: "turn-2"}],
         ["the cursor of the first turn", {cursorId: "before:turn-1"}],
         ["the cursor of a steer-only turn", {cursorId: "before:turn-steer"}],
@@ -68,6 +78,14 @@ describe.each([1, 2] as const)("session/fork at a cursor, ACP v%s", version => {
 
         await expect(fork(extra)).rejects.toMatchObject({code: -32602});
         expect(forkParams).toEqual([]);
+    });
+
+    it("reports the missing source session ID even when no cursor was requested", async () => {
+        await connect();
+        client.setCodexResponse("thread/fork", async () => { throw new Error("no rollout found for thread id unknown-source"); });
+        const error = await fork({sessionId: "unknown-source"}).then(() => null, err =>
+            ({code: err.code, message: err.message, data: err.data}));
+        await expect(dump(error)).toMatchFileSnapshot("data/session-fork-unknown-source.json");
     });
 
     it("rejects a cursor on a subagent session", async () => {

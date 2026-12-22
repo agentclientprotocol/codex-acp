@@ -73,6 +73,7 @@ function childTurn(id: string, status: "completed" | "inProgress"): ServerNotifi
     const turn = {
         id,
         items: [],
+        clientTurnId: null,
         rootTurnId: null,
         itemsView: "notLoaded" as const,
         status,
@@ -114,6 +115,7 @@ function rootTurnCompleted(): ServerNotification {
             turn: {
                 id: "root-turn",
                 items: [],
+                clientTurnId: null,
                 rootTurnId: null,
                 itemsView: "notLoaded",
                 status: "completed",

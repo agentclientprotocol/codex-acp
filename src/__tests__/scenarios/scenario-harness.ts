@@ -30,6 +30,8 @@ export const AIR_CAPABILITY_NAMES = [
     "rawInputRendering",
     "planContentDelta",
     "codexHooks",
+    "modelList",
+    "knownModels",
 ];
 
 /** The client capabilities of each client profile. */

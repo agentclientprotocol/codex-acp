@@ -48,6 +48,10 @@ instead. The wait leaves such a server out, because its startup events, if any, 
 entry sends none. The adapter reports such a server with the other startup reports, in the same shape, with a text that
 says the server was not started.
 
+An active project configuration takes precedence over a client server of the same name, including in an unmarked
+read-only workspace. When the project configuration is disabled, for example because the project is marked
+`untrusted`, the client can use the name for its own server.
+
 When the requested servers reach a terminal state, the adapter reports each of them that failed or was cancelled.
 Each report is a `session/update` with a new `tool_call` in the `failed` status and the title `mcp__<server>__startup`.
 A server that starts successfully gets no report. When a server fails because it needs authentication and the client

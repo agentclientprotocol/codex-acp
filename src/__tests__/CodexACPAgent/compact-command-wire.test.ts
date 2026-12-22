@@ -8,6 +8,28 @@ describe.each([1, 2] as const)("non-steerable command completion over ACP v%s", 
     let client: PromptSession;
     afterEach(() => client?.connection.close());
 
+    it.each(["Missing bounds check.", null])("renders only the review's assistant message (%s)", async reply => {
+        client = await connectSession(version);
+        const start = vi.fn(async () => ({turn: createTurn("inProgress", "review-turn"), reviewThreadId: "thread-1"}));
+        client.setCodexResponse("review/start", start);
+        const response = client.sendPrompt([{type: "text", text: "/review"}]);
+        await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+        client.emit(turnStarted("review-turn"));
+        client.emit(itemCompleted({type: "exitedReviewMode", id: "exit", review: "Missing bounds check."}, "review-turn"));
+        if (reply !== null) client.emit(itemCompleted({
+            type: "agentMessage", id: "reply", text: reply, phase: null,
+            moderation: null, memoryCitation: null, delivery: null, questions: null,
+        }, "review-turn"));
+        client.emit(turnCompleted("review-turn"));
+        await response;
+        if (version === 2) {
+            await vi.waitFor(() => expect(stateUpdates(client.transcript).at(-1)?.state).toBe("idle"));
+        }
+        const chunks = client.scopedUpdates.map(({update}) => update)
+            .filter(update => update.sessionUpdate === "agent_message_chunk");
+        expect(chunks).toMatchObject(reply === null ? [] : [{messageId: "reply", content: {type: "text", text: reply}}]);
+    });
+
     it.each(["compact", "review"])("holds the next prompt until /%s ends, not just its item", async command => {
         client = await connectSession(version);
         const start = vi.fn(async () => ({turn: createTurn("inProgress", "command-turn"), reviewThreadId: "thread-1"}));

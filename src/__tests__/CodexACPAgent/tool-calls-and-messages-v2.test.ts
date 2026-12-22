@@ -154,17 +154,22 @@ describe('tool calls and messages over ACP v2', () => {
             .toMatchFileSnapshot('data/tool-calls-and-messages-v2-without-deltas.json');
     });
 
-    it('sends a tool call create as a tool_call_update upsert and passes later updates through', async () => {
+    it('upserts tools first seen at start or completion and passes later updates through', async () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
         await startTurn(client);
 
         client.emit(itemStarted(commandItem("item-read", [readAction])));
         client.emit(itemCompleted(commandItem("item-read", [readAction], "completed")));
+        client.emit(itemCompleted({
+            type: "mcpToolCall", id: "item-mcp", server: "team-docs", tool: "search__issues", status: "completed",
+            arguments: {query: "ACP"}, environmentId: null, appContext: null, mcpAppUi: null, readOnlyHint: null,
+            pluginId: null, result: {content: [], structuredContent: null, _meta: null}, error: null, durationMs: null,
+        }));
         await finishTurn(client);
 
         const updates = updatesTagged(client, "tool_call", "tool_call_update");
-        expect(updates.map(update => update.sessionUpdate)).toEqual(["tool_call_update", "tool_call_update"]);
+        expect(updates.map(update => update.sessionUpdate)).toEqual(["tool_call_update", "tool_call_update", "tool_call_update"]);
         await expect(dump(updates)).toMatchFileSnapshot('data/tool-calls-and-messages-v2-tool-call-upsert.json');
     });
 

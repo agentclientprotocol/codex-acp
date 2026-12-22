@@ -3,7 +3,7 @@
   "publishConfig": {
     "access": "public"
   },
-  "version": "2.12.1",
+  "version": "2.16.2",
   "description": "",
   "main": "dist/index.js",
   "bin": {
@@ -57,6 +57,7 @@
   "author": "Agent Client Protocol",
   "license": "Apache-2.0",
   "type": "module",
+  "minimumCodexVersion": "0.166.0",
   "devDependencies": {
     "@types/cross-spawn": "^6.0.6",
     "@types/node": "^26.1.0",
@@ -68,12 +69,17 @@
     "vitest": "^5.0.1"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "~2.9.1",
-    "@openai/codex": "^0.172.0",
+    "@agentclientprotocol/sdk": "~2.15.0",
+    "@openai/codex": "^0.179.0",
     "cross-spawn": "^7.0.6",
     "diff": "^9.0.0",
     "open": "^11.0.1",
     "vscode-jsonrpc": "^9.0.1",
     "zod": "^4.0.0"
+  },
+  "overrides": {
+    "mcp-hello-world": {
+      "zod": "^4.6.6"
+    }
   }
 }

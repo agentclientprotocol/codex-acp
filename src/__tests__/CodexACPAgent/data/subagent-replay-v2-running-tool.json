@@ -13,6 +13,7 @@
     "sessionId": "thread-1:subagent:worker",
     "update": {
       "toolCallId": "command",
+      "name": null,
       "title": "sleep 12",
       "kind": "execute",
       "status": "in_progress",
@@ -22,10 +23,13 @@
           "type": "terminal"
         }
       ],
+      "locations": null,
       "rawInput": {
         "command": "sleep 12",
         "cwd": "/workspace"
       },
+      "rawOutput": null,
+      "capabilities": null,
       "_meta": null,
       "sessionUpdate": "tool_call_update"
     }
@@ -34,6 +38,13 @@
     "sessionId": "thread-1:subagent:worker",
     "update": {
       "sessionUpdate": "replay_complete"
+    }
+  },
+  {
+    "sessionId": "thread-1:subagent:worker",
+    "update": {
+      "title": null,
+      "sessionUpdate": "session_info_update"
     }
   },
   {

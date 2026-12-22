@@ -239,9 +239,33 @@ describe("V2 replay initialization", () => {
         v2.setClientDelivery(delivery);
         v2.registerView(delivery.asClientConnection());
         const session = new ACPSessionConnection(delivery.asClientConnection(), "session");
+        const entities: ReplayedEntities = new Map();
         await session.replayUpdate({sessionUpdate: "tool_call", toolCallId: "tool", title: "Tool",
-            status: "completed", _meta: {fresh: true}}, new Map());
+            status: "completed", _meta: {fresh: true}}, entities);
         expect(sent.map(update => update._meta)).toEqual([null, {fresh: true}]);
+        expect(sent.at(-1)).toMatchObject({
+            name: null,
+            kind: null,
+            content: null,
+            locations: null,
+            rawInput: null,
+            rawOutput: null,
+            capabilities: null,
+        });
+        await session.replayUpdate({sessionUpdate: "tool_call", toolCallId: "tool", title: "Tool again",
+            status: "completed"}, entities);
+        expect(sent.at(-1)).toMatchObject({
+            title: "Tool again",
+            status: "completed",
+            _meta: null,
+            name: null,
+            kind: null,
+            content: null,
+            locations: null,
+            rawInput: null,
+            rawOutput: null,
+            capabilities: null,
+        });
         const before = sent.length;
         await session.update({sessionUpdate: "tool_call_update", toolCallId: "tool", status: "completed"});
         await session.update({sessionUpdate: "tool_call_update", toolCallId: "tool",
@@ -249,6 +273,6 @@ describe("V2 replay initialization", () => {
         expect(sent).toHaveLength(before);
         await session.update({sessionUpdate: "tool_call_update", toolCallId: "tool", _meta: {live: true}});
         expect(sent.at(-1)?._meta).toEqual({live: true});
-        expect(metadataAfter(sent)).toEqual({fresh: true, live: true});
+        expect(metadataAfter(sent)).toEqual({live: true});
     });
 });

@@ -12,6 +12,7 @@ import {elicitationSessionId, toV1CreateElicitationResponse, toV2CreateElicitati
 import {AcpV2ForegroundState} from "./AcpV2ForegroundState";
 import {AcpV2SessionInfo, type SessionInfoFields, type SessionMetadataPatch} from "./AcpV2SessionInfo";
 import {type AcpClientDelivery, clientNotificationSessionId, clientRequestSessionId} from "./AcpClientDelivery";
+import type {SessionReadCapture} from "./SessionReadSnapshot";
 
 export type AcpClientConnection = Pick<acp.AgentContext, "notify" | "request">;
 
@@ -26,15 +27,20 @@ export class AcpV2Connection {
     private readonly foreground = new Map<string, AcpV2ForegroundState>();
     private readonly background = new Map<string, Map<string, BackgroundItem>>();
     private readonly synchronizing = new Set<string>();
+    private readonly unknownTerminalInventories = new Set<string>();
     private readonly sessionInfo = new Map<string, AcpV2SessionInfo>();
     private readonly terminalsEndingInCR = new Map<string, Set<string>>();
     private sessionDelivery: AcpClientDelivery | null = null;
     private sendElicitationCompletion: (params: unknown) => Promise<void>;
     readonly replay: AcpV2Replay;
 
-    constructor(private readonly transportClient: AcpV2ClientConnection) {
+    constructor(private readonly transportClient: AcpV2ClientConnection, assertReplayOpen?: () => void, capture?: SessionReadCapture) {
         const client = transportClient;
-        this.replay = new AcpV2Replay(params => client.notify(acpV2.methods.client.session.update, params));
+        this.replay = new AcpV2Replay(async params => {
+            assertReplayOpen?.();
+            const send = (frame: unknown) => client.notify(acpV2.methods.client.session.update, frame as acpV2.UpdateSessionNotification);
+            await (capture ? capture(params, send) : send(params));
+        });
         this.sendElicitationCompletion = params => client.notify(acpV2.methods.client.elicitation.complete, params as acpV2.CompleteElicitationNotification);
         this.client = {
             notify: (method: string, params?: unknown) => {
@@ -70,6 +76,15 @@ export class AcpV2Connection {
             acpV2.methods.client.elicitation.complete, params as acpV2.CompleteElicitationNotification,
         ));
         this.sendElicitationCompletion = params => delivery.notify(acp.methods.client.elicitation.complete, params);
+    }
+
+    /** A preview has its own replay envelope and v2 presentation state on the same wire. */
+    forSessionRead(delivery: AcpClientDelivery, assertOpen: () => void, capture?: SessionReadCapture): AcpClientDelivery {
+        const connection = new AcpV2Connection(this.transportClient, assertOpen, capture);
+        const scopedDelivery = delivery.forSessionRead(assertOpen, connection.extensionOnlyV1View());
+        connection.registerView(scopedDelivery.asClientConnection());
+        connection.setClientDelivery(scopedDelivery);
+        return scopedDelivery;
     }
 
     /** Identifies foreground interactions; background requests do not affect session state. */
@@ -138,7 +153,8 @@ export class AcpV2Connection {
 
     private backgroundFor(sessionId: string): acpV2.BackgroundWork[] | null {
         // A resume must reannounce current entities before its snapshot lists them.
-        return this.synchronizing.has(sessionId) ? null : [...this.background.get(sessionId)?.values() ?? []];
+        if (this.synchronizing.has(sessionId) || this.unknownTerminalInventories.has(sessionId)) return null;
+        return [...this.background.get(sessionId)?.values() ?? []];
     }
 
     setBackgroundSync(sessionIds: Iterable<string>, syncing: boolean): void {
@@ -152,8 +168,11 @@ export class AcpV2Connection {
         return this.background.get(sessionId)?.has(backgroundKey(item)) === true;
     }
 
-    hasBackgroundWork(sessionId: string): boolean {
-        return (this.background.get(sessionId)?.size ?? 0) > 0;
+    async setTerminalInventoryKnown(sessionId: string, known: boolean): Promise<void> {
+        if (this.sessionDelivery && !this.sessionDelivery.canPublishSession(sessionId)) return;
+        if (known) this.unknownTerminalInventories.delete(sessionId);
+        else this.unknownTerminalInventories.add(sessionId);
+        if (!this.synchronizing.has(sessionId)) await this.foregroundFor(sessionId).snapshot();
     }
 
     isForegroundIdle(sessionId: string): boolean {
@@ -168,11 +187,14 @@ export class AcpV2Connection {
         if (present) {
             if (items) items.set(key, item);
             else this.background.set(sessionId, new Map([[key, item]]));
+            if (item.type === "terminal") await this.foregroundFor(sessionId).completeItem(item.terminalId);
         } else {
             items?.delete(key);
             if (items?.size === 0) this.background.delete(sessionId);
         }
-        if (!this.synchronizing.has(sessionId)) await this.foregroundFor(sessionId).snapshot();
+        if (!this.synchronizing.has(sessionId) && !this.unknownTerminalInventories.has(sessionId)) {
+            await this.foregroundFor(sessionId).snapshot();
+        }
     }
 
     resetSessionInfo(sessionId: string, metadata: Record<string, unknown> | null): void {
@@ -201,8 +223,8 @@ export class AcpV2Connection {
         return this.foregroundFor(sessionId).completeItem(itemId);
     }
 
-    restoreForegroundState(sessionId: string, running: boolean | "unknown"): void {
-        this.foregroundFor(sessionId, running).restore(running);
+    restoreForegroundState(sessionId: string, running: boolean | "unknown"): boolean {
+        return this.foregroundFor(sessionId, running).restore(running);
     }
 
     forgetSession(sessionId: string): void {
@@ -210,6 +232,7 @@ export class AcpV2Connection {
         this.terminalsEndingInCR.delete(sessionId);
         this.background.delete(sessionId);
         this.synchronizing.delete(sessionId);
+        this.unknownTerminalInventories.delete(sessionId);
         this.sessionInfo.get(sessionId)?.dispose();
         this.sessionInfo.delete(sessionId);
     }
@@ -260,8 +283,9 @@ export class AcpV2Connection {
 
     async replaySessionUpdate(sessionId: string, update: AcpSessionUpdate, entities: ReplayedEntities): Promise<void> {
         const send = async (params: {sessionId: string; update: AcpSessionUpdate}) => {
+            const restartedToolCall = params.update.sessionUpdate === "tool_call";
             for (const rendered of toV2SessionUpdates(params.update)) {
-                for (const replayed of toV2ReplayUpdates(rendered, entities)) {
+                for (const replayed of toV2ReplayUpdates(rendered, entities, restartedToolCall)) {
                     await this.client.notify(acpV2.methods.client.session.update, {sessionId: params.sessionId, update: replayed});
                 }
             }
@@ -432,16 +456,16 @@ export class ACPSessionConnection {
         return this.v2Connection?.hasBackgroundItem(this.sessionId, item) ?? false;
     }
 
-    hasBackgroundWork(): boolean {
-        return this.v2Connection?.hasBackgroundWork(this.sessionId) ?? false;
-    }
-
     isForegroundIdle(): boolean {
         return this.v2Connection?.isForegroundIdle(this.sessionId) ?? false;
     }
 
     setBackgroundSync(syncing: boolean): void {
         this.v2Connection?.setBackgroundSync([this.sessionId], syncing);
+    }
+
+    async setTerminalInventoryKnown(known: boolean): Promise<void> {
+        await this.v2Connection?.setTerminalInventoryKnown(this.sessionId, known);
     }
 
     updateTerminal(terminal: acpV2.TerminalUpdate): Promise<void> {

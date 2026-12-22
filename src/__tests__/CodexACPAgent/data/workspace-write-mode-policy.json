@@ -4,9 +4,7 @@
     "approvalsReviewer": "user",
     "sandboxPolicy": {
       "type": "workspaceWrite",
-      "writableRoots": [
-        "/test/extra"
-      ],
+      "writableRoots": [],
       "networkAccess": false,
       "excludeTmpdirEnvVar": false,
       "excludeSlashTmp": false

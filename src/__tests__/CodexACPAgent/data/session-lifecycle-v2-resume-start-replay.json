@@ -192,7 +192,9 @@
           }
         },
         "cwd": "/workspace",
-        "modelProvider": "openai",
+        "runtimeWorkspaceRoots": [
+          "/workspace"
+        ],
         "threadId": "thread-1"
       }
     }
@@ -272,6 +274,7 @@
       "sessionId": "thread-1",
       "update": {
         "toolCallId": "item-cmd-1",
+        "name": null,
         "title": "ls",
         "kind": "execute",
         "status": "completed",
@@ -281,10 +284,13 @@
             "type": "terminal"
           }
         ],
+        "locations": null,
         "rawInput": {
           "command": "ls",
           "cwd": "/workspace"
         },
+        "rawOutput": null,
+        "capabilities": null,
         "_meta": null,
         "sessionUpdate": "tool_call_update"
       }
@@ -301,6 +307,21 @@
           "signal": null
         },
         "sessionUpdate": "terminal_update"
+      }
+    },
+    {
+      "sessionId": "thread-1",
+      "update": {
+        "cursorId": "after:turn-1",
+        "capabilities": {
+          "fork": {}
+        },
+        "anchor": {
+          "toolCallId": "item-cmd-1",
+          "position": "after",
+          "type": "tool_call"
+        },
+        "sessionUpdate": "cursor_update"
       }
     },
     {

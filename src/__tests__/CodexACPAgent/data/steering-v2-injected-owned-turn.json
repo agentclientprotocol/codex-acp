@@ -10,15 +10,9 @@
           "text_elements": []
         }
       ],
-      "approvalPolicy": "on-request",
-      "approvalsReviewer": "auto_review",
-      "sandboxPolicy": {
-        "type": "workspaceWrite",
-        "writableRoots": [],
-        "networkAccess": false,
-        "excludeTmpdirEnvVar": false,
-        "excludeSlashTmp": false
-      },
+      "runtimeWorkspaceRoots": [
+        "/workspace"
+      ],
       "summary": "auto",
       "effort": "medium",
       "model": "gpt-5",
@@ -72,6 +66,20 @@
   },
   {
     "codexNotification": "turn/completed"
+  },
+  {
+    "sessionUpdate": {
+      "cursorId": "after:turn-1",
+      "capabilities": {
+        "fork": {}
+      },
+      "anchor": {
+        "messageId": "<steerMessageId>",
+        "position": "after",
+        "type": "user_message"
+      },
+      "sessionUpdate": "cursor_update"
+    }
   },
   {
     "sessionUpdate": {

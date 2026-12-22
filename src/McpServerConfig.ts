@@ -3,7 +3,6 @@ import {isMcpServerAcp, RequestError} from "@agentclientprotocol/sdk/unstable";
 import type * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type {McpServerHttpDeclaration} from "@agentclientprotocol/sdk/experimental/mcp-http";
 import type {JsonObject} from "./CodexAcpClient";
-import {sanitizeMcpServerName} from "./McpServerName";
 import {isAbsoluteProtocolPath} from "./PathUtils";
 import type {McpStartupFailure} from "./mcp/McpStartupTracker";
 
@@ -29,20 +28,17 @@ export type NormalizedMcpServer =
         env: Array<{name: string; value: string}>;
     };
 
-/**
- * Returns the server name. v2 custom transports have no typed `name`, so it may be empty.
- */
-export function getMcpServerName(server: AcpMcpServer): string {
-    return typeof server.name === "string" ? server.name : "";
+/** Codex uses the sanitized name as its config key. Custom v2 transports may omit it. */
+export function codexMcpServerName(server: AcpMcpServer): string {
+    return typeof server.name === "string" ? server.name.replace(/\p{White_Space}/gu, "_") : "";
 }
 
 /** Validate the whole request before filtering out servers configured independently of ACP. */
 export function normalizeMcpServers(servers: AcpMcpServer[], toHttp?: McpOverAcpToHttp): NormalizedMcpServer[] {
     const names = new Set<string>();
     return servers.map(server => {
-        const name = sanitizeMcpServerName(getMcpServerName(server));
-        // Codex keys servers by the sanitized name, so collisions must not silently overwrite one.
-        if (names.has(name)) throw RequestError.invalidParams({name: getMcpServerName(server)}, "MCP server names must be unique");
+        const name = codexMcpServerName(server);
+        if (names.has(name)) throw RequestError.invalidParams({name: server.name}, "MCP server names must be unique");
         names.add(name);
         return {...normalizeMcpServer(server, toHttp), name};
     });
