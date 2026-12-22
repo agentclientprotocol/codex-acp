@@ -1,7 +1,7 @@
 // Read-only sessions must ask before applying a patch, including after a resume or fork.
 import fs from "node:fs";
 import path from "node:path";
-import type {ForkSessionResponse, NewSessionResponse, ResumeSessionResponse, SessionOptionsResponse} from "@agentclientprotocol/sdk/unstable";
+import type {InitialSessionConfigOption} from "@agentclientprotocol/sdk/unstable";
 import {afterEach, beforeEach, expect, it} from "vitest";
 import {ApprovalOptionId} from "../../permissions/option-ids";
 import {createSpawnedAgentFixture, type SpawnedAgentFixture} from "../CodexACPAgent/e2e/spawned-agent-fixture";
@@ -26,7 +26,7 @@ describeIntegration("integration: file edit approval", () => {
     let agent: SpawnedAgentFixture;
     let sessionId: string;
     let workspace: {cwd: string; additionalDirectories: string[]};
-    const model = {configId: "model", value: INTEGRATION_MODEL_ID.model};
+    const model: InitialSessionConfigOption = {configId: "model", value: INTEGRATION_MODEL_ID.model};
 
     beforeEach(async () => {
         mock = await startMockResponsesServer();
@@ -41,7 +41,7 @@ describeIntegration("integration: file edit approval", () => {
     afterEach(() => stopAll(agent, mock));
 
     async function open(mode: string) {
-        const session = await agent.connection.request<NewSessionResponse>("session/new", {
+        const session = await agent.connection.request("session/new", {
             ...workspace, mcpServers: [], configOptions: [model, {configId: "mode", value: mode}],
         });
         expect(session.modes?.currentModeId).toBe(mode);
@@ -99,11 +99,10 @@ describeIntegration("integration: file edit approval", () => {
         if (initial !== "read-only") await selectMode("read-only");
         if (operation === "close") await agent.connection.request("session/close", {sessionId});
         if (operation === "restart") await restart();
-        const preview = await agent.connection.request<SessionOptionsResponse>("session/options", {...workspace, sessionId});
-        const params = {...workspace, mcpServers: [], sessionId, configOptions: [model]};
+        const preview = await agent.connection.request("session/options", {...workspace, sessionId});
         const restored = operation === "fork"
-            ? await agent.connection.request<ForkSessionResponse>("session/fork", params)
-            : {sessionId, ...await agent.connection.request<ResumeSessionResponse>("session/resume", params)};
+            ? await agent.connection.request("session/fork", {...workspace, sessionId, configOptions: [model]})
+            : {sessionId, ...await agent.connection.request("session/resume", {...workspace, sessionId})};
         const mode = expect.objectContaining({id: "mode", currentValue: "read-only"});
         expect(preview.configOptions).toContainEqual(mode);
         expect(restored.configOptions).toContainEqual(mode);
@@ -131,7 +130,7 @@ describeIntegration("integration: file edit approval", () => {
         expect(fs.readFileSync(path.join(workspace.cwd, "hello.txt"), "utf8")).toBe("edit-ok\n");
 
         await restart();
-        const resumed = await agent.connection.request("session/resume", {...workspace, mcpServers: [], sessionId});
+        const resumed = await agent.connection.request("session/resume", {...workspace, sessionId});
         expect(resumed.configOptions).toContainEqual(expect.objectContaining({id: "mode", currentValue: "read-only"}));
     });
 
@@ -148,7 +147,7 @@ describeIntegration("integration: file edit approval", () => {
 
         await restart();
         fs.appendFileSync(config, profile);
-        const resumed = await agent.connection.request("session/resume", {...workspace, mcpServers: [], sessionId});
+        const resumed = await agent.connection.request("session/resume", {...workspace, sessionId});
         expect(resumed.configOptions).toContainEqual(expect.objectContaining({id: "mode", currentValue: to}));
     });
 });

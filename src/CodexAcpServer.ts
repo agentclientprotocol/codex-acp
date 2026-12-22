@@ -3650,21 +3650,10 @@ export class CodexAcpServer {
         }
     }
 
-    async setSessionMode(
-        _params: acp.SetSessionModeRequest,
-    ): Promise<acp.SetSessionModeResponse> {
-        this.assertSessionNotReloading(_params.sessionId);
-        logger.log("Set session mode requested", {
-            sessionId: _params.sessionId,
-            modeId: _params.modeId
-        });
-        const sessionState = this.getSessionState(_params.sessionId);
-
-        await this.applySessionConfigOption(sessionState, {
-            sessionId: _params.sessionId,
-            configId: MODE_CONFIG_ID,
-            value: _params.modeId,
-        });
+    async setSessionMode({sessionId, modeId}: acp.SetSessionModeRequest): Promise<acp.SetSessionModeResponse> {
+        this.assertSessionNotReloading(sessionId);
+        logger.log("Set session mode requested", {sessionId, modeId});
+        await this.applySessionConfigOption(this.getSessionState(sessionId), {configId: MODE_CONFIG_ID, value: modeId});
         return {};
     }
 
@@ -3674,9 +3663,7 @@ export class CodexAcpServer {
             sessionId: params.sessionId,
             configId: params.configId,
         });
-        const sessionState = this.getSessionState(params.sessionId);
-
-        await this.applySessionConfigOption(sessionState, params);
+        await this.applySessionConfigOption(this.getSessionState(params.sessionId), params);
 
         return {
             configOptions: this.createSessionConfigOptions(this.getSessionState(params.sessionId)),
@@ -3695,7 +3682,7 @@ export class CodexAcpServer {
         return {configOptions: toV2ConfigOptions(response.configOptions)};
     }
 
-    private async applySessionConfigOption(state: SessionState, params: acp.SetSessionConfigOptionRequest): Promise<void> {
+    private async applySessionConfigOption(state: SessionState, params: acp.InitialSessionConfigOption): Promise<void> {
         if (params.configId !== MODE_CONFIG_ID) {
             return this.updateSessionConfig(state, () => this.changeConfigOption(state, params));
         }
@@ -6227,13 +6214,7 @@ export class CodexAcpServer {
                         void resolvePendingInsertion();
                     },
                 }),
-                setConfigOption: async (configId, value) => {
-                    await this.applySessionConfigOption(sessionState, {
-                        sessionId: sessionState.sessionId,
-                        configId,
-                        value,
-                    });
-                },
+                setConfigOption: (configId, value) => this.applySessionConfigOption(sessionState, {configId, value}),
             });
             void commandPromise.catch((err) => {
                 if (this.activePrompts.get(params.sessionId) !== activePrompt) {
@@ -6403,7 +6384,6 @@ export class CodexAcpServer {
                 }
                 if (approved && !this.promptShouldStop(params.sessionId, activePrompt)) {
                     await this.applySessionConfigOption(sessionState, {
-                        sessionId: sessionState.sessionId,
                         configId: COLLABORATION_MODE_CONFIG_ID,
                         value: DEFAULT_COLLABORATION_MODE,
                     });

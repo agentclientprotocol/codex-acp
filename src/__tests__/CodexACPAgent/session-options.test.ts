@@ -354,11 +354,8 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
     it("uses the latest pending mode for prompts but retains the last accepted mode if both writes fail", async () => {
         await connect();
         await h.request("session/new", {cwd, mcpServers: [], configOptions: [idValue("mode", "workspace-write")]});
-        const held = deferred<void>();
-        const save = vi.fn(async () => {
-            await held.promise;
-            throw new Error("Settings failed");
-        });
+        const held = deferred<never>();
+        const save = vi.fn(() => held.promise);
         h.setCodexResponse("thread/settings/update", save);
         const changes = Promise.allSettled([selectMode("agent-full-access"), selectMode("read-only")]);
         try {
@@ -369,7 +366,7 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
             await h.promptRunFinished();
             expect(save).toHaveBeenCalledOnce();
         } finally {
-            held.resolve();
+            held.reject(new Error("Settings failed"));
         }
         expect(await changes).toMatchObject([{status: "rejected"}, {status: "rejected"}]);
         expect(await prompt(sessionId)).toMatchObject({sandboxPolicy: {type: "workspaceWrite"}});
@@ -674,32 +671,26 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         },
     );
 
-    it("skips stale selections and runtime refusals, then continues applying later entries", async () => {
+    it("skips stale options, keeps the requested permission mode on refusal and applies later entries", async () => {
         await connect();
         const refused = vi.fn(async () => { throw new Error("Settings refused by Codex"); });
         h.setCodexResponse("thread/settings/update", refused);
         const response = await h.request("session/new", {cwd, mcpServers: [], configOptions: [
             idValue("unknown", "stale"),
             idValue("reasoning_effort", "high"), // Only available after selecting advanced.
-            {configId: "mode", type: "boolean", value: true},
+            idValue("mode", "read-only"),
             idValue("collaboration_mode", "plan"),
             idValue("model", "advanced"),
+            {configId: "fast-mode", type: "boolean", value: true},
         ]});
-        expect(refused).toHaveBeenCalledOnce();
+        expect(refused).toHaveBeenCalledTimes(2);
         expect(response.configOptions).toEqual(expect.arrayContaining([
             expect.objectContaining({[idKey]: "model", currentValue: "advanced"}),
             expect.objectContaining({[idKey]: "reasoning_effort", currentValue: "medium"}),
+            expect.objectContaining({[idKey]: "mode", currentValue: "read-only"}),
             expect.objectContaining({[idKey]: "collaboration_mode", currentValue: "default"}),
+            expect.objectContaining({[idKey]: "fast-mode", currentValue: "off"}),
         ]));
-    });
-
-    it("keeps an initial mode that Codex could not save, and sends it with the next turn", async () => {
-        await connect();
-        const refused = vi.fn(async () => { throw new Error("Settings refused by Codex"); });
-        h.setCodexResponse("thread/settings/update", refused);
-        const response = await h.request("session/new", {cwd, mcpServers: [], configOptions: [idValue("mode", "read-only")]});
-        expect(refused).toHaveBeenCalledOnce();
-        expect(response.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: "read-only"}));
         expect(await prompt(sessionId)).toMatchObject({sandboxPolicy: {type: "readOnly"}, approvalPolicy: "on-request"});
     });
 
