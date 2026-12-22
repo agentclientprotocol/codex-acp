@@ -108,6 +108,8 @@ function permissions(settings: Record<string, unknown>, owned: boolean) {
     let sandbox: RestoredPermissions["sandbox"] = null;
     if (fs?.["type"] === "restricted" && Array.isArray(fs["entries"])) {
         sandbox = fs["entries"].some(entry => recordOrNull(entry)?.["access"] === "write") ? "workspaceWrite" : "readOnly";
+    } else if (profile?.["type"] === "external") {
+        sandbox = "externalSandbox";
     } else if (legacy === "read-only") {
         sandbox = "readOnly";
     } else if (legacy === "workspace-write") {

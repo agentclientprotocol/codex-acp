@@ -1059,13 +1059,16 @@ export class CodexAcpClient {
         if (restored) return {...metadata, ...restored};
 
         const saved = thread ? await this.storedSessionSettings.read(thread) : null;
-        const savedProfile = saved?.permissionProfileId;
+        // On cold resume Codex keeps the reviewer and replaces external isolation with the workspace default.
+        const wasExternal = saved?.restoredPermissions?.sandbox === "externalSandbox";
+        const savedProfile = wasExternal ? undefined : saved?.permissionProfileId;
         // Only explicit legacy config overrides unnamed permissions. Additional directories are runtime roots.
         const useSavedProfile = savedProfile !== undefined && !("sandbox_mode" in this.config || "default_permissions" in this.config)
             && (savedProfile === null
                 ? !("sandbox_workspace_write" in this.config)
                 : savedProfile.startsWith(":") || permissions.permissionProfiles.some(profile => profile.id === savedProfile && profile.allowed));
-        const activePermissionProfileId = useSavedProfile ? savedProfile : defaultPermissionProfileId;
+        const activePermissionProfileId = useSavedProfile ? savedProfile
+            : defaultPermissionProfileId ?? (wasExternal ? ":workspace" : null);
         const sandbox = useSavedProfile ? saved?.restoredPermissions?.sandbox ?? null : null;
         // Codex restores the reviewer independently of any sandbox override.
         const savedUserReview = "approvals_reviewer" in this.config ? undefined : saved?.restoredPermissions?.userReview;

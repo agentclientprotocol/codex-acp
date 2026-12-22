@@ -52,7 +52,10 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         return {start, resume};
     }
 
-    afterEach(() => h?.connection.close());
+    afterEach(() => {
+        h?.connection.close();
+        vi.unstubAllEnvs();
+    });
 
     const readOnly = {
         ...codexResponse("thread/resume") as object, sandbox: {type: "readOnly", networkAccess: false},
@@ -84,10 +87,16 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         ? h.request("session/set_mode", {sessionId, modeId})
         : h.request("session/set_config_option", {sessionId, ...idValue("mode", modeId)});
 
+    const hostPolicy = {
+        approvalPolicy: "untrusted", approvalsReviewer: "user", sandboxPolicy: {type: "externalSandbox", networkAccess: "restricted"},
+    };
+
     it.each([
         {mode: "agent-full-access", command: "Ship it", approvalPolicy: "never", sandboxPolicy: {type: "dangerFullAccess"}},
         {mode: "read-only", command: "resume", approvalPolicy: "on-request", sandboxPolicy: {type: "readOnly", networkAccess: false}},
+        {mode: "external-sandbox", command: "Ship it", ...hostPolicy},
     ])("applies $mode before Codex can start /goal $command", async ({mode, command, approvalPolicy, sandboxPolicy}) => {
+        vi.stubEnv("CODEX_ACP_EXTERNAL_SANDBOX", "true");
         await connect();
         await h.request("session/new", {cwd, mcpServers: []});
         if (command === "resume") {
@@ -149,15 +158,18 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         {mode: "read-only", access: "read", config: {}},
         {mode: "agent", access: "write", config: {sandbox_workspace_write: {exclude_slash_tmp: true}}},
         {mode: "workspace-write", access: "write", config: {approvals_reviewer: "user"}},
-    ])("keeps the saved model, effort and resolved $mode from cold preview through the first turn", async ({mode, access, config}) => {
+        {mode: "workspace-write", access: "external", config: {}},
+    ])("keeps the saved model, effort and resolved $mode from cold preview through the first turn ($access)", async ({mode, access, config}) => {
+        const reviewer = access === "external" ? "user" : "auto_review";
         const {resume} = await connect({codexConfig: {model_provider: "company", ...config}});
         const dir = await mkdtemp(join(tmpdir(), "stored-mode-"));
         onTestFinished(() => rm(dir, {recursive: true, force: true}));
         const path = join(dir, "rollout.jsonl");
         await writeFile(path, JSON.stringify({type: "event_msg", payload: {
             type: "thread_settings_applied", thread_id: sessionId, thread_settings: {
-                collaboration_mode: {mode: "default"}, approvals_reviewer: "auto_review",
-                permission_profile: {type: "managed", file_system: {type: "restricted", entries: [{access}]}},
+                collaboration_mode: {mode: "default"}, approvals_reviewer: reviewer,
+                permission_profile: access === "external" ? {type: "external", network: "restricted"}
+                    : {type: "managed", file_system: {type: "restricted", entries: [{access}]}},
             },
         }}));
         const saved = {modelProvider: "company", model: "advanced", reasoningEffort: "high"};
@@ -167,7 +179,7 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         resume.mockResolvedValue({
             ...codexResponse("thread/resume") as object, ...saved, thread,
             sandbox: {type: access === "read" ? "readOnly" : "workspaceWrite"},
-            approvalsReviewer: config.approvals_reviewer ?? "auto_review",
+            approvalsReviewer: config.approvals_reviewer ?? reviewer,
         });
         const params = {cwd, sessionId, additionalDirectories: ["/extra"]};
         const preview = await h.request("session/options", params);
@@ -218,7 +230,6 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         {initialMode: "read-only", modeId: "workspace-write"},
     ])("applies $modeId permissions with INITIAL_AGENT_MODE=$initialMode", async ({initialMode, modeId}) => {
         vi.stubEnv("INITIAL_AGENT_MODE", initialMode);
-        onTestFinished(() => void vi.unstubAllEnvs());
         await connect();
         const setup = await h.request("session/new", {cwd, additionalDirectories: ["/extra"], mcpServers: []});
         expect(setup.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: initialMode}));
@@ -228,6 +239,25 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
             approvalPolicy, approvalsReviewer, sandboxPolicy,
         }));
         await expect(JSON.stringify(policies, null, 2) + "\n").toMatchFileSnapshot(`data/${modeId}-mode-policy.json`);
+    });
+
+    it("previews and resumes in Host sandbox but keeps a switch to Read-only on a fork", async () => {
+        vi.stubEnv("CODEX_ACP_EXTERNAL_SANDBOX", "true");
+        vi.stubEnv("INITIAL_AGENT_MODE", "external-sandbox");
+        await connect();
+        h.setCodexResponse("thread/resume", async () => readOnly);
+        const preview = await h.request("session/options", {cwd, sessionId});
+        const resume = await h.request("session/resume", {cwd, sessionId, mcpServers: []});
+        for (const result of [preview, resume]) {
+            expect(result.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: "external-sandbox"}));
+        }
+        expect(await prompt(sessionId)).toMatchObject(hostPolicy);
+        await h.promptRunFinished();
+        await selectMode("read-only");
+        h.setCodexResponse("thread/fork", async () => ({...readOnly, thread: {...createThread(), id: "fork-id"}}));
+        const child = await h.request("session/fork", {cwd, sessionId, mcpServers: []});
+        expect(child.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: "read-only"}));
+        expect(await prompt(child.sessionId)).toMatchObject({approvalPolicy: "on-request", sandboxPolicy: {type: "readOnly"}});
     });
 
     it("honors workspace settings from config and CODEX_CONFIG when switching from read-only", async () => {
@@ -263,6 +293,35 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         const params = {cwd, mcpServers: [], ...(operation === "resume" && {sessionId})};
         await expect(h.request(`session/${operation}`, params)).rejects.toMatchObject({code: -32600});
         expect(h.backend).toHaveBeenCalledWith("thread/unsubscribe", {threadId: sessionId});
+    });
+
+    it("offers host isolation without changing the default and applies it to each fork after selection", async () => {
+        vi.stubEnv("CODEX_ACP_EXTERNAL_SANDBOX", "true");
+        await connect();
+        const setup = await h.request("session/new", {cwd, mcpServers: []});
+        expect(setup.configOptions).toContainEqual(expect.objectContaining({
+            [idKey]: "mode", currentValue: "agent",
+            options: expect.arrayContaining([expect.objectContaining({value: "external-sandbox"})]),
+        }));
+        await selectMode("external-sandbox");
+        const turn = await prompt(sessionId);
+        expect(turn).toMatchObject(hostPolicy);
+        expect(turn).not.toHaveProperty("permissions");
+        await h.promptRunFinished();
+
+        const fork = vi.fn(async ({threadId}) => ({
+            ...readOnly, thread: {...createThread(), id: threadId + "-fork"}, activePermissionProfile: {id: ":read-only"},
+        }));
+        h.setCodexResponse("thread/fork", fork);
+        const child = await h.request("session/fork", {cwd, sessionId, mcpServers: []});
+        expect(fork.mock.calls[0]![0]).not.toHaveProperty("permissions");
+        expect(h.backend).toHaveBeenCalledWith("thread/settings/update", {threadId: child.sessionId, ...hostPolicy});
+        expect(child.configOptions).toContainEqual(expect.objectContaining({[idKey]: "mode", currentValue: "external-sandbox"}));
+        expect(await prompt(child.sessionId)).toMatchObject(hostPolicy);
+
+        h.setCodexResponse("thread/settings/update", async () => { throw new Error("Host isolation unavailable"); });
+        await expect(h.request("session/fork", {cwd, sessionId: child.sessionId, mcpServers: []})).rejects.toThrow();
+        expect(h.backend).toHaveBeenCalledWith("thread/unsubscribe", {threadId: child.sessionId + "-fork"});
     });
 
     it("releases the fork if Codex substitutes a writable profile for Read-only", async () => {
