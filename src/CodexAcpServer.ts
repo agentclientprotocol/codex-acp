@@ -163,6 +163,7 @@ import {ImageGenerationReporter} from "./tool-calls/reporters/ImageGenerationRep
 import {ImageViewReporter} from "./tool-calls/reporters/ImageViewReporter";
 import {McpToolReporter} from "./tool-calls/reporters/McpToolReporter";
 import {PlanReviewReporter} from "./tool-calls/reporters/PlanReviewReporter";
+import {SleepReporter} from "./tool-calls/reporters/SleepReporter";
 import {SubagentActivityReporter} from "./tool-calls/reporters/SubagentActivityReporter";
 import {WebSearchReporter} from "./tool-calls/reporters/WebSearchReporter";
 import {
@@ -5188,7 +5189,6 @@ export class CodexAcpServer {
                 return this.replayedUserMessageUpdates(item, sessionState.clientCapabilities);
             case "hookPrompt":
             case "functionCallOutput":
-            case "sleep":
                 return [];
             case "subAgentActivity":
                 return [renderer.render(SubagentActivityReporter.activity(item, "completed", "start"))];
@@ -5218,6 +5218,8 @@ export class CodexAcpServer {
                 return [renderer.render(sessionState.subagents.legacyCollaborationStarted(item))];
             case "webSearch":
                 return [renderer.render(WebSearchReporter.history(item))];
+            case "sleep":
+                return [renderer.render(SleepReporter.history(item))];
             case "imageView":
                 return [renderer.render(ImageViewReporter.viewed(item))];
             case "imageGeneration":
