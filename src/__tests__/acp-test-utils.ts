@@ -13,7 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import {AgentMode} from "../AgentMode";
 import {DEFAULT_COLLABORATION_MODE} from "../CollaborationModeConfig";
-import {afterEach, beforeEach, expect, vi} from "vitest";
+import {afterEach, beforeEach, expect, onTestFinished, vi} from "vitest";
 import type {Model, ReasoningEffortOption, Turn} from "../app-server/v2";
 import {CodexSubagentEventRouter} from "../subagents/CodexSubagentEventRouter";
 import {CodexEventHandler, SessionFailureIds} from "../CodexEventHandler";
@@ -216,6 +216,18 @@ export function createTestFixture(): TestFixture {
         connection: codexConnection.connection,
         getExitCode: () => codexConnection.process.exitCode
     });
+}
+
+export function createSymlinkedMacWorkspace() {
+    const platform = vi.spyOn(os, "platform").mockReturnValue("darwin");
+    onTestFinished(() => platform.mockRestore());
+    const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "codex-acp-workspace-")));
+    onTestFinished(() => removeDirectoryWithRetry(dir));
+    const project = path.join(dir, "project");
+    const alias = path.join(dir, "alias");
+    fs.mkdirSync(project);
+    fs.symlinkSync(project, alias, "junction");
+    return {project, alias};
 }
 
 function createTestCodexHome(): string {

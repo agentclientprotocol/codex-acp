@@ -1,5 +1,6 @@
 import os from "node:os";
-import type {ModeConfig, RestoredPermissions} from "./AgentMode";
+import {RequestError} from "@agentclientprotocol/sdk/unstable";
+import type {AgentMode, ModeConfig, RestoredPermissions} from "./AgentMode";
 import type {ModeKind} from "./app-server/ModeKind";
 import type {
     Model,
@@ -11,10 +12,25 @@ import type {SessionInstructions} from "./ClientSystemPrompt";
 import type {McpStartupFailure} from "./mcp/McpStartupTracker";
 import {canonicalCwds} from "./SessionIndexWorktrees";
 
+/** Recovery and named profiles reload project settings, which can differ across symlink targets. */
+function resolveWorkspaceAlias(cwd: string, previousCwd?: string) {
+    const resolvedCwd = os.platform() === "darwin" ? canonicalCwds(cwd)[1] : undefined;
+    if (previousCwd && resolvedCwd !== previousCwd) {
+        throw RequestError.invalidRequest(undefined, "The workspace symlink changed. Reopen the session to load its settings.");
+    }
+    return resolvedCwd;
+}
+
+export function sessionPermissionSettings(mode: AgentMode | null, cwd: string, resolvedCwd?: string) {
+    if (!mode?.permissionProfileId || !resolvedCwd) return mode?.permissionSettings;
+    resolveWorkspaceAlias(cwd, resolvedCwd);
+    return {...mode.permissionSettings, cwd};
+}
+
 export function sessionWorkspace(cwd: string, additionalDirectories: string[], previousCwd?: string) {
     // macOS Seatbelt rejects symlinked writable roots. Keep the requested cwd for project trust,
     // but bind commands and their workspace root to the same directory when the session opens.
-    const resolvedCwd = previousCwd ?? (os.platform() === "darwin" ? canonicalCwds(cwd)[1] : undefined);
+    const resolvedCwd = resolveWorkspaceAlias(cwd, previousCwd);
     return {
         runtimeWorkspaceRoots: [resolvedCwd ?? cwd, ...additionalDirectories],
         additionalDirectories,

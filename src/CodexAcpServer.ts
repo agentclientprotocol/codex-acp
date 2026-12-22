@@ -3751,7 +3751,7 @@ export class CodexAcpServer {
     private async saveMode(state: SessionState, mode: AgentMode): Promise<void> {
         // An unloaded thread receives the mode on its next turn.
         if (this.recovery !== null && !this.recovery.sessionIsLive(state)) return;
-        await this.runWithProcessCheck(() => this.codexAcpClient.setThreadDefaults(state.sessionId, mode));
+        await this.runWithProcessCheck(() => this.codexAcpClient.setPermissionMode(state, mode));
     }
 
     private changeLocalConfigOption(state: SessionOptionState, params: acp.InitialSessionConfigOption, preferredEffort?: string): void {

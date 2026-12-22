@@ -102,7 +102,9 @@ After the check, Codex drops the writable roots, and the workspace roots grant t
 
 Session setup passes `additionalDirectories` alongside `cwd` as `runtimeWorkspaceRoots`, so Codex applies the thread's permissions to the extra directories.
 
-On macOS, the Codex sandbox can reject a writable root that contains a symlink. The adapter resolves the project's `cwd` when the session opens and uses that directory for the primary workspace root, prompts and goals, even if the symlink changes later. Project settings and trust checks still use the requested path. The adapter leaves symlinks in `additionalDirectories` and configured `writable_roots` for Codex to handle.
+On macOS, the Codex sandbox can reject a writable root that contains a symlink. The adapter resolves the project's `cwd` when the session opens and uses that directory for the primary workspace root, prompts and goals. It leaves symlinks in `additionalDirectories` and configured `writable_roots` for Codex to handle.
+
+Project settings, trust checks and named permission profiles still use the requested path. If the link disappears or points elsewhere, ordinary commands keep running in the original directory. Selecting or reapplying a named profile and recovering from an app-server restart require reopening the session, since these operations reload project settings.
 
 Until a mode is explicitly selected, prompts and goals send no `sandboxPolicy`, `permissions` or approval settings. The thread keeps what Codex resolved from the configuration, including restrictions the picker cannot express.
 
@@ -112,9 +114,9 @@ After a mode is selected, ordinary prompts and goals use the same permission set
 - `read-only`, `agent-full-access` and `external-sandbox` send their fixed sandbox policy.
 - A custom profile sends its ID as `permissions` without a `sandboxPolicy`. Custom modes take `approval_policy` and `approvals_reviewer` from the workspace configuration. Absent or null values default to `on-request` and `user`. The previous turn's approval overrides do not change these defaults.
 
-Ordinary prompts pass these settings on `turn/start`. Each prompt sends `cwd` and the additional directories as `runtimeWorkspaceRoots`, so a live resume drops directories the client removed. Workspace-write modes include configured writable roots in that list so managed `allowed_permission_profiles` accepts them.
+Ordinary prompts pass these settings on `turn/start`. Each prompt sends `cwd` and the additional directories as `runtimeWorkspaceRoots`, so a live resume drops directories the client removed. For a symlinked macOS project, the adapter sends those roots on the local execution environment so Codex can look up profiles through the requested path. Workspace-write modes include configured writable roots in that list so managed `allowed_permission_profiles` accepts them.
 
-Codex starts [goal turns](air-extensions.md#goal) itself. Before `/goal <objective>` or `/goal resume`, the adapter applies the selected mode with `thread/settings/update` and waits for success before sending `thread/goal/set`. The same applies to `_session/goal` actions `set` and `resume`. This update uses the thread's existing workspace roots. If Codex rejects the permissions, the request fails and the adapter does not start or resume the goal. Pausing and clearing a goal leave permissions unchanged.
+Codex starts [goal turns](air-extensions.md#goal) itself. Before `/goal <objective>` or `/goal resume`, the adapter applies the selected mode with `thread/settings/update` and waits for success before sending `thread/goal/set`. The same applies to `_session/goal` actions `set` and `resume`. On macOS, a symlinked workspace also needs a working directory update after the profile lookup. These updates use the thread's existing workspace roots. If Codex rejects the permissions, the request fails and the adapter does not start or resume the goal. Pausing and clearing a goal leave permissions unchanged.
 
 On `session/fork`, the adapter sends `thread/fork` without access settings, so the fork inherits the source thread's permissions. The exception is a source session that is open in this adapter process and in which the client explicitly selected a mode. In that case `thread/fork` receives the selected mode's profile, approval policy and reviewer. For a configured workspace sandbox, the adapter sends `sandbox: "workspace-write"` because `:workspace` ignores `[sandbox_workspace_write]`. If Codex substitutes another profile, the adapter releases the fork and returns `-32600`.
 

@@ -76,10 +76,13 @@ import {CodexSubagentSubscriptions} from "./subagents/CodexSubagentSubscriptions
 import type {SubagentProtocol} from "./subagents/AcpSubagents";
 import {forkSession as runForkSession, type SessionForkDependencies} from "./SessionFork";
 import {
-    sessionHistoryMetadata, sessionWorkspace, type SessionMetadata, type SessionMetadataWithThread, type SessionOptionMetadata,
+    sessionHistoryMetadata, sessionPermissionSettings, sessionWorkspace,
+    type SessionMetadata, type SessionMetadataWithThread, type SessionOptionMetadata,
 } from "./SessionMetadata";
 import {StoredSessionSettings} from "./StoredSessionSettings";
-import {onlySkillsInRoots, selectedCapabilityRoots, skillRootDirectory, skillRootsOf, ThreadSkillRoots} from "./SkillRoots";
+import {
+    LOCAL_ENVIRONMENT_ID, onlySkillsInRoots, selectedCapabilityRoots, skillRootDirectory, skillRootsOf, ThreadSkillRoots,
+} from "./SkillRoots";
 import {isArchivedRolloutPath} from "./SessionIndexMutations";
 import {runAccountLogin} from "./CodexAccountLogin";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
@@ -1327,7 +1330,9 @@ export class CodexAcpClient {
             const start = Symbol("goalStart");
             session.pendingGoalStart = start;
             try {
-                await this.setThreadDefaults(threadId, mode, session.resolvedCwd);
+                if (mode) await this.setPermissionMode(session, mode);
+                // Codex 0.166 lacks environments on thread/settings/update. Set cwd after the profile lookup.
+                if (session.resolvedCwd) await this.codexClient.threadSettingsUpdate({threadId, cwd: session.resolvedCwd});
                 if (options.signal?.aborted || session.pendingGoalStart !== start) return null;
             } finally {
                 if (session.pendingGoalStart === start) delete session.pendingGoalStart;
@@ -1677,13 +1682,16 @@ export class CodexAcpClient {
         // Codex treats configured writable roots as workspace roots, and a managed profile allowlist rejects
         // writable roots outside them. See docs/permissions.md.
         const writableRoots = agentMode?.sandboxPolicy?.type === "workspaceWrite" ? agentMode.sandboxPolicy.writableRoots : [];
+        // A live resume can keep old roots. Send the current set separately from persistent write grants.
+        const runtimeWorkspaceRoots = [...new Set([resolvedCwd ?? cwd, ...additionalDirectories, ...writableRoots])];
         return await this.runPromptTurn({
             threadId: request.sessionId,
             input: input,
-            // A live resume can keep old roots. Send the current set separately from persistent write grants.
-            ...(resolvedCwd && {cwd: resolvedCwd}),
-            runtimeWorkspaceRoots: [...new Set([resolvedCwd ?? cwd, ...additionalDirectories, ...writableRoots])],
-            ...agentMode?.permissionSettings,
+            // Codex loads named profiles from cwd. Only the execution environment needs the real path.
+            ...(resolvedCwd
+                ? {environments: [{environmentId: LOCAL_ENVIRONMENT_ID, cwd: resolvedCwd, runtimeWorkspaceRoots}]}
+                : {runtimeWorkspaceRoots}),
+            ...sessionPermissionSettings(agentMode, cwd, resolvedCwd),
             summary: disableSummary ? "none" : "auto",
             effort: effort,
             model: modelId.model,
@@ -1715,8 +1723,8 @@ export class CodexAcpClient {
         return null;
     }
 
-    async setThreadDefaults(threadId: string, mode: AgentMode | null, cwd?: string): Promise<void> {
-        await this.codexClient.threadSettingsUpdate({threadId, ...mode?.permissionSettings, ...(cwd && {cwd})});
+    async setPermissionMode({sessionId, cwd, resolvedCwd}: SessionState, mode: AgentMode): Promise<void> {
+        await this.codexClient.threadSettingsUpdate({threadId: sessionId, ...sessionPermissionSettings(mode, cwd, resolvedCwd)});
     }
 
     async setCollaborationMode(sessionId: string, mode: ModeKind, currentModelId: string): Promise<void> {

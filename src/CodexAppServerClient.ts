@@ -98,6 +98,7 @@ import type {
     ToolRequestUserInputParams,
     ToolRequestUserInputResponse,
     TurnCompletedNotification,
+    TurnEnvironmentParams,
     TurnInterruptParams,
     TurnInterruptResponse,
     TurnStartParams,
@@ -1511,7 +1512,9 @@ export type ExperimentalThreadStartParams = ThreadStartParams & ExperimentalPerm
     selectedCapabilityRoots?: SelectedCapabilityRoot[] | null;
 };
 export type ExperimentalThreadResumeParams = ThreadResumeParams & ExperimentalPermissionParams;
-export type ExperimentalTurnStartParams = TurnStartParams & ExperimentalPermissionParams;
+export type ExperimentalTurnStartParams = TurnStartParams & ExperimentalPermissionParams & {
+    environments?: TurnEnvironmentParams[];
+};
 export type ExperimentalThreadSettingsUpdateParams = Pick<ExperimentalTurnStartParams,
     "threadId" | "cwd" | "approvalPolicy" | "approvalsReviewer" | "sandboxPolicy" | "permissions"
 > & {collaborationMode?: ThreadSettings["collaborationMode"] | null};

@@ -1,9 +1,9 @@
-import {mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile} from "node:fs/promises";
-import os, {homedir, tmpdir} from "node:os";
+import {mkdtemp, rm, symlink, unlink, writeFile} from "node:fs/promises";
+import {homedir, tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {afterEach, describe, expect, it, onTestFinished, vi} from "vitest";
 import {OPENAI_PROVIDER_ID} from "../../CodexAcpClient";
-import {createTestModel, deferred} from "../acp-test-utils";
+import {createSymlinkedMacWorkspace, createTestModel, deferred} from "../acp-test-utils";
 import {codexResponse, connectSession, createThread, createThreadGoal, createTurn, cwd, sessionId, turnCompleted, turnStarted, userMessageItem, type PromptSession} from "./v2-prompt-harness";
 
 vi.mock("../../ModelCatalog", async (importOriginal) => ({
@@ -267,31 +267,40 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         expect(await prompt(child.sessionId)).toMatchObject({approvalPolicy: "on-request", sandboxPolicy: {type: "readOnly"}});
     });
 
-    it("keeps macOS goals and prompts in the workspace opened through a symlink", async () => {
-        const platform = vi.spyOn(os, "platform").mockReturnValue("darwin");
-        onTestFinished(() => platform.mockRestore());
-        const dir = await realpath(await mkdtemp(join(tmpdir(), "codex-acp-workspace-")));
-        onTestFinished(() => rm(dir, {recursive: true, force: true}));
-        const project = join(dir, "project");
-        const alias = join(dir, "alias");
-        await mkdir(project);
-        await symlink(project, alias, "junction");
-
+    async function openSymlinkedProject() {
+        const {alias, project} = createSymlinkedMacWorkspace();
         const {start} = await connect();
         h.setCodexResponse("config/read", async () => ({config: {projects: {[alias]: {trust_level: "untrusted"}}}}));
+        h.setCodexResponse("permissionProfile/list", async () => ({data: [{id: "review", allowed: true}], nextCursor: null}));
         await h.request("session/new", {cwd: alias, mcpServers: []});
-        const [request] = start.mock.calls[0]!;
+        return {alias, project, request: start.mock.calls[0]![0]};
+    }
+
+    it("keeps macOS goals and prompts in the workspace opened through a symlink", async () => {
+        const {alias, project, request} = await openSymlinkedProject();
         expect(request).toMatchObject({cwd: alias, runtimeWorkspaceRoots: [project]});
         expect(request.config).not.toHaveProperty("projects");
 
         await unlink(alias);
-        await symlink(dir, alias, "junction");
         await runGoal("Ship it");
         expect(h.backend).toHaveBeenCalledWith("thread/settings/update", {threadId: sessionId, cwd: project});
-
         const turn = await prompt(sessionId);
-        expect(turn).toMatchObject({cwd: project, runtimeWorkspaceRoots: [project]});
+        expect(turn["environments"]).toEqual([{environmentId: "local", cwd: project, runtimeWorkspaceRoots: [project]}]);
         expectInheritedPermissions(turn);
+    });
+
+    it("loads named profiles through the original macOS project path until its target changes", async () => {
+        const {alias, project} = await openSymlinkedProject();
+        await selectMode("permission-profile:review");
+        const profile = {cwd: alias, permissions: "review"};
+        expect(h.backend).toHaveBeenCalledWith("thread/settings/update", expect.objectContaining(profile));
+        expect(await prompt(sessionId)).toMatchObject({...profile, environments: [{cwd: project}]});
+        await h.promptRunFinished();
+
+        await unlink(alias);
+        await symlink(resolve(project, ".."), alias, "junction");
+        await expect(prompt(sessionId)).rejects.toMatchObject({code: -32600});
+        expect(h.turnStartParams).toHaveLength(1);
     });
 
     it("honors workspace settings from config and CODEX_CONFIG when switching from read-only", async () => {
