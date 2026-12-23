@@ -94,6 +94,7 @@ import type {
     ThreadItemEntry,
     ThreadItemsListResponse,
     Turn,
+    TurnInterruptParams,
     TurnStatus,
     UserInput
 } from "./app-server/v2";
@@ -552,7 +553,7 @@ interface ActivePrompt {
     interactionSignal: AbortSignal;
     /** Set by plain `session/cancel` so the plan-review branch can detect cancellation without `signal` being aborted. */
     cancelRequested: boolean;
-    currentTurn: { threadId: string, turnId: string } | null;
+    currentTurn: TurnInterruptParams | null;
     requestCancel: () => void;
     requestClose: () => void;
     complete: () => void;
@@ -942,27 +943,28 @@ export class CodexAcpServer {
         return this.codexAcpClient.turnInterrupt({threadId, turnId});
     }
 
-    private async interruptStandardChildren(
+    private async interruptChildren(
         session: SessionState,
         requireStopped = false,
         includeBackground = this.protocolVersion === 1 || this.sessionIsClosing(session.sessionId),
     ): Promise<void> {
-        if (!(session.subagents instanceof StandardSubagentEventRouter)) return;
-        const router = session.subagents;
-        const turns = router.activeTurns(includeBackground);
-        router.cancelInteractions(includeBackground ? undefined : new Set(turns.map(turn => turn.threadId)));
+        const router = session.subagents instanceof StandardSubagentEventRouter ? session.subagents : null;
+        // Without standard child sessions, use Codex's live turns and skip threads opened as independent roots.
+        const turns = router?.activeTurns(includeBackground) ?? this.codexAcpClient.subagentThreadIds(session.sessionId)
+            .filter(threadId => !this.sessions.has(threadId))
+            .map(threadId => ({threadId, turnId: this.codexAcpClient.appServerClient.runningTurnId(threadId)}));
+        router?.cancelInteractions(includeBackground ? undefined : new Set(turns.map(turn => turn.threadId)));
         let failed = false;
-        await Promise.all(turns.map(async turn => {
+        await Promise.all(turns.map(async ({threadId, turnId}) => {
+            if (turnId == null) return;
             try {
-                const turnId = turn.turnId;
-                if (turnId === null) return;
-                router.closeWorkRequests(turn.threadId, turnId);
-                await this.interruptTurn(session, turn.threadId, turnId);
+                router?.closeWorkRequests(threadId, turnId);
+                await this.interruptTurn(session, threadId, turnId);
             } catch (error) {
                 // A child can finish independently while close is in flight.
                 if (isNoActiveTurnError(error) || isThreadNotFoundError(error) || isThreadNotLoadedError(error)) return;
                 failed = true;
-                logger.error(`Failed to interrupt child ${turn.threadId}`, error);
+                logger.error(`Failed to interrupt child ${threadId}`, error);
             }
         }));
         if (requireStopped && failed) {
@@ -970,9 +972,17 @@ export class CodexAcpServer {
         }
     }
 
-    private observeSubagentWorkEnd(sessionId: string, event: ServerNotification): void {
-        const router = this.sessions.get(sessionId)?.subagents;
-        if (router instanceof StandardSubagentEventRouter) router.observeWorkEnd(event);
+    private observeSubagentWork(sessionId: string, event: ServerNotification, prompt?: ActivePrompt): void {
+        const session = this.sessions.get(sessionId);
+        if (!session) return;
+        const router = session.subagents instanceof StandardSubagentEventRouter ? session.subagents : null;
+        router?.observeWorkEnd(event);
+        // Codex can announce a child before it starts its turn. Only stop work from the cancelled v1 prompt.
+        if (this.protocolVersion !== 1 || event.method !== "turn/started" || !prompt?.interactionSignal.aborted) return;
+        const {threadId, turn} = event.params;
+        if (!prompt.currentTurn || turn.rootTurnId !== prompt.currentTurn.turnId || this.sessions.has(threadId)) return;
+        router?.closeWorkRequests(threadId, turn.id);
+        void this.requestTurnInterrupt(session, {threadId, turnId: turn.id}, "Cancel");
     }
 
     private async initializeClient(
@@ -1936,7 +1946,7 @@ export class CodexAcpServer {
                 const state = await ready;
                 return state?.subagents.withUserAction?.(childId, itemId, request, turnId) ?? request();
             },
-            event => this.observeSubagentWorkEnd(sessionId, event),
+            event => this.observeSubagentWork(sessionId, event),
         );
     }
 
@@ -2687,7 +2697,7 @@ export class CodexAcpServer {
             ...(standard && {
                 stopBackgroundWork: async () => {
                     // The children first, also the ones in the background: a subagent's terminals are stopped with the session's.
-                    await this.interruptStandardChildren(sessionState, false, true);
+                    await this.interruptChildren(sessionState, false, true);
                     // The router has no event for "no child turn runs". A child that still runs after the wait stops the rewind.
                     const deadline = Date.now() + SUBAGENT_STOP_TIMEOUT_MS;
                     while (sessionState.subagents.hasOutstanding() && Date.now() < deadline) {
@@ -2820,7 +2830,7 @@ export class CodexAcpServer {
             // Same as `session/cancel`: drop every v2 prompt still queued for this session first.
             this.cancelQueuedV2Prompts(params.sessionId);
             if (sessionState) {
-                await this.interruptSessionTurn(sessionState, "Close", true);
+                await this.interruptSessionTurn(sessionState, "Close");
                 sessionState.promptSuggestions?.invalidate();
             } else {
                 logger.log("Close request received for unknown local session", {sessionId: params.sessionId});
@@ -5481,11 +5491,9 @@ export class CodexAcpServer {
             }
             logger.log("Prompt request cancelled", {sessionId: sessionState.sessionId});
             activePrompt.requestCancel();
-            const turn = activePrompt.currentTurn;
-            if (!turn) {
-                return;
-            }
-            void this.requestTurnInterrupt(sessionState, turn.threadId, turn.turnId, "Cancel");
+            if (!activePrompt.currentTurn) return;
+            void this.interruptChildren(sessionState);
+            void this.requestTurnInterrupt(sessionState, activePrompt.currentTurn, "Cancel");
         };
 
         if (signal.aborted) {
@@ -5495,14 +5503,6 @@ export class CodexAcpServer {
 
         signal.addEventListener("abort", onAbort, {once: true});
         return () => signal.removeEventListener("abort", onAbort);
-    }
-
-    private createPendingTurnStart(): PendingTurnStart {
-        let resolve: (turnId: string | null) => void = () => {};
-        const promise = new Promise<string | null>((innerResolve) => {
-            resolve = innerResolve;
-        });
-        return {promise, resolve};
     }
 
     /**
@@ -5558,25 +5558,15 @@ export class CodexAcpServer {
         cancellers.clear();
     }
 
-    private async interruptPromptTurn(
-        sessionState: SessionState,
-        turn: { threadId: string, turnId: string },
-        requestName: "Cancel" | "Close",
-    ): Promise<void> {
+    private async interruptLateStartedTurn(sessionState: SessionState, turn: TurnInterruptParams): Promise<void> {
         const activePrompt = this.activePrompts.get(sessionState.sessionId);
-        this.codexAcpClient.markTurnStale({
-            threadId: turn.threadId,
-            turnId: turn.turnId,
-        });
+        this.codexAcpClient.markTurnStale(turn);
         try {
-            await this.interruptStandardChildren(sessionState);
+            await this.interruptChildren(sessionState);
             if (this.activePrompts.get(sessionState.sessionId) !== activePrompt) return;
-            await this.requestTurnInterrupt(sessionState, turn.threadId, turn.turnId, requestName);
+            await this.requestTurnInterrupt(sessionState, turn, "Close");
         } finally {
-            this.codexAcpClient.resolveTurnInterrupted({
-                threadId: turn.threadId,
-                turnId: turn.turnId,
-            });
+            this.codexAcpClient.resolveTurnInterrupted(turn);
         }
     }
 
@@ -5590,8 +5580,7 @@ export class CodexAcpServer {
      */
     private async requestTurnInterrupt(
         sessionState: SessionState,
-        threadId: string,
-        completionTurnId: string,
+        {threadId, turnId: completionTurnId}: TurnInterruptParams,
         requestName: "Cancel" | "Close",
     ): Promise<boolean> {
         if (this.recovery !== null && !this.turnAppServerIsLive(threadId)) {
@@ -5651,10 +5640,6 @@ export class CodexAcpServer {
         return sessionState === undefined ? this.recovery.isReady() : this.recovery.sessionIsLive(sessionState);
     }
 
-    private interruptLateStartedTurn(sessionState: SessionState, turn: { threadId: string, turnId: string }): void {
-        void this.interruptPromptTurn(sessionState, turn, "Close");
-    }
-
     private promptShouldStop(sessionId: string, activePrompt: ActivePrompt): boolean {
         return activePrompt.signal.aborted || this.activePrompts.get(sessionId) !== activePrompt || this.sessionIsClosing(sessionId);
     }
@@ -5662,73 +5647,42 @@ export class CodexAcpServer {
     private async interruptSessionTurn(
         sessionState: SessionState,
         requestName: "Cancel" | "Close",
-        resolveInterruptedTurn: boolean,
         stopCodexTurn = this.protocolVersion === 2,
     ): Promise<void> {
-        const activePrompt = this.activePrompts.get(sessionState.sessionId);
         // Capture the target before waiting for descendants. A later turn must not inherit this cancel.
         const {sessionId} = sessionState;
-        if (stopCodexTurn || requestName === "Close") delete sessionState.pendingGoalStart;
+        const activePrompt = this.activePrompts.get(sessionId);
+        const closing = requestName === "Close";
+        if (stopCodexTurn || closing) delete sessionState.pendingGoalStart;
         const runtimeTurn = stopCodexTurn && !activePrompt ? sessionState.codexReportedRunningTurnId : null;
-        if (runtimeTurn != null && requestName === "Cancel") {
+        if (runtimeTurn != null && !closing) {
             if (this.stoppingRuntimeTurns.get(sessionId)?.turnId === runtimeTurn) return;
             const slot = this.acquireTurnStartReservation(sessionId);
             this.stoppingRuntimeTurns.set(sessionId, {turnId: runtimeTurn, release: () => { void slot.wait.then(slot.release); }});
         }
-        await this.interruptStandardChildren(sessionState, this.protocolVersion === 2 && requestName === "Close");
-        if (this.activePrompts.get(sessionState.sessionId) !== activePrompt) return;
-        const turnId = runtimeTurn ?? await this.getInterruptibleTurnId(sessionState, requestName);
-        if (!turnId || this.activePrompts.get(sessionState.sessionId) !== activePrompt) {
-            return;
+        await this.interruptChildren(sessionState, this.protocolVersion === 2 && closing);
+        if (this.activePrompts.get(sessionId) !== activePrompt) return;
+        let turnId = runtimeTurn ?? sessionState.currentTurnId;
+        if (!turnId) {
+            const pending = this.pendingTurnStarts.get(sessionId);
+            if (closing && pending) return pending.resolve(null);
+            turnId = await pending?.promise ?? null;
+            if (!turnId) {
+                logger.log(`${requestName} request rejected: no current turn`, {sessionId});
+                return;
+            }
+            if (this.activePrompts.get(sessionId) !== activePrompt) return;
         }
 
-        logger.log(`${requestName} session requested`, {
-            sessionId: sessionState.sessionId,
-            currentTurnId: turnId,
-        });
-        if (resolveInterruptedTurn) {
-            this.codexAcpClient.markTurnStale({
-                threadId: sessionState.sessionId,
-                turnId,
-            });
-        }
+        logger.log(`${requestName} session requested`, {sessionId, currentTurnId: turnId});
+        const turn = {threadId: sessionId, turnId};
+        if (closing) this.codexAcpClient.markTurnStale(turn);
         try {
-            const accepted = await this.requestTurnInterrupt(sessionState, sessionState.sessionId, turnId, requestName);
+            const accepted = await this.requestTurnInterrupt(sessionState, turn, requestName);
             if (!accepted && runtimeTurn != null) this.releaseRuntimeTurn(sessionId, runtimeTurn);
         } finally {
-            if (resolveInterruptedTurn) {
-                this.codexAcpClient.resolveTurnInterrupted({
-                    threadId: sessionState.sessionId,
-                    turnId,
-                });
-            }
+            if (closing) this.codexAcpClient.resolveTurnInterrupted(turn);
         }
-    }
-
-    private async getInterruptibleTurnId(
-        sessionState: SessionState,
-        requestName: "Cancel" | "Close",
-    ): Promise<string | null> {
-        if (sessionState.currentTurnId) {
-            return sessionState.currentTurnId;
-        }
-
-        const pendingTurnStart = this.pendingTurnStarts.get(sessionState.sessionId);
-        if (!pendingTurnStart) {
-            logger.log(`${requestName} request rejected: no current turn`, {sessionId: sessionState.sessionId});
-            return null;
-        }
-
-        if (requestName === "Close") {
-            pendingTurnStart.resolve(null);
-            return null;
-        }
-
-        const turnId = await pendingTurnStart.promise;
-        if (!turnId) {
-            logger.log(`${requestName} request rejected: no current turn`, {sessionId: sessionState.sessionId});
-        }
-        return turnId;
     }
 
     /** Offers ordinary input to the active turn; commands wait for their own execution slot. */
@@ -5866,7 +5820,7 @@ export class CodexAcpServer {
             // a definitive end without insertion settles the request. Never interrupt an adopted turn.
             const interruptPendingInsertion = () => {
                 if (requestCancelHandled && !inserted && startedTurn !== null && !startedTurn.adopted) {
-                    void this.requestTurnInterrupt(sessionState, startedTurn.threadId, startedTurn.turnId, "Cancel");
+                    void this.requestTurnInterrupt(sessionState, startedTurn, "Cancel");
                 }
             };
             const dropPendingRequest = () => {
@@ -6059,12 +6013,12 @@ export class CodexAcpServer {
         sessionState.interruptTurnId = null;
         const activePrompt = this.trackActivePrompt(params.sessionId, this.availableCommands.classifyPrompt(params.prompt));
         let pendingTurnStart: PendingTurnStart | null = null;
-        const ensurePendingTurnStart = (): PendingTurnStart => {
-            if (pendingTurnStart === null) {
-                pendingTurnStart = this.createPendingTurnStart();
-                this.pendingTurnStarts.set(params.sessionId, pendingTurnStart);
-            }
-            return pendingTurnStart;
+        const onTurnStartPending = () => {
+            this.beginPromptTokenUsage(sessionState);
+            if (pendingTurnStart) return;
+            const [promise, resolve] = createDeferred<string | null>();
+            pendingTurnStart = {promise, resolve};
+            this.pendingTurnStarts.set(params.sessionId, pendingTurnStart);
         };
         const disposePromptRequestCancellation = this.observePromptRequestCancellation(signal, sessionState, activePrompt);
         let eventHandler: CodexEventHandler | null = null;
@@ -6078,9 +6032,7 @@ export class CodexAcpServer {
         const interactionConnection = this.recovery === null
             ? this.connection
             : lossAwareConnection(this.connection, appServerLost.signal);
-        const subagentWaitSignal = this.recovery === null
-            ? activePrompt.signal
-            : AbortSignal.any([activePrompt.signal, appServerLost.signal]);
+        const subagentWaitSignal = AbortSignal.any([activePrompt.interactionSignal, appServerLost.signal]);
         let pendingInsertion = insertion;
         const clearRecoveredSessionFailure = async (handler: CodexEventHandler): Promise<void> => {
             await handler.completeSuccessfulTurn(sessionState.currentTurnId);
@@ -6152,10 +6104,19 @@ export class CodexAcpServer {
                 activePrompt.interactionSignal,
                 toolCallRenderer,
             );
+            const protocol = this.subagentProtocol;
             const observeInteraction = async (event: ServerNotification): Promise<void> => {
                 const threadId = (event.params as {threadId?: unknown}).threadId;
-                if (sessionState.subagents instanceof StandardSubagentEventRouter
-                    && typeof threadId === "string" && threadId !== sessionState.sessionId) return;
+                if (typeof threadId === "string" && threadId !== sessionState.sessionId) {
+                    if (protocol === "standard") return;
+                    // Track commands even when the child is hidden or AIR is still waiting for its activity path.
+                    if (!sessionState.subagents.isNativeSubagentThread(threadId)) {
+                        await sessionState.asyncTasks.handleNotification(event, null);
+                    }
+                    if (protocol === "hidden") {
+                        event = {...event, params: {...event.params, threadId: sessionState.sessionId}} as ServerNotification;
+                    }
+                }
                 permissionContext.handleNotification(event);
             };
             const resolvePendingInsertion = async (): Promise<void> => {
@@ -6208,11 +6169,11 @@ export class CodexAcpServer {
                 },
                 this.routeChildApprovals(approvalHandler),
                 this.routeChildElicitations(elicitationHandler),
-                this.subagentProtocol,
+                protocol,
                 observeInteraction,
                 childThreadId => promptEventHandler.waitForNativeSubagentSession(childThreadId),
                 (childId, itemId, request, turnId) => sessionState.subagents.withUserAction?.(childId, itemId, request, turnId) ?? request(),
-                event => this.observeSubagentWorkEnd(params.sessionId, event));
+                event => this.observeSubagentWork(params.sessionId, event, activePrompt));
 
             if (activePrompt.signal.aborted) {
                 return cancelledPromptResponse();
@@ -6220,17 +6181,14 @@ export class CodexAcpServer {
 
             const commandPromise = promptCommands.tryHandleCommand(params.prompt, sessionState, {
                 signal: activePrompt.interactionSignal,
-                onTurnStartPending: () => {
-                    this.beginPromptTokenUsage(sessionState);
-                    ensurePendingTurnStart();
-                },
+                onTurnStartPending,
                 onTurnStarted: (turnId, threadId) => {
                     const turn = {threadId, turnId};
                     activePrompt.currentTurn = turn;
                     sessionState.hasTurn = true;
                     insertion?.onTurnStarted?.({...turn, adopted: false, cursor: false});
                     if (this.promptShouldStop(params.sessionId, activePrompt)) {
-                        this.interruptLateStartedTurn(sessionState, turn);
+                        void this.interruptLateStartedTurn(sessionState, turn);
                         return;
                     }
                     sessionState.currentTurnId = turnId;
@@ -6315,8 +6273,7 @@ export class CodexAcpServer {
             }
             const agentMode = AgentMode.selected(sessionState);
             const serviceTier = resolveServiceTier(sessionState.speedTier, sessionState.currentModelSpeedTiers);
-            this.beginPromptTokenUsage(sessionState);
-            ensurePendingTurnStart();
+            onTurnStartPending();
             // Snapshot right before dispatch (no await in between): if a turn is already
             // running here, it is unowned (this prompt hasn't started one yet) and already sent
             // its own `running`.
@@ -6338,7 +6295,7 @@ export class CodexAcpServer {
                         sessionState.hasTurn = true;
                         insertion?.onTurnStarted?.({...turn, adopted, cursor});
                         if (this.promptShouldStop(params.sessionId, activePrompt)) {
-                            this.interruptLateStartedTurn(sessionState, turn);
+                            void this.interruptLateStartedTurn(sessionState, turn);
                             return;
                         }
                         sessionState.currentTurnId = turnId;
@@ -6377,7 +6334,7 @@ export class CodexAcpServer {
                 await promptClient.waitForSessionNotifications(params.sessionId);
                 if (turn.status === "completed") {
                     await promptEventHandler.waitForNativeSubagents(subagentWaitSignal);
-                    if (activePrompt.signal.aborted) return cancelledPromptResponse();
+                    if (activePrompt.interactionSignal.aborted) return cancelledPromptResponse();
                     this.throwIfSubagentWaitLost(appServerLost.signal, sessionState, promptGeneration);
                     await promptClient.waitForSessionNotifications(params.sessionId);
                 } else {
@@ -6436,7 +6393,7 @@ export class CodexAcpServer {
                                 activePrompt.currentTurn = turn;
                                 sessionState.hasTurn = true;
                                 if (this.promptShouldStop(params.sessionId, activePrompt)) {
-                                    this.interruptLateStartedTurn(sessionState, turn);
+                                    void this.interruptLateStartedTurn(sessionState, turn);
                                     return;
                                 }
                                 sessionState.currentTurnId = turnId;
@@ -6817,7 +6774,7 @@ export class CodexAcpServer {
         this.cancelQueuedV2Prompts(params.sessionId);
         AcpV2Connection.of(this.connection)?.cancelForegroundActions(params.sessionId);
         // After turnInterrupt(), Codex will send turn/completed, which naturally completes awaitTurnCompleted().
-        await this.interruptSessionTurn(sessionState, "Cancel", false, stopCodexTurn);
+        await this.interruptSessionTurn(sessionState, "Cancel", stopCodexTurn);
     }
 }
 

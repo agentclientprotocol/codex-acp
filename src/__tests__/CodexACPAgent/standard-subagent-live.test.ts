@@ -1,14 +1,15 @@
 import {afterEach, describe, expect, it, vi} from "vitest";
 import {fileURLToPath} from "node:url";
+import type {ClientCapabilities} from "@agentclientprotocol/sdk/unstable";
 import type {ServerNotification} from "../../app-server";
 import type {ThreadItem} from "../../app-server/v2";
 import {
     agentMessageDelta, commandExecutionItem, connectSession, codexResponse, createThread, createTurn, cwd,
-    itemCompleted, itemStarted, sessionId, turnStarted, turnCompleted, turnFinished, userMessageItem, type PromptSession,
+    itemCompleted, itemStarted, sessionId, tokenUsageUpdated, turnId, turnStarted, turnCompleted, turnFinished, userMessageItem, type PromptSession,
 } from "./v2-prompt-harness";
 import {expectConformingV2SessionUpdates} from "./v2-session-update-guard";
 import {subagentProtocol} from "../../subagents/AcpSubagents";
-import {AIR_NATIVE_SUBAGENT_SESSIONS_KEY, withAirMeta} from "../../AirExtension";
+import {AIR_ASYNC_TASKS_KEY, AIR_NATIVE_SUBAGENT_SESSIONS_KEY, withAirMeta} from "../../AirExtension";
 import {GOAL_CONTROL_METHOD, SESSION_READ_METHOD, SESSION_STEERING_METHOD, LEGACY_SET_SESSION_MODEL_METHOD} from "../../AcpExtensions";
 import {SESSION_RENAME_METHOD, SESSION_ARCHIVE_METHOD, SESSION_UNARCHIVE_METHOD} from "../../SessionIndex";
 import {ASYNC_TASK_STOP_METHOD} from "../../async-tasks/AsyncTaskExtension";
@@ -54,6 +55,89 @@ it("selects standard and AIR contracts independently", () => {
     const air = {_meta: withAirMeta(undefined, "capabilities", [AIR_NATIVE_SUBAGENT_SESSIONS_KEY])};
     expect([subagentProtocol(null, 1), subagentProtocol({subagents: {}}, 1), subagentProtocol(null, 2),
         subagentProtocol(air, 1), subagentProtocol(air, 2)]).toEqual(["hidden", "standard", "standard", "air", "standard"]);
+});
+
+describe("ACP v1 root cancellation", () => {
+    const air = {_meta: withAirMeta(undefined, "capabilities", [AIR_NATIVE_SUBAGENT_SESSIONS_KEY, AIR_ASYNC_TASKS_KEY])};
+    let h: PromptSession;
+    afterEach(() => h.connection.close());
+
+    async function delegate(v1ClientCapabilities: ClientCapabilities, signal?: AbortSignal) {
+        h = await connectSession(1, {v1ClientCapabilities});
+        const prompt = h.sendPrompt([{type: "text", text: "Delegate"}], signal);
+        await vi.waitFor(() => expect(h.turnStartParams).toHaveLength(1));
+        h.emit(turnStarted());
+        h.emit(itemStarted(activityItem()));
+        return {prompt};
+    }
+
+    it.each([{client: "AIR", capabilities: air}, {client: "ordinary tool calls", capabilities: {}}])(
+        "interrupts live descendants and only their foreground commands ($client)", async ({capabilities}) => {
+            const {prompt} = await delegate(capabilities);
+            h.emit(onWorker(turnStarted("child-turn")));
+            // The nested child runs commands before Codex reports its path.
+            h.emit(onWorker(itemCompleted({...collab("spawnAgent", "spawn", "Run commands"),
+                senderThreadId: worker, receiverThreadIds: ["nested"]}, "child-turn")));
+            h.emit(onWorker(turnStarted("nested-turn"), "nested"));
+            h.emit(onWorker(itemStarted(commandExecutionItem("background"), "nested-turn"), "nested"));
+            h.emit(onWorker(tokenUsageUpdated("nested-turn"), "nested"));
+            h.emit(onWorker(itemStarted(commandExecutionItem("foreground"), "nested-turn"), "nested"));
+            h.emit(itemStarted(activityItem("done", "/root/done")));
+            h.emit(onWorker(turnStarted("done-turn"), "done"));
+            h.emit(onWorker(turnCompleted("done-turn"), "done"));
+            await flush(h);
+
+            const running = new Set(["background", "foreground"]);
+            vi.spyOn(h.appServer, "threadBackgroundTerminalsList").mockImplementation(async ({threadId}) => ({
+                data: threadId === "nested" ? [...running].map(itemId => ({itemId, command: "sleep 12", processId: itemId})) : [],
+                nextCursor: null,
+            }));
+            const terminate = vi.spyOn(h.appServer, "threadBackgroundTerminalsTerminate")
+                .mockImplementation(async ({processId}) => ({terminated: running.delete(processId)}));
+            await h.agent.cancel({sessionId});
+            h.emit(onWorker(itemStarted(activityItem("nested", "/root/worker/nested"), "child-turn")));
+            h.emit(turnFinished("interrupted"));
+            await expect(prompt).resolves.toMatchObject({stopReason: "cancelled"});
+            expect(h.turnInterruptCalls()).toEqual([
+                {threadId: worker, turnId: "child-turn"},
+                {threadId: "nested", turnId: "nested-turn"},
+                {threadId: sessionId, turnId},
+            ]);
+            expect(terminate).toHaveBeenCalledExactlyOnceWith({threadId: "nested", processId: "foreground"});
+        },
+    );
+
+    it.each([
+        {client: "AIR", capabilities: air},
+        {client: "standard", capabilities: {subagents: {}}},
+    ])("interrupts a late child start only for the cancelled turn ($client)", async ({capabilities}) => {
+        const {prompt} = await delegate(capabilities);
+        await h.agent.cancel({sessionId});
+        h.emit(turnFinished("interrupted"));
+        await expect(prompt).resolves.toMatchObject({stopReason: "cancelled"});
+
+        h.emit({method: "turn/started", params: {threadId: worker, turn: {...createTurn("inProgress", "late"), rootTurnId: turnId}}});
+        h.emit(onWorker(turnFinished("interrupted", "late")));
+        h.emit({method: "turn/started", params: {threadId: worker, turn: {...createTurn("inProgress", "next"), rootTurnId: "other"}}});
+        await flush(h);
+        expect(h.turnInterruptCalls()).toEqual([{threadId: sessionId, turnId}, {threadId: worker, turnId: "late"}]);
+    });
+
+    it.each(["session/cancel", "request abort"])("cancels the AIR wait after the parent finishes (%s)", async method => {
+        const controller = new AbortController();
+        const {prompt} = await delegate(air, controller.signal);
+        h.emit(onWorker(turnStarted("child-turn")));
+        h.emit(turnCompleted());
+        await flush(h);
+
+        if (method === "session/cancel") await h.cancel();
+        else controller.abort();
+        await expect(prompt).resolves.toMatchObject({stopReason: "cancelled"});
+        expect(h.turnInterruptCalls()).toContainEqual({threadId: worker, turnId: "child-turn"});
+        expect(h.wireMessages).toContainEqual(expect.objectContaining({method: "session/update", params: {
+            sessionId, update: {sessionUpdate: "subagent_state_update", subagentSessionId: worker, state: "cancelled"},
+        }}));
+    });
 });
 
 describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
