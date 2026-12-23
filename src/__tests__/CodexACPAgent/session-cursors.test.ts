@@ -161,7 +161,7 @@ function userItem(id: string, clientId: string | null = null): ThreadItem {
 function agentItem(id: string): ThreadItem {
     return {
         type: "agentMessage", id, text: `Text of ${id}`, phase: null, moderation: null,
-        memoryCitation: null, delivery: null, questions: null,
+        memoryCitation: null, fileEnvironment: null, delivery: null, questions: null,
     };
 }
 
