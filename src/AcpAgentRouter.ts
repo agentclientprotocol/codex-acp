@@ -156,7 +156,7 @@ function connectAgent(
         let reject!: (error: unknown) => void;
         const response = new Promise<T>((done, failed) => { resolve = done; reject = failed; });
         state.tail = state.tail.catch(() => {}).then(async () => {
-            let registered = false;
+            let responseWritten: Promise<void> | null = null;
             let publish: (() => Promise<void>) | null = null;
             try {
                 for (;;) {
@@ -166,18 +166,22 @@ function connectAgent(
                 }
                 if (signal.aborted) throw new acp.RequestError(-32800, "Session setup was cancelled");
                 assertCurrent();
-                responses.afterWrite(requestId, successful => {
-                    if (successful && epoch === state.epoch && publish) state.publication = publish();
+                const releaseFailed = agent.captureFailedSessionSetupRelease(sessionId);
+                responseWritten = new Promise(written => responses.afterWrite(requestId, successful => {
+                    if (!successful) state.publication = releaseFailed();
+                    else if (epoch === state.epoch && publish) state.publication = publish();
                     void state.publication.then(finish, finish);
-                });
-                registered = true;
+                    written();
+                }));
                 const result = await forStoredSession(params, operation);
                 if (signal.aborted) throw new acp.RequestError(-32800, "Session setup was cancelled");
                 publish = agent.captureSessionSetupPublication(sessionId);
                 resolve(result);
             } catch (error) {
                 reject(error);
-                if (!registered) finish();
+                // The next setup must not start while this one still holds the session's updates.
+                if (responseWritten) await responseWritten;
+                else finish();
             }
         });
         // The next setup waits for delivery, not the request handler that produces the response.

@@ -121,6 +121,23 @@ describe("ACP v2 background work", () => {
         else expect(marker).toBe(-1);
     });
 
+    it("reports a terminal that stopped during a failed resume", async () => {
+        h = await connectSession();
+        let live = [terminal];
+        h.setCodexResponse("thread/backgroundTerminals/list", async () => ({data: live, nextCursor: null}));
+        h.setCodexResponse("thread/backgroundTerminals/terminate", async () => { live = []; return {terminated: true}; });
+        startTerminal();
+        h.emit(turnCompleted());
+        await flush();
+        expect(list()).toEqual([terminalItem]);
+        h.setCodexResponse("thread/resume", async () => {
+            await stop();
+            throw new Error("Unavailable");
+        });
+        await expect(h.request("session/resume", {sessionId, cwd})).rejects.toMatchObject({code: -32603});
+        await vi.waitFor(() => expect(lastState()).toMatchObject({state: "idle", background: []}));
+    });
+
     it.each([{entries: []}, {entries: [terminal]}])("reports an unavailable inventory as unknown until a retry returns $entries", async ({entries}) => {
         h = await connectSession(2, {openSession: false});
         const result = {data: entries, nextCursor: null};

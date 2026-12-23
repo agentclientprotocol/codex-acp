@@ -628,10 +628,11 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         }
     }
 
-    releaseReplay(): ServerNotification[] {
+    /** After a failed setup, the client cannot cancel a child until a later setup succeeds. */
+    releaseReplay(setupSucceeded: boolean): ServerNotification[] {
         this.snapshotting = this.deferLive;
         this.deferLive = false;
-        this.cancellationReady = true;
+        this.cancellationReady = setupSucceeded;
         return this.deferredLive.take();
     }
 
