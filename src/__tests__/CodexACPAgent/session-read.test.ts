@@ -95,6 +95,7 @@ const sampleEntries: ThreadItemEntry[] = [
             phase: null,
             moderation: null,
             memoryCitation: null,
+            fileEnvironment: null,
             delivery: null,
             questions: null,
         },
@@ -119,7 +120,7 @@ const appendedCommand: ThreadItemEntry = {
 
 function agentMessage(id: string, text: string): ThreadItemEntry {
     return {...sampleEntries[4]!, item: {
-        type: "agentMessage", id, text, phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null,
+        type: "agentMessage", id, text, phase: null, moderation: null, memoryCitation: null, fileEnvironment: null, delivery: null, questions: null,
     }};
 }
 

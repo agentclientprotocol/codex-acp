@@ -72,7 +72,7 @@ describe("async question disposal", () => {
         const questions = new AsyncQuestionElicitations("thread-1", capabilities, client);
         questions.ask({
             type: "agentMessage", id: "question", text: "Which environment?", phase: "final_answer",
-            moderation: null, memoryCitation: null, delivery: "async",
+            moderation: null, memoryCitation: null, fileEnvironment: null, delivery: "async",
             questions: [{title: "Which environment?", options: ["Staging", "Production"]}],
         });
         questions.dispose();

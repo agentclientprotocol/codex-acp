@@ -122,7 +122,7 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
             threadSettings: {...settings("parent-model", null), cwd: "/coordinator"}}});
         h.emit(activity(null, null, "/root/coordinator/worker"));
         h.emit(onWorker(itemCompleted({type: "agentMessage", id: "file", text: ':codex-file-citation{path="file.ts"}',
-            phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null})));
+            phase: null, moderation: null, memoryCitation: null, fileEnvironment: null, delivery: null, questions: null})));
         await flush(h);
         expect(h.scopedUpdates.find(entry => entry.sessionId === childId && entry.update.sessionUpdate === "agent_message_chunk"
             && entry.update.messageId === "file")?.update).toMatchObject({content: {text: "[file.ts](/coordinator/file.ts)"}});
