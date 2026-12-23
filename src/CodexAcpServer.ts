@@ -603,7 +603,6 @@ export class CodexAcpServer {
     private capabilities: ClientCapabilities;
     /** Last `authStatus` pushed to the client; used to suppress duplicates. */
     private currentAuthStatus: AuthStatus | null;
-    private acpAuthStatus: acp.AuthStatusResponse = {state: "unknown"};
     private authStatusRead: {version: number; done: Promise<void>} | null = null;
     private authObserver: {client: CodexAcpClient; stop: () => void} | null = null;
     /**
@@ -749,7 +748,9 @@ export class CodexAcpServer {
             id => this.sessions.has(id) && !this.sessionIsClosing(id),
             (id, signal) => delivery.waitForSessionSetup(id, signal),
         );
-        return {delivery, v2: connection instanceof AcpV2Connection ? connection.client : null, supportsRewind: false, mcpSignIn, mcpStartup};
+        const unknown: acp.AuthStatusResponse = {state: "unknown"};
+        const auth = {current: unknown, lastSent: unknown, writes: 0};
+        return {delivery, v2: connection instanceof AcpV2Connection ? connection.client : null, supportsRewind: false, mcpSignIn, mcpStartup, auth};
     }
 
     private createAvailableCommands(client: CodexAcpClient): CodexCommands {
@@ -998,7 +999,6 @@ export class CodexAcpServer {
             this.availableCommands = this.createAvailableCommands(this.codexAcpClient);
             this.authStatusVersion++;
             this.currentAuthStatus = null;
-            this.acpAuthStatus = {state: "unknown"};
             this.observeInitializeResponse();
             this.accountQuota.reset();
         }
@@ -3549,13 +3549,26 @@ export class CodexAcpServer {
     }
 
     /** A slow refresh publishes its result when ready, even if it confirms the previous account. */
-    async authStatus(sessionProvider?: string | null): Promise<acp.AuthStatusResponse> {
+    async authStatus(
+        sessionProvider?: string | null, afterWrite?: (callback: (successful: boolean) => void) => void,
+    ): Promise<acp.AuthStatusResponse> {
         const read = this.publishAuthStatusRead(sessionProvider);
         const result = await settledWithin(read, AUTH_STATUS_QUERY_TIMEOUT_MS);
         if (result === "pending" && this.authStatusRead?.done === read && this.authStatusRead.version === this.authStatusVersion) {
             void this.setAuthStatus(null);
         }
-        return this.acpAuthStatus;
+        const {auth} = this.peer;
+        const snapshot = auth.current;
+        if (afterWrite) {
+            // Hold a newer account change until the SDK has written all outstanding snapshots.
+            auth.writes++;
+            afterWrite(successful => {
+                auth.writes--;
+                if (successful) auth.lastSent = snapshot;
+                if (this.peer.auth === auth) void this.publishAcpAuthStatus();
+            });
+        }
+        return snapshot;
     }
 
     private publishAuthStatusRead(sessionProvider?: string | null): Promise<void> {
@@ -3668,16 +3681,28 @@ export class CodexAcpServer {
         ? toAcpAuthStatus(next, this.lastAccountRead) : {state: "unknown"}): Promise<void> {
         if (this.initializeResponseDelivery === "pending") return;
         const legacyChanged = next !== null && !sameAuthStatus(this.currentAuthStatus, next);
-        const changed = !isDeepStrictEqual(status, this.acpAuthStatus);
         if (next !== null) this.currentAuthStatus = next;
-        this.acpAuthStatus = status;
+        this.peer.auth.current = status;
         // Schedule both before yielding so concurrent observations stay in order on each wire.
         try {
             await Promise.all([
                 legacyChanged && this.connection.notify(AUTH_STATUS_UPDATE_METHOD, {authStatus: next}),
-                changed && (this.peer.v2 ?? this.connection).notify(acp.methods.client.auth.statusUpdate, status),
+                this.publishAcpAuthStatus(),
             ]);
         } catch (error) {
+            logger.log("Failed to send auth status update", {error: String(error)});
+        }
+    }
+
+    private async publishAcpAuthStatus(): Promise<void> {
+        const {auth} = this.peer;
+        const {current, lastSent} = auth;
+        if (auth.writes || isDeepStrictEqual(current, lastSent)) return;
+        auth.lastSent = current;
+        try {
+            await (this.peer.v2 ?? this.connection).notify(acp.methods.client.auth.statusUpdate, current);
+        } catch (error) {
+            if (auth.lastSent === current) auth.lastSent = lastSent;
             logger.log("Failed to send auth status update", {error: String(error)});
         }
     }
