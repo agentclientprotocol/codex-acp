@@ -22,6 +22,10 @@ export class AcpV2Replay {
 
     constructor(private readonly send: (params: acp.UpdateSessionNotification) => Promise<void>) {}
 
+    /**
+     * Sends the history that `operation` reads, then each session's `replay_complete` and what it held.
+     * When it rejects, the sessions keep holding live updates until `releaseFailed`.
+     */
     async run<T>(
         sessionId: string, operation: () => Promise<T>, signal?: AbortSignal,
         knownSessions: Iterable<string> = [], synchronize?: () => Promise<void>,
@@ -31,35 +35,47 @@ export class AcpV2Replay {
         this.hold(replay, sessionId).phase = "history";
         // A live child can report before the history reader rediscovers its association.
         for (const id of knownSessions) this.hold(replay, id);
-        let finished = false;
-        try {
-            const result = await operation();
-            replay.reading = false;
-            if (signal?.aborted) throw acp.RequestError.requestCancelled(undefined, "Session replay was cancelled");
-            await Promise.all([...replay.sessions].filter(([, s]) => s.phase === "history").map(([id]) => this.open(replay, id)));
-            await synchronize?.();
-            // Previously known sessions not announced in this replay need no marker. Their
-            // buffered traffic can itself announce children, whose gates must remain closed.
-            for (;;) {
-                const writes: Promise<void>[] = [];
-                for (const session of replay.sessions.values()) {
-                    if (session.phase === "unannounced" && session.next < session.pending.length) {
-                        writes.push(this.sendLive(replay, session.pending[session.next++]!));
-                    }
+        const result = await operation();
+        replay.reading = false;
+        if (signal?.aborted) throw acp.RequestError.requestCancelled(undefined, "Session replay was cancelled");
+        await Promise.all([...replay.sessions].filter(([, s]) => s.phase === "history").map(([id]) => this.open(replay, id)));
+        await synchronize?.();
+        // Previously known sessions not announced in this replay need no marker. Their
+        // buffered traffic can itself announce children, whose gates must remain closed.
+        for (;;) {
+            const writes: Promise<void>[] = [];
+            for (const session of replay.sessions.values()) {
+                if (session.phase === "unannounced" && session.next < session.pending.length) {
+                    writes.push(this.sendLive(replay, session.pending[session.next++]!));
                 }
-                if (writes.length > 0) { await Promise.all(writes); continue; }
-                const opening = [...replay.sessions].filter(([, s]) => s.phase === "awaitingAnnouncement" || s.phase === "flushing");
-                if (opening.length === 0) break;
-                await Promise.all(opening.map(([id]) => this.wait(id)));
             }
-            finished = true;
-            return result;
-        } finally {
-            for (const [id, session] of replay.sessions) {
-                this.replays.delete(id);
-                session.release(finished);
-            }
+            if (writes.length > 0) { await Promise.all(writes); continue; }
+            const opening = [...replay.sessions].filter(([, s]) => s.phase === "awaitingAnnouncement" || s.phase === "flushing");
+            if (opening.length === 0) break;
+            await Promise.all(opening.map(([id]) => this.wait(id)));
         }
+        for (const [id, session] of replay.sessions) {
+            this.replays.delete(id);
+            session.release(true);
+        }
+        return result;
+    }
+
+    /**
+     * Ends a failed replay without a `replay_complete`. Call it once the error response is written.
+     * With `deliver`, the held updates go out, then the waiting requests. Otherwise both are dropped.
+     */
+    async releaseFailed(sessionId: string, deliver: boolean): Promise<void> {
+        const replay = this.replays.get(sessionId);
+        if (!replay) return;
+        const writes: Promise<void>[] = [];
+        for (const [id, session] of replay.sessions) {
+            this.replays.delete(id);
+            // Start every write now, so a new live frame can't overtake a held one.
+            if (deliver) writes.push(...session.pending.slice(session.next).map(params => this.send(params)));
+            session.release(deliver);
+        }
+        await Promise.all(writes);
     }
 
     private hold(replay: Replay, id: string): ReplaySession {

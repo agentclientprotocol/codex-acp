@@ -253,6 +253,10 @@ schema alone:
   or its key survived a disconnect, so clients should not blindly resubmit an unanswered command.
 - Every successful `session/resume` sends a current-state snapshot after any replay and before its
   response. An idle snapshot is not another completed turn and repeats no usage or failure metadata.
+- When `session/resume` (or v1 `session/load`) of an open session fails, the session stays open and its
+  work continues. The request's MCP servers and options might already apply, and subagents cannot be
+  cancelled until a later resume succeeds. On v2, a failed replay sends no `replay_complete`, and the
+  updates it held follow the error response.
 - Permission and elicitation requests affect aggregate foreground state: another runnable item keeps
   the session running, and answering one wait does not resume work that remains blocked. Withdrawing
   a request on cancellation does not resume the workflow; late answers cannot revive an ended turn.
