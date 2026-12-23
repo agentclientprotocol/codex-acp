@@ -99,7 +99,7 @@ describe('session/cancel and session/close over ACP v2', () => {
         await expect(dump(client.transcript, clientUserMessageId)).toMatchFileSnapshot('data/cancel-v2-running-prompt.json');
     });
 
-    it.each([1, 2] as const)('waits for the foreground command to stop and ignores its late exit on v%i', async version => {
+    it.each([1, 2] as const)('stops foreground commands reported before and during cancellation on v%i', async version => {
         const client = await connectSession(version);
         closeClient = () => client.connection.close();
         const {response, clientUserMessageId} = await startRunningPrompt(client);
@@ -108,7 +108,8 @@ describe('session/cancel and session/close over ACP v2', () => {
 
         const background = {itemId: "background", processId: "1", command: "sleep 12", cwd};
         const foreground = {...background, itemId: "foreground", processId: "2"};
-        client.setCodexResponse("thread/backgroundTerminals/list", async () => ({data: [background, foreground], nextCursor: null}));
+        const starting = {...background, itemId: "starting", processId: "3"};
+        client.setCodexResponse("thread/backgroundTerminals/list", async () => ({data: [background, foreground, starting], nextCursor: null}));
         const stopped = deferred<{terminated: boolean}>();
         const terminate = vi.fn(() => stopped.promise);
         client.setCodexResponse("thread/backgroundTerminals/terminate", terminate);
@@ -116,6 +117,7 @@ describe('session/cancel and session/close over ACP v2', () => {
         client.emit(tokenUsageUpdated());
         client.emit(itemStarted(commandExecutionItem(foreground.itemId)));
         client.setCodexResponse("turn/interrupt", async () => {
+            client.emit(itemStarted(commandExecutionItem(starting.itemId)));
             client.emit(tokenUsageUpdated());
             client.emit(turnFinished("interrupted"));
             return {};
@@ -126,6 +128,8 @@ describe('session/cancel and session/close over ACP v2', () => {
         else expect(stateUpdates(client.transcript).at(-1)?.state).toBe("running");
         stopped.resolve({terminated: true});
         await client.promptRunFinished();
+        expect(terminate).toHaveBeenCalledTimes(2);
+        expect(terminate).toHaveBeenLastCalledWith({threadId: sessionId, processId: "3"});
         if (version === 1) await expect(response).resolves.toMatchObject({stopReason: "cancelled"});
         else await vi.waitFor(() => expect(stateUpdates(client.transcript).at(-1)).toMatchObject({state: "idle", stopReason: "cancelled"}));
 
