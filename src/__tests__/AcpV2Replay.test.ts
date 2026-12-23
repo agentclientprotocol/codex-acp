@@ -90,6 +90,23 @@ describe("V2 replay boundaries", () => {
         ]);
     });
 
+    it("withdraws an elicitation still waiting for replay when the session closes", async () => {
+        let closing = false;
+        const client = {notify: vi.fn(), request: vi.fn()} as unknown as AcpV2ClientConnection;
+        const v2 = new AcpV2Connection(client);
+        v2.setClientDelivery(new AcpClientDelivery(v2.extensionOnlyV1View(), () => closing, 2));
+        const sessionId = "session";
+        const release = v2.replay.reserve(sessionId, []);
+        await expect(v2.replay.run(sessionId, async () => { throw new Error("Unavailable"); })).rejects.toThrow("Unavailable");
+        const pending = v2.client.request("elicitation/create", {
+            sessionId, mode: "form", message: "Proceed?", requestedSchema: {type: "object", properties: {}},
+        });
+        closing = true;
+        await release(true);
+        await expect(pending).rejects.toMatchObject({code: -32800});
+        expect(client.request).not.toHaveBeenCalled();
+    });
+
     it.each([
         {outcome: "failure", deliver: true}, {outcome: "cancellation", deliver: false},
     ])("does not certify a replay after $outcome and holds until releaseFailed (deliver: $deliver)", async ({outcome, deliver}) => {

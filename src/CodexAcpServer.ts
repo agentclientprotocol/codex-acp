@@ -867,22 +867,6 @@ export class CodexAcpServer {
             || (this.usesStandardSubagents() && this.codexAcpClient.isSubagentThread(sessionId));
     }
 
-    captureSessionSetup(sessionId: string, replay: boolean) {
-        const router = this.sessions.get(sessionId)?.subagents;
-        if (router instanceof StandardSubagentEventRouter) router.suspendCancellation();
-        const generation = this.getSessionGeneration(sessionId);
-        const check = () => {
-            this.assertSessionNotReloading(sessionId);
-            if (this.sessionIsClosing(sessionId) || this.getSessionGeneration(sessionId) !== generation) {
-                throw RequestError.invalidRequest(undefined, "Session closed while setup was queued");
-            }
-        };
-        check();
-        const releaseReplay = replay ? AcpV2Connection.of(this.connection)?.replay.reserve(sessionId,
-            this.subagentAssociations.forRoot(sessionId).map(child => child.sessionId)) : undefined;
-        return {assertCurrent: check, releaseReplay};
-    }
-
     dispose(): void {
         this.authObserver?.stop();
         this.authObserver = null;
@@ -905,34 +889,68 @@ export class CodexAcpServer {
         };
     }
 
+    /** After a successful response, allow requests to the client and publish the children's current state. */
     captureSessionSetupPublication(sessionId: string): () => Promise<void> {
         const session = this.sessions.get(sessionId);
         const release = this.clientDelivery.captureSessionSetupRelease(sessionId);
-        return async () => {
+        return () => {
             release();
-            if (!session || this.sessions.get(sessionId) !== session || this.sessionIsClosing(sessionId)) return;
-            await this.releaseChildTraffic(session, true);
+            return this.releaseChildTraffic(session, true);
         };
     }
 
     /**
-     * Call this before a setup starts, and the function that it returns once the setup's error response is
-     * written. A session that was already open then gets the updates that the failed setup held. Those of
-     * any other session are dropped.
+     * Hold live updates from receipt of a replay request. Check which session is active
+     * when our turn comes, since an earlier resume may have just opened it.
      */
-    captureFailedSessionSetupRelease(sessionId: string, releaseReplay?: (deliver: boolean) => Promise<void>): () => Promise<void> {
-        const wasOpen = this.sessions.has(sessionId);
-        return async () => {
-            const session = wasOpen && !this.sessionIsClosing(sessionId) ? this.sessions.get(sessionId) : undefined;
-            await releaseReplay?.(session !== undefined).catch(error => {
-                logger.error(`Failed to send the updates held during the failed resume of session ${sessionId}`, error);
-            });
-            if (session) await this.releaseChildTraffic(session, false);
+    captureSessionSetup(sessionId: string, replay: boolean) {
+        this.assertSessionNotReloading(sessionId);
+        const generation = this.getSessionGeneration(sessionId);
+        const v2 = AcpV2Connection.of(this.connection);
+        const releaseReplay = replay ? v2?.replay.reserve(sessionId,
+            this.subagentAssociations.forRoot(sessionId).map(child => child.sessionId)) : undefined;
+        let previous: SessionState | undefined;
+        const cleanup = async () => {
+            if (!v2 || this.sessionIsClosing(sessionId)) return;
+            const session = this.sessionInGeneration(sessionId, generation);
+            if (!previous) {
+                // Cancellation can arrive even after the last page or the replay marker.
+                if (session) await this.closeSession({sessionId});
+                else if (!this.sessions.has(sessionId)) this.clientDelivery.cancelSessionRequests(sessionId);
+            } else if (session && session !== previous) {
+                // The error cannot carry either list from the replacement session.
+                await this.reportSessionConfigChange(session, this.createSessionConfigOptions(previous));
+                await this.availableCommands.publishAfterFailedResume(previous, session);
+            }
+        };
+        return {
+            begin: (signal: AbortSignal) => {
+                // Even a cancelled request must release its reservation after the error.
+                previous = this.sessions.get(sessionId);
+                throwIfRequestCancelled(signal);
+                if (!this.sessionOpenCanInstall(sessionId, generation)) {
+                    throw RequestError.invalidRequest(undefined, "Session closed while setup was queued");
+                }
+                const router = previous?.subagents;
+                if (router instanceof StandardSubagentEventRouter) router.suspendCancellation();
+            },
+            beforeErrorResponse: () => cleanup().catch(error => {
+                logger.error(`Failed to clean up session ${sessionId} after a failed resume`, error);
+            }),
+            afterErrorResponse: async () => {
+                const session = previous && this.sessionInGeneration(sessionId, generation);
+                await releaseReplay?.(!!session).catch(error => {
+                    logger.error(`Failed to send held updates for session ${sessionId}`, error);
+                });
+                await this.releaseChildTraffic(session, false);
+            },
         };
     }
 
-    private async releaseChildTraffic({sessionId, subagents: router}: SessionState, setupSucceeded: boolean): Promise<void> {
-        if (!(router instanceof StandardSubagentEventRouter)) return;
+    private async releaseChildTraffic(session: SessionState | null | undefined, setupSucceeded: boolean): Promise<void> {
+        if (!(session?.subagents instanceof StandardSubagentEventRouter)) return;
+        const {sessionId, subagents: router} = session;
+        if (this.sessions.get(sessionId) !== session || this.sessionIsClosing(sessionId)) return;
         await this.codexAcpClient.publishSessionSetup(sessionId, () => router.releaseReplay(setupSucceeded), () => router.publishReplaySnapshots()).catch(error => {
             logger.error("Failed to release child traffic after session setup", error);
         });
@@ -1360,7 +1378,7 @@ export class CodexAcpServer {
         {sessionId, mcpServers}: WithAcpMcpServers<acp.ResumeSessionRequest>, generation: number, subscribed: boolean,
         settleTrackerReady: (state: SessionState | null) => void,
     ): Promise<void> {
-        const session = this.sessionOpenCanInstall(sessionId, generation) ? this.sessions.get(sessionId) : undefined;
+        const session = this.sessionInGeneration(sessionId, generation);
         if (session) {
             // Codex already runs the thread with these servers, so the next resume reloads it even if it names none.
             if (subscribed) session.mcpServers = mcpServers ?? [];
@@ -1393,7 +1411,7 @@ export class CodexAcpServer {
         return generation;
     }
 
-    /** A failed load or resume releases its reservation only after other opens have settled. */
+    /** Reserve the session through app-server recovery and release it after the last load or resume finishes. */
     private async trackExistingSessionOpen<T>(
         request: WithAcpMcpServers<acp.ResumeSessionRequest>, open: () => Promise<T>,
     ): Promise<T> {
@@ -1412,8 +1430,14 @@ export class CodexAcpServer {
         }
         pending.count++;
         this.existingSessionOpens.set(sessionId, pending);
+        const openWhenReady = async () => {
+            if (this.providerUpdate !== null) await this.waitForProviderUpdate();
+            const appServer = this.ensureAppServer();
+            if (appServer) await appServer;
+            return open();
+        };
         try {
-            return await open();
+            return await (this.recovery?.trackOpen(sessionId, openWhenReady) ?? openWhenReady());
         } finally {
             if (--pending.count === 0) {
                 this.existingSessionOpens.delete(sessionId);
@@ -1445,6 +1469,11 @@ export class CodexAcpServer {
         } finally {
             this.endSessionCloseFence(threadId);
         }
+    }
+
+    /** A closing session still needs its final updates. A later session with the same ID must never receive them. */
+    private sessionInGeneration(sessionId: string, generation: number): SessionState | null {
+        return this.getSessionGeneration(sessionId) === generation ? this.sessions.get(sessionId) ?? null : null;
     }
 
     private sessionOpenCanInstall(sessionId: string, generation: number): boolean {
@@ -1611,7 +1640,7 @@ export class CodexAcpServer {
         }
         const sessionGeneration = requestedSessionGeneration ?? await this.beginSessionOpen(sessionId);
         if (!this.sessionOpenCanInstall(sessionId, sessionGeneration)) {
-            settleTrackerReady?.(null);
+            settleTrackerReady?.(this.sessionInGeneration(sessionId, sessionGeneration));
             await this.closeStaleSessionOpen(sessionId, sessionGeneration);
         }
         if (this.initializeResponseDelivery !== "direct" && operation !== "resume") this.clientDelivery.beginSessionSetup(sessionId);
@@ -1627,7 +1656,7 @@ export class CodexAcpServer {
             subagents: this.createSubagentRouter(sessionId, false, sessionMetadata.rolloutPath),
             ...this.sessionStateDefaults(sessionMetadata),
         };
-        this.installSessionState(sessionState, sessionMetadata.threadStatus, pendingTitle);
+        const previous = this.installSessionState(sessionState, sessionMetadata.threadStatus, pendingTitle);
         this.recovery?.markLoaded(sessionState, openGeneration);
         if (settleTrackerReady) {
             settleTrackerReady(sessionState);
@@ -1635,7 +1664,7 @@ export class CodexAcpServer {
             this.startCodexTurnTracker(sessionId, Promise.resolve(sessionState));
         }
         await this.takeModelsAfterOpen(sessionState, modelListUpdates);
-        if (request.configOptions?.length) await this.applyInitialConfigOptions(sessionState, request.configOptions);
+        if (request.configOptions?.length) await this.applyInitialConfigOptions(sessionState, request.configOptions, previous);
 
         const canPublishSessionUpdates = operation !== "fork";
         if (requestedMcpServers.length > 0) {
@@ -1645,17 +1674,13 @@ export class CodexAcpServer {
                 skippedServers: sessionMetadata.skippedMcpServers,
                 failures: sessionMetadata.mcpStartupFailures,
             });
-            if (startupWait !== null) {
-                try {
-                    await startupWait;
-                } catch (err) {
-                    // The session is installed already. A failed wait closes it, so the client never gets a half-open session.
-                    await this.closeSession({sessionId}).catch(closeError => {
-                        logger.error(`Failed to close session ${sessionId} after a failed MCP startup wait`, closeError);
-                    });
-                    throw err;
-                }
-            }
+            if (startupWait) await startupWait.catch(async error => {
+                // A failed resume leaves an already active session available for the next prompt.
+                if (!previous) await this.closeSession({sessionId}).catch(closeError => {
+                    logger.error(`Failed to close session ${sessionId} after a failed MCP startup wait`, closeError);
+                });
+                throw error;
+            });
         }
 
         if (this.protocolVersion === 2) {
@@ -1852,7 +1877,7 @@ export class CodexAcpServer {
 
     private installSessionState(
         sessionState: SessionState, threadStatus: SessionMetadata["threadStatus"], pendingTitle: TitleGenerator | null,
-    ): void {
+    ): SessionState | undefined {
         sessionState.promptSuggestions = this.createPromptSuggestions(sessionState);
         const previous = this.sessions.get(sessionState.sessionId);
         if (previous) {
@@ -1887,6 +1912,7 @@ export class CodexAcpServer {
                 v2.resetSessionInfo(sessionState.sessionId, metadata);
             }
         }
+        return previous;
     }
 
     /**
@@ -2160,17 +2186,6 @@ export class CodexAcpServer {
     }
 
     async loadSession(params: acp.LoadSessionRequest): Promise<LegacyLoadSessionResponse> {
-        return this.recovery === null
-            ? await this.loadSessionOnce(params)
-            : await this.recovery.trackOpen(params.sessionId, () => this.loadSessionOnce(params));
-    }
-
-    private async loadSessionOnce(params: acp.LoadSessionRequest): Promise<LegacyLoadSessionResponse> {
-        if (this.providerUpdate !== null) {
-            await this.waitForProviderUpdate();
-        }
-        const appServer = this.ensureAppServer();
-        if (appServer) await appServer;
         logger.log("Loading session...", {sessionId: params.sessionId});
         const {sessionId, modelState, modeState} = await this.loadSessionAndReplayHistory(params);
 
@@ -2501,19 +2516,8 @@ export class CodexAcpServer {
     }
 
     async resumeSession(params: WithAcpMcpServers<acp.ResumeSessionRequest>): Promise<LegacyResumeSessionResponse> {
-        return this.trackExistingSessionOpen(params, () => this.recovery === null
-            ? this.resumeSessionOnce(params)
-            : this.recovery.trackOpen(params.sessionId, () => this.resumeSessionOnce(params)));
-    }
-
-    private async resumeSessionOnce(params: WithAcpMcpServers<acp.ResumeSessionRequest>): Promise<LegacyResumeSessionResponse> {
-        if (this.providerUpdate !== null) {
-            await this.waitForProviderUpdate();
-        }
-        const appServer = this.ensureAppServer();
-        if (appServer) await appServer;
         logger.log("Resuming session...", {sessionId: params.sessionId});
-        const [sessionId, modelState, modeState] = await this.getOrCreateSession(params);
+        const [sessionId, modelState, modeState] = await this.trackExistingSessionOpen(params, () => this.getOrCreateSession(params));
 
         logger.log("Session resumed", {
             sessionId: sessionId,
@@ -2624,7 +2628,7 @@ export class CodexAcpServer {
             throw RequestError.methodNotFound(this.peer.v2 ? acpV2.methods.agent.session.rewind : SESSION_REWIND_METHOD);
         }
         const {sessionId} = params;
-        if (!this.sessions.has(sessionId)) throw sessionNotFoundRequestError(sessionId);
+        this.requireActiveSession(sessionId);
         let cancelling: Promise<void> | null = null;
         if (this.peer.v2) {
             this.assertSessionNotReloading(sessionId);
@@ -2806,6 +2810,8 @@ export class CodexAcpServer {
         }
         let closeGeneration: number | null = null;
         const sessionState = this.sessions.get(params.sessionId);
+        const setupPending = this.clientDelivery.sessionSetupReady(params.sessionId) !== null;
+        const cancellingWork = !setupPending && this.hasTurnWork(params.sessionId);
         const childSessions = [
             ...this.subagentAssociations.forRoot(params.sessionId).map(child => child.sessionId),
             ...this.codexAcpClient.subagentThreadIds(params.sessionId),
@@ -2832,6 +2838,9 @@ export class CodexAcpServer {
                 await activePrompt.completion;
             }
 
+            // A replay can still be holding the final text and cancellation status.
+            if (cancellingWork) await AcpV2Connection.of(this.connection)?.replay.wait(params.sessionId);
+
             if (disconnected) {
                 disconnected.discardSessionSubscription(params.sessionId);
             } else if (this.recovery === null || this.recovery.isReady() && (!sessionState || this.recovery.sessionIsLive(sessionState))) {
@@ -2848,6 +2857,11 @@ export class CodexAcpServer {
             await this.reportCodexTurnState(params.sessionId, {state: "idle", stopReason: "cancelled"});
             logger.log("Session closed", {sessionId: params.sessionId});
         } finally {
+            // Discard an unfinished setup locally even if Codex failed to unsubscribe.
+            if (setupPending && closeGeneration === null && sessionState && this.sessions.get(params.sessionId) === sessionState) {
+                this.codexAcpClient.discardSessionSubscription(params.sessionId);
+                closeGeneration = this.bumpSessionGeneration(params.sessionId);
+            }
             if (closeGeneration !== null && this.getSessionGeneration(params.sessionId) === closeGeneration) {
                 this.sessions.delete(params.sessionId);
                 this.asyncQuestions.get(params.sessionId)?.dispose();
@@ -2925,6 +2939,7 @@ export class CodexAcpServer {
             instructions: previous?.instructions,
             live: this.liveSessionOptions(previous),
             reload: this.existingSessionOpens.get(sessionId)?.reload,
+            onSubscriptionLost: () => { if (previous) this.recovery?.markUnloaded(previous); },
         };
     }
 
@@ -3732,7 +3747,7 @@ export class CodexAcpServer {
     async setSessionConfigOptionV2(
         params: acpV2.SetSessionConfigOptionRequest,
     ): Promise<acpV2.SetSessionConfigOptionResponse> {
-        const option = this.createSessionConfigOptions(this.getSessionState(params.sessionId))
+        const option = this.createSessionConfigOptions(this.requireActiveSession(params.sessionId))
             .find(option => option.id === params.configId);
         if (!option || params.type !== (option.type === "boolean" ? "boolean" : "id")) {
             throw RequestError.invalidParams();
@@ -3766,6 +3781,7 @@ export class CodexAcpServer {
     private async applyInitialConfigOptions(
         state: SessionState,
         entries: acp.InitialSessionConfigOption[],
+        previous: SessionState | undefined,
         settleTrackerReady?: (state: null) => void,
     ): Promise<void> {
         if (!this.isSessionConfigEnabled()) return;
@@ -3781,7 +3797,8 @@ export class CodexAcpServer {
             } catch (error) {
                 if (isAppServerUnavailableError(error)) {
                     settleTrackerReady?.(null);
-                    if (this.sessions.get(state.sessionId) === state) {
+                    // An already active session recovers on its next use, like any other app-server crash.
+                    if (!previous && this.sessions.get(state.sessionId) === state) {
                         await this.closeSessionOnce({sessionId: state.sessionId}, client).catch(closeError => {
                             logger.error(`Failed to close session ${state.sessionId} after its app-server exited during setup`, closeError);
                         });
@@ -3828,11 +3845,15 @@ export class CodexAcpServer {
     }
 
     private async updateSessionConfig(sessionState: SessionState, change: () => void | Promise<void>): Promise<void> {
-        const previous = JSON.stringify(this.createSessionConfigOptions(sessionState));
+        const previous = this.createSessionConfigOptions(sessionState);
         await change();
+        await this.reportSessionConfigChange(sessionState, previous);
+    }
+
+    private async reportSessionConfigChange(sessionState: SessionState, previous: acp.SessionConfigOption[]): Promise<void> {
         const configOptions = this.createSessionConfigOptions(sessionState);
         if (this.isSessionConfigEnabled() && this.sessions.get(sessionState.sessionId) === sessionState
-            && JSON.stringify(configOptions) !== previous) {
+            && !isDeepStrictEqual(configOptions, previous)) {
             await new ACPSessionConnection(this.connection, sessionState.sessionId).update({
                 sessionUpdate: "config_option_update",
                 configOptions,
@@ -4632,7 +4653,7 @@ export class CodexAcpServer {
             throw err;
         }
         if (!this.sessionOpenCanInstall(sessionId, requestedSessionGeneration)) {
-            settleTrackerReady(null);
+            settleTrackerReady(this.sessionInGeneration(sessionId, requestedSessionGeneration));
             await this.closeStaleSessionOpen(sessionId, requestedSessionGeneration);
         }
         const savedTitle = normalizeSessionTitle(thread.name);
@@ -4648,13 +4669,13 @@ export class CodexAcpServer {
             subagents: this.createSubagentRouter(sessionId, true, sessionMetadata.rolloutPath),
             ...this.sessionStateDefaults(sessionMetadata),
         };
-        this.installSessionState(sessionState, sessionMetadata.threadStatus ?? thread.status, pendingTitle);
+        const previous = this.installSessionState(sessionState, sessionMetadata.threadStatus ?? thread.status, pendingTitle);
         this.recovery?.markLoaded(sessionState, openGeneration);
         if (knownAccount === "pending") {
             this.applyLateAccountRead(sessionState, authorization, authStatusVersionAtStart);
         }
         await this.takeModelsAfterOpen(sessionState, modelListUpdates);
-        if (request.configOptions?.length) await this.applyInitialConfigOptions(sessionState, request.configOptions, settleTrackerReady);
+        if (request.configOptions?.length) await this.applyInitialConfigOptions(sessionState, request.configOptions, previous, settleTrackerReady);
 
         if (requestedMcpServers.length > 0) {
             this.peer.mcpStartup.begin(sessionId, requestedMcpServers, mcpServerStartupVersion, {
@@ -5418,6 +5439,14 @@ export class CodexAcpServer {
         return uri;
     }
 
+    /** A first resume can install session state before the client receives a successful response. */
+    private requireActiveSession(sessionId: string): SessionState {
+        if (this.clientDelivery.sessionSetupReady(sessionId)) {
+            throw new RequestError(-32002, `Session ${sessionId} is not active`, {sessionId});
+        }
+        return this.getSessionState(sessionId);
+    }
+
     getSessionState(sessionId: string): SessionState {
         const sessionState = this.sessions.get(sessionId);
         if (!sessionState) {
@@ -5724,12 +5753,9 @@ export class CodexAcpServer {
     promptV2(params: acpV2.PromptRequest, signal?: AbortSignal): Promise<acpV2.PromptResponse> {
         try {
             const {sessionId, idempotencyKey} = params;
+            const sessionState = this.requireActiveSession(sessionId);
             this.assertSessionNotReloading(sessionId);
-            if (this.clientDelivery.sessionSetupReady(sessionId)) {
-                throw new RequestError(-32002, `Session ${sessionId} is not active`, {sessionId});
-            }
             const request = toV1PromptRequest(params);
-            const sessionState = this.getSessionState(sessionId);
             if (this.sessionIsClosing(sessionId)) {
                 throw RequestError.invalidRequest(`Session ${sessionId} is closing`);
             }
@@ -6715,6 +6741,7 @@ export class CodexAcpServer {
     /** On v2, also cancel a turn that Codex started on its own. */
     async cancel(params: acp.CancelNotification): Promise<void> {
         const child = this.subagentAssociations.get(params.sessionId);
+        if (this.clientDelivery.sessionSetupReady(child?.rootSessionId ?? params.sessionId)) return;
         if (child && this.usesStandardSubagents()) {
             const root = this.sessions.get(child.rootSessionId);
             if (root?.subagents instanceof StandardSubagentEventRouter) {

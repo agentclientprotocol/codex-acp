@@ -204,6 +204,11 @@ export class AppServerRecovery<S extends RecoverableSession> {
         this.loadedGenerations.set(session, generation);
     }
 
+    /** Resume this session on its next use, even if the app-server is still running. */
+    markUnloaded(session: S): void {
+        this.loadedGenerations.delete(session);
+    }
+
     /** The end of a resume of `sessionId` that is in flight, ignoring its result; `undefined` without one. */
     settleResume(sessionId: string): Promise<void> | undefined {
         return this.resumesById.get(sessionId)?.catch(() => undefined);
