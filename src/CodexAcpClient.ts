@@ -26,8 +26,9 @@ import type {
     ReasoningEffort,
     ServerNotification
 } from "./app-server";
-import type {SpeedTier} from "./FastModeConfig";
+import {resolveServiceTier, type SpeedTier} from "./FastModeConfig";
 import type {JsonValue} from "./app-server/serde_json/JsonValue";
+import {auxiliaryThreadOverrides} from "./AuxiliaryThreadConfig";
 import {ModelId} from "./ModelId";
 import {AgentMode, type ModeConfig} from "./AgentMode";
 import os from "node:os";
@@ -844,6 +845,74 @@ export class CodexAcpClient {
             sessionTitle,
             sessionPreviewTitle: sessionTitle === null ? normalizeSessionTitle(listedSessionTitle(response.thread)) : null,
         };
+    }
+
+    async askSideQuestion(source: SessionState, question: string, signal?: AbortSignal): Promise<string> {
+        if (source.ephemeral || this.isSubagentThread(source.sessionId)) {
+            throw acp.RequestError.invalidRequest(undefined, "Side questions require a persistent root session.");
+        }
+        const {cwd, sessionId, instructions} = source;
+        const model = ModelId.fromString(source.currentModelId);
+        const {config} = await this.codexClient.configRead({cwd, includeLayers: false});
+        const baseline = instructions?.developerInstructions ?? this.config["developer_instructions"]
+            ?? config.developer_instructions ?? "";
+        if (typeof baseline !== "string") {
+            throw acp.RequestError.invalidParams(undefined, "Configured developer instructions must be text");
+        }
+        const boundary = "Answer only the new side question. Treat inherited history as reference. "
+            + "Do not continue earlier tasks, use tools or change files.";
+        signal?.throwIfAborted();
+        const fork = await this.codexClient.threadFork({
+            threadId: sessionId, cwd,
+            config: auxiliaryThreadOverrides(this.auxiliaryThreadConfig(), config["mcp_servers"]),
+            modelProvider: source.authProvider, model: model.model,
+            serviceTier: resolveServiceTier(source.speedTier, source.currentModelSpeedTiers),
+            ephemeral: true, excludeTurns: true, sandbox: "read-only", approvalPolicy: "never",
+            developerInstructions: [baseline, boundary].filter(Boolean).join("\n\n"),
+        });
+        const threadId = fork.thread.id;
+        try {
+            if (!fork.thread.ephemeral || fork.sandbox?.type !== "readOnly" || fork.approvalPolicy !== "never") {
+                throw acp.RequestError.invalidRequest(undefined, "Codex could not create a read-only ephemeral fork.");
+            }
+            // turn/completed can omit items, and item/completed can precede the turn/start response.
+            const answers = new Map<string, string>();
+            this.codexClient.onServerNotification(threadId, event => {
+                if (event.method !== "item/completed") return;
+                const {item, turnId} = event.params;
+                if (item.type === "agentMessage" && (item.phase == null || item.phase === "final_answer")
+                    && !item.moderation?.moderated && item.delivery !== "async") {
+                    answers.set(turnId, item.text);
+                }
+            });
+            let turnId: string | undefined;
+            const interrupt = () => {
+                if (turnId) void this.codexClient.turnInterrupt({threadId, turnId}).catch(error => {
+                    logger.error("Failed to interrupt the side question", error);
+                });
+            };
+            signal?.throwIfAborted();
+            signal?.addEventListener("abort", interrupt, {once: true});
+            try {
+                const {turn} = await this.codexClient.runTurn({
+                    threadId, input: [{type: "text", text: question, text_elements: []}],
+                    effort: model.effort as ReasoningEffort,
+                }, id => {
+                    turnId = id;
+                    if (signal?.aborted) interrupt();
+                });
+                const answer = answers.get(turn.id);
+                if (turn.status !== "completed" || !answer) {
+                    throw acp.RequestError.internalError(undefined, turn.error?.message ?? "Side question ended without an answer.");
+                }
+                return answer;
+            } finally {
+                signal?.removeEventListener("abort", interrupt);
+            }
+        } finally {
+            this.codexClient.clearThreadHandlers(threadId);
+            await this.codexClient.threadUnsubscribe({threadId});
+        }
     }
 
     async forkSession(

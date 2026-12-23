@@ -1,6 +1,6 @@
 import type { CodexAppServerClient } from "./CodexAppServerClient";
 import type { ThreadStartParams, Turn } from "./app-server/v2";
-import {recordOrNull} from "./permissions/json";
+import {auxiliaryThreadOverrides} from "./AuxiliaryThreadConfig";
 import {settledWithin} from "./StdUtils";
 
 // Use cheap model to generate a title
@@ -126,18 +126,12 @@ export class TitleGenerator {
         const client = this.client;
         const base = this.getThreadConfig();
         const {config} = await client.configRead({cwd: this.cwd, includeLayers: false});
-        // Codex merges servers by name, so an empty table would leave configured servers enabled.
-        const servers = Object.keys(config["mcp_servers"] ?? {});
         const {thread} = await client.threadStart({
             cwd: this.cwd,
             ephemeral: true,
             // A writable thread can enable project settings that config/read did not see.
             sandbox: "read-only",
-            config: {
-                ...base,
-                features: {...recordOrNull(base?.["features"]), hooks: false},
-                mcp_servers: Object.fromEntries(servers.map(name => [name, {enabled: false}])),
-            },
+            config: auxiliaryThreadOverrides(base, config["mcp_servers"]),
         });
 
         const {turn} = await client.runTurn({

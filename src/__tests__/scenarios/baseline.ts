@@ -175,7 +175,7 @@ const MCP_COMMAND = {
  * Session config options put permissions and collaboration modes after the model options.
  * Initialize also advertises account quota, text-only append system prompts, client-set titles, session options and ephemeral sessions.
  * It no longer advertises `sessionCapabilities.subagents`, which the subagent RFD does not define for an Agent.
- * It advertises the `sessionRead` extension in its `_meta`.
+ * It advertises `/btw` and the `sideQuestion` and `sessionRead` extensions in its `_meta`.
  * Only a command that equals the baseline `/mcp` command changes.
  */
 export function withFeatureChanges(messages: RecordedMessage[]): RecordedMessage[] {
@@ -187,7 +187,7 @@ export function withFeatureChanges(messages: RecordedMessage[]): RecordedMessage
             const session = capabilities?.["sessionCapabilities"] as Json | undefined;
             if (session) {
                 const {subagents: _subagents, ...kept} = session;
-                return {...message, params: {...params, _meta: {...params["_meta"] as Json, sessionRead: {supported: true}}, agentCapabilities: {
+                return {...message, params: {...params, _meta: {...params["_meta"] as Json, sideQuestion: {supported: true}, sessionRead: {supported: true}}, agentCapabilities: {
                     ...capabilities, quota: {}, auth: {...capabilities?.["auth"] as Json, status: {}},
                     sessionCapabilities: {...kept, systemPrompt: {}, title: {}, options: {}, _meta: {ephemeral: {}}},
                 }}};
@@ -206,6 +206,10 @@ export function withFeatureChanges(messages: RecordedMessage[]): RecordedMessage
         if (update === undefined || update["sessionUpdate"] !== "available_commands_update") return message;
         const commands = (update["availableCommands"] as unknown[]).map(command =>
             JSON.stringify(canonical(command)) === baselineMcp ? MCP_COMMAND : command);
+        const review = commands.findIndex(command => (command as Json)["name"] === "review");
+        if (review >= 0) commands.splice(review, 0, {
+            name: "btw", description: "Ask a side question without changing the session history.", input: {hint: "question"},
+        });
         return {...message, params: {...(message.params as Json), update: {...update, availableCommands: commands}}};
     });
 }

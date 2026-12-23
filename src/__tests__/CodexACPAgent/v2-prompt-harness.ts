@@ -200,7 +200,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     codexResponses?: Record<string, (params: unknown) => Promise<unknown>>,
     beforeInitializeResponseWrite?: () => Promise<void>,
     beforeSetupResponseWrite?: () => Promise<void>,
-    newSessionMeta?: {mcpStartupAwaitTimeoutMs: number},
+    newSessionMeta?: {mcpStartupAwaitTimeoutMs?: number; codex?: {ephemeral: boolean}},
     onAgent?: (agent: CodexAcpServer) => void,
 } = {}): Promise<PromptSession> {
     const mocks = createMockConnections();

@@ -72,6 +72,9 @@
     "steering": {
       "supported": true
     },
+    "sideQuestion": {
+      "supported": true
+    },
     "sessionRead": {
       "supported": true
     }
