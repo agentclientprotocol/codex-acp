@@ -1,6 +1,9 @@
 import {afterEach, describe, expect, it, vi} from "vitest";
+import {CommandExecutionApprovalRequest} from "../../CodexAppServerClient";
+import {deferred} from "../acp-test-utils";
 import {
-    agentMessageDelta, codexResponse, connectSession, createThread, cwd, sessionId, turnCompleted, turnStarted, type PromptSession,
+    agentMessageDelta, codexResponse, connectSession, createThread, cwd, itemCompleted, sessionId,
+    turnCompleted, turnId, turnStarted, userMessageItem, type PromptSession,
 } from "./v2-prompt-harness";
 import {expectConformingV2SessionUpdates} from "./v2-session-update-guard";
 
@@ -67,6 +70,46 @@ describe("a failed reopen of an open session", () => {
         h.emit(turnCompleted());
     });
 
+    it.each(["complete", "cancel"] as const)("holds live traffic as soon as replay queues behind publication (%s)", async outcome => {
+        version = 2;
+        h = await connectSession(version, {onRequestPermission: () => ({outcome: {outcome: "cancelled"}})});
+        const release = deferred<void>();
+        vi.spyOn(h.agent, "captureSessionSetupPublication").mockReturnValueOnce(() => release.promise);
+        await reopen({replayFrom: null});
+        const prompt = h.sendPrompt([{type: "text", text: "Hello"}]);
+        await vi.waitFor(() => expect(h.turnStartParams).toHaveLength(1));
+        h.emit(turnStarted());
+        h.emit(itemCompleted(userMessageItem(h.turnStartParams[0]!["clientUserMessageId"] as string)));
+        await prompt;
+        await h.waitForNotifications();
+        const controller = new AbortController();
+        const queued = reopen({}, controller.signal);
+        await h.request("session/list", {}); // The router has received the queued resume.
+        const start = h.wireMessages.length;
+        h.emit({method: "thread/name/updated", params: {threadId: sessionId, threadName: "Live rename"}});
+        h.emit(agentMessageDelta("Held"));
+        const approval = h.triggerApproval(CommandExecutionApprovalRequest.method, {
+            kind: "command", threadId: sessionId, turnId, itemId: "cmd", command: "ls", cwd, startedAtMs: 0, environmentId: null,
+        });
+        await h.waitForNotifications();
+        if (outcome === "cancel") {
+            controller.abort();
+            await h.request("session/list", {});
+        }
+        release.resolve();
+        if (outcome === "cancel") await expect(queued).rejects.toMatchObject({code: -32800});
+        else await queued;
+        await approval;
+        const traffic = h.wireMessages.slice(start).filter(message => !("result" in message));
+        if (outcome === "cancel") expect(traffic[0]).toHaveProperty("error");
+        else expect(traffic[0]).toMatchObject({params: {update: {sessionUpdate: "replay_complete"}}});
+        expect(traffic).toContainEqual(expect.objectContaining({method: "session/request_permission"}));
+        expect(texts()).toEqual(["Held"]);
+        expect(h.scopedUpdates.some(({update}) => update.sessionUpdate === "session_info_update" && update.title === "Live rename")).toBe(true);
+        h.emit(turnCompleted());
+        await h.promptRunFinished();
+    });
+
     it("lets a queued reopen run once the failed one released the session", async () => {
         await open();
         const {release, reached} = hold("thread/resume", async () => { throw new Error("Unavailable"); });
@@ -75,9 +118,16 @@ describe("a failed reopen of an open session", () => {
         await reached();
         h.setCodexResponse("thread/resume", async () => codexResponse("thread/resume"));
         const queued = reopen();
+        await h.request("session/list", {});
+        h.emit({method: "thread/name/updated", params: {threadId: sessionId, threadName: "During second replay"}});
         release();
         await expect(failed).rejects.toMatchObject({code: -32603});
         await queued;
+        const updates = h.scopedUpdates.map(entry => entry.update);
+        const marker = updates.findIndex(update => update.sessionUpdate === "replay_complete");
+        expect(marker).toBeGreaterThanOrEqual(0);
+        expect(updates.findIndex(update => update.sessionUpdate === "session_info_update" && update.title === "During second replay"))
+            .toBeGreaterThan(marker);
     });
 
     it("replaces the MCP servers that the failed reopen left in Codex", async () => {

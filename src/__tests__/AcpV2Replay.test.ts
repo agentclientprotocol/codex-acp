@@ -98,6 +98,7 @@ describe("V2 replay boundaries", () => {
         const idle: acp.UpdateSessionNotification = {sessionId: "session", update: {sessionUpdate: "state_update", state: "idle"}};
         const replay = new AcpV2Replay(async params => { sent.push(params); });
         const controller = new AbortController();
+        const release = replay.reserve("session", []);
         let waiting!: Promise<void>;
         const failed = replay.run("session", async () => {
             waiting = replay.wait("session");
@@ -111,7 +112,7 @@ describe("V2 replay boundaries", () => {
         // The error response is not written yet.
         await replay.notify(idle);
         expect(sent).toEqual([]);
-        await replay.releaseFailed("session", deliver);
+        await release(deliver);
         if (deliver) await waiting;
         else await expect(waiting).rejects.toMatchObject({code: -32800});
         expect(sent).toEqual(deliver ? [running, idle] : []);

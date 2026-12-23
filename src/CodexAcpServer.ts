@@ -867,7 +867,7 @@ export class CodexAcpServer {
             || (this.usesStandardSubagents() && this.codexAcpClient.isSubagentThread(sessionId));
     }
 
-    captureSessionSetup(sessionId: string): () => void {
+    captureSessionSetup(sessionId: string, replay: boolean) {
         const router = this.sessions.get(sessionId)?.subagents;
         if (router instanceof StandardSubagentEventRouter) router.suspendCancellation();
         const generation = this.getSessionGeneration(sessionId);
@@ -878,7 +878,9 @@ export class CodexAcpServer {
             }
         };
         check();
-        return check;
+        const releaseReplay = replay ? AcpV2Connection.of(this.connection)?.replay.reserve(sessionId,
+            this.subagentAssociations.forRoot(sessionId).map(child => child.sessionId)) : undefined;
+        return {assertCurrent: check, releaseReplay};
     }
 
     dispose(): void {
@@ -918,11 +920,11 @@ export class CodexAcpServer {
      * written. A session that was already open then gets the updates that the failed setup held. Those of
      * any other session are dropped.
      */
-    captureFailedSessionSetupRelease(sessionId: string): () => Promise<void> {
+    captureFailedSessionSetupRelease(sessionId: string, releaseReplay?: (deliver: boolean) => Promise<void>): () => Promise<void> {
         const wasOpen = this.sessions.has(sessionId);
         return async () => {
             const session = wasOpen && !this.sessionIsClosing(sessionId) ? this.sessions.get(sessionId) : undefined;
-            await AcpV2Connection.of(this.connection)?.replay.releaseFailed(sessionId, session !== undefined).catch(error => {
+            await releaseReplay?.(session !== undefined).catch(error => {
                 logger.error(`Failed to send the updates held during the failed resume of session ${sessionId}`, error);
             });
             if (session) await this.releaseChildTraffic(session, false);
