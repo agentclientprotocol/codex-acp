@@ -43,10 +43,12 @@ as soon as the session is created. With the field, the wait ends when the startu
 whichever comes first. The adapter never cancels the startup.
 It keeps tracking every requested server in the background.
 
-A requested server whose name the Codex config already defines is not passed to Codex: Codex runs its own entry
-instead. The wait leaves such a server out, because its startup events, if any, belong to the entry of Codex. A disabled
-entry sends none. The adapter reports such a server with the other startup reports, in the same shape, with a text that
-says the server was not started.
+By default, a server defined in Codex takes precedence over a requested server of the same name, even if it is
+disabled. The adapter reports the requested server as skipped and excludes it from the wait.
+
+A `CODEX_CONFIG` entry without a `command` or `url` supplies settings for the requested server. For example,
+`mcp_servers.files.tools.echo.approval_mode` sets the approval policy for `echo` while the client supplies the
+`files` server's transport.
 
 An active project configuration takes precedence over a client server of the same name, including in an unmarked
 read-only workspace. When the project configuration is disabled, for example because the project is marked

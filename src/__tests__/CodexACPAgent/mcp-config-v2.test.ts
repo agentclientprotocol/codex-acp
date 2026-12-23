@@ -105,12 +105,28 @@ describe('MCP server config from ACP v1 and v2 session requests', () => {
         expect(toHttp).toHaveBeenCalledTimes(1);
     });
 
+    it.each([false, true])('merges only CODEX_CONFIG entries without a transport (filtering disabled: %s)', async disabled => {
+        vi.stubEnv("DISABLE_MCP_CONFIG_FILTERING", String(disabled));
+        onTestFinished(() => void vi.unstubAllEnvs());
+        const tools = {finish: {approval_mode: "approve"}};
+        const local = {command: "/bin/local", tools};
+        const url = "https://example.com/mcp";
+        const config = await startSessionWithMcpServers([
+            {type: "stdio", name: "files", command: "/bin/mcp-fs"},
+            {type: "http", name: "other", url},
+        ], [], undefined, {mcp_servers: {files: {tools}, other: local}, "mcp_servers.files.startup_timeout_sec": 30});
+        expect(config["mcp_servers"]).toEqual({
+            files: {command: "/bin/mcp-fs", args: [], env: {}, tools, startup_timeout_sec: 30},
+            other: disabled ? {url, http_headers: {}} : local,
+        });
+    });
+
     it('keeps healthy servers when an ACP bridge fails to open', async () => {
         const toHttp = vi.fn<McpOverAcpToHttp>().mockRejectedValue(new Error("listen failed"));
         const config = await startSessionWithMcpServers([
             {type: "acp", name: "tools", serverId: "id"}, {type: "http", name: "healthy", url: "https://example.com"},
-        ], [], toHttp);
-        expect(config["mcp_servers"]).toEqual({healthy: {url: "https://example.com", http_headers: {}}});
+        ], [], toHttp, {mcp_servers: {tools: {startup_timeout_sec: 30}, healthy: {tool_timeout_sec: 15}}});
+        expect(config["mcp_servers"]).toEqual({healthy: {url: "https://example.com", http_headers: {}, tool_timeout_sec: 15}});
         expect(config["features"]).not.toHaveProperty("mcp_2026_07_28");
     });
 
