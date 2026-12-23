@@ -143,7 +143,7 @@ function connectAgent(
                 return result;
             });
         }
-        const assertCurrent = agent.captureSessionSetup(sessionId);
+        const {assertCurrent, releaseReplay} = agent.captureSessionSetup(sessionId, "replayFrom" in params && params.replayFrom != null);
         const state = setups.get(sessionId) ?? {tail: Promise.resolve(), publication: Promise.resolve(), epoch: 0, pending: 0};
         setups.set(sessionId, state);
         state.pending++;
@@ -164,15 +164,15 @@ function connectAgent(
                     await publication;
                     if (publication === state.publication) break;
                 }
-                if (signal.aborted) throw new acp.RequestError(-32800, "Session setup was cancelled");
-                assertCurrent();
-                const releaseFailed = agent.captureFailedSessionSetupRelease(sessionId);
+                const releaseFailed = agent.captureFailedSessionSetupRelease(sessionId, releaseReplay);
                 responseWritten = new Promise(written => responses.afterWrite(requestId, successful => {
                     if (!successful) state.publication = releaseFailed();
                     else if (epoch === state.epoch && publish) state.publication = publish();
                     void state.publication.then(finish, finish);
                     written();
                 }));
+                if (signal.aborted) throw new acp.RequestError(-32800, "Session setup was cancelled");
+                assertCurrent();
                 const result = await forStoredSession(params, operation);
                 if (signal.aborted) throw new acp.RequestError(-32800, "Session setup was cancelled");
                 publish = agent.captureSessionSetupPublication(sessionId);
