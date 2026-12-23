@@ -95,12 +95,14 @@ describe('CodexACPAgent - initialize', () => {
         });
     });
 
-    it.each([1, 2] as const)("omits the options capability for JetBrains 2026.1 on v%s", async version => {
+    it.each([1, 2] as const)("disables session/options for JetBrains 2026.1 on v%s", async version => {
         const info = {name: "JetBrains.WebStorm", version: "2026.1.1"};
         const session = version === 1
             ? (await agent.initialize({protocolVersion: 1, clientInfo: info})).agentCapabilities?.sessionCapabilities
             : (await agent.initializeV2({protocolVersion: 2, info})).capabilities?.session;
         expect(session).not.toHaveProperty("options");
+        const preview = version === 1 ? agent.sessionOptions({cwd: "/repo"}) : agent.sessionOptionsV2({cwd: "/repo"});
+        await expect(preview).rejects.toMatchObject({code: -32601});
     });
 
     it('should advertise the AIR extension only to AIR', async () => {
