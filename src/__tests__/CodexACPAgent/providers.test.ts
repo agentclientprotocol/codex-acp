@@ -292,7 +292,8 @@ describe("Configurable LLM providers (providers/*)", () => {
         const agent = fixture.getCodexAcpAgent();
         await agent.initialize({protocolVersion: acp.PROTOCOL_VERSION});
         const sessions = (agent as unknown as {sessions: Map<string, ReturnType<typeof createTestSessionState>>}).sessions;
-        const firstSession = createTestSessionState({sessionId: "thread-1", cwd: "/one"});
+        const mcpServers = [{name: "tools", command: "tools", args: [], env: []}];
+        const firstSession = createTestSessionState({sessionId: "thread-1", cwd: "/one", mcpServers});
         const secondSession = createTestSessionState({sessionId: "thread-2", cwd: "/two"});
         const firstSessionPrepare = vi.spyOn(firstSession.asyncTasks, "prepareForAppServerReplacement");
         const secondSessionPrepare = vi.spyOn(secondSession.asyncTasks, "prepareForAppServerReplacement");
@@ -315,8 +316,9 @@ describe("Configurable LLM providers (providers/*)", () => {
         expect(secondSessionPrepare).toHaveBeenCalledOnce();
         expect(firstSessionSetAppServer).toHaveBeenCalledWith(firstGatewayReplacement.appServerClient);
         expect(secondSessionSetAppServer).toHaveBeenCalledWith(firstGatewayReplacement.appServerClient);
-        expect(firstGatewayResume).toHaveBeenCalledWith(expect.objectContaining({sessionId: "thread-1", cwd: "/one"}), undefined, undefined);
-        expect(firstGatewayResume).toHaveBeenCalledWith(expect.objectContaining({sessionId: "thread-2", cwd: "/two"}), undefined, undefined);
+        const requests = firstGatewayResume.mock.calls.map(([request]) => request);
+        expect(requests).toContainEqual(expect.objectContaining({sessionId: "thread-1", cwd: "/one", mcpServers}));
+        expect(requests).toContainEqual(expect.objectContaining({sessionId: "thread-2", cwd: "/two", mcpServers: []}));
 
         await agent.setProvider({
             providerId: OPENAI_PROVIDER_ID,

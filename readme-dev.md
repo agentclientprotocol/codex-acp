@@ -1,15 +1,16 @@
 This package uses the bundled `@openai/codex` dependency by default.
-Set `CODEX_PATH` to run a different Codex binary; versions other than the one specified in `package.json` may not be compatible.
+Set `CODEX_PATH` to run a different Codex binary, `minimumCodexVersion` in `package.json` or newer. CI runs the integration tests with the bundled Codex and with that minimum.
 
 ### Runtime environment
 
 - `CODEX_API_KEY` - API key used when the API-key auth method is selected. Takes precedence over `OPENAI_API_KEY`.
 - `OPENAI_API_KEY` - fallback API key used when the API-key auth method is selected.
 - `CODEX_PATH` - run a specific Codex executable instead of the bundled package dependency.
-- `CODEX_CONFIG` - JSON object merged into the Codex session config. `hooks` move to App Server startup (`-c hooks=...`) for AIR review; Codex rejects malformed hooks at startup and `initialize` reports its error.
+- `CODEX_CONFIG` - JSON object merged into the Codex session config. The adapter passes `projects` and `hooks` to the app-server at startup so workspace discovery can use the configured trust decisions and AIR can review hooks. Codex reports invalid project trust levels and malformed hooks through `initialize`.
 - `MODEL_PROVIDER` - model provider to pass to Codex for new sessions.
 - `DEFAULT_AUTH_REQUEST` - ACP auth request JSON used when Codex requires authentication.
-- `INITIAL_AGENT_MODE` - initial mode id: `read-only`, `workspace-write`, `agent`, `agent-full-access`, or `permission-profile:<profile-id>`. See [permission profile selection](docs/permission-profiles.md).
+- `CODEX_ACP_EXTERNAL_SANDBOX` - set to exactly `true` to offer [Host sandbox](docs/permissions.md#host-sandbox) when the host already isolates the adapter and its children. The default mode stays the same.
+- `INITIAL_AGENT_MODE` - initial mode id: `read-only`, `workspace-write`, `agent`, `agent-full-access`, `external-sandbox` (when enabled), or `permission-profile:<profile-id>`. See [permissions](docs/permissions.md).
 - `NO_BROWSER` - hide browser-based ChatGPT auth when set.
 - `APP_SERVER_LOGS` - directory for adapter logs.
 - `CODEX_ACP_APP_SERVER_CRASH_LIMIT` - how many crashes of the Codex app-server in the crash window stop its automatic restart (default `5`).
@@ -251,7 +252,11 @@ schema alone:
   the receipt while the message is retained. Resume alone does not prove that a live-only command
   or its key survived a disconnect, so clients should not blindly resubmit an unanswered command.
 - Every successful `session/resume` sends a current-state snapshot after any replay and before its
-  response. An idle snapshot is not another completed turn and repeats no usage or failure metadata.
+  response. An idle snapshot omits completion metadata. [Token usage](docs/token-usage.md) streams separately for each model call.
+- When `session/resume` (or v1 `session/load`) of an open session fails, the session stays open and its
+  work continues. The request's MCP servers and options might already apply, and subagents cannot be
+  cancelled until a later resume succeeds. On v2, a failed replay sends no `replay_complete`, and the
+  updates it held follow the error response.
 - Permission and elicitation requests affect aggregate foreground state: another runnable item keeps
   the session running, and answering one wait does not resume work that remains blocked. Withdrawing
   a request on cancellation does not resume the workflow; late answers cannot revive an ended turn.

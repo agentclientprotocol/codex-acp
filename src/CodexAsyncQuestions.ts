@@ -17,11 +17,9 @@
  */
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {type AcpClientConnection, AcpV2Connection} from "./ACPSessionConnection";
-import type {ServerNotification} from "./app-server";
 import type {ThreadItem, ToolRequestUserInputQuestion} from "./app-server/v2";
 import {buildUserInputSchema, userInputAnswers, userInputAnswerText} from "./CodexElicitationHandler";
 import type {SessionSteeringResponse, SessionSteerRequest} from "./AcpExtensions";
-import {clientSupportsFormElicitation} from "./ElicitationCapabilities";
 import {logger} from "./Logger";
 import type {ToolFacts} from "./tool-calls/ToolFacts";
 import {clientSupportsNotices, createSessionNotice} from "./SessionNotice";
@@ -95,12 +93,17 @@ export function asyncQuestionReplyHistory(item: ThreadItem & {type: "userMessage
         report: "start",
         name: TOOL_NAME,
         kind: "other",
-        title: "Answered questions",
+        title: questionTitle(replies),
         status: "completed",
         input: {questions: replies.map(({questionItemId, question}) => ({questionItemId, question}))},
         opaqueResult: replies,
         result: [{type: "content", content: {type: "text", text: displayReplies(replies)}}],
     };
+}
+
+function questionTitle(questions: readonly {question: string}[]): string {
+    const first = questions[0]?.question.trim() || "Codex question";
+    return questions.length > 1 ? `${first} (+${questions.length - 1} more)` : first;
 }
 
 function displayReplies(replies: readonly AsyncQuestionReply[]): string {
@@ -177,39 +180,26 @@ export class AsyncQuestionElicitations {
         private readonly client: AsyncQuestionClient,
     ) {}
 
-    /** Opens the questions of a completed async message without waiting for an answer. */
-    handleNotification(notification: ServerNotification): void {
-        switch (notification.method) {
-            case "item/completed": {
-                const {threadId, item} = notification.params;
-                if (threadId === this.sessionId && item.type === "agentMessage" && item.delivery === "async"
-                    && (item.questions?.length ?? 0) > 0) {
-                    this.ask(item);
-                }
-                return;
-            }
-            default:
-                return;
-        }
-    }
-
     /** Cancels every open question, when the session closes or its app-server is gone. */
     dispose(): void {
         for (const request of this.requests.values()) request.abort();
         this.requests.clear();
     }
 
-    private ask(message: AsyncQuestionMessage): void {
-        if (!clientSupportsFormElicitation(this.clientCapabilities) || this.requests.has(message.id)) return;
+    /** Opens the questions of a completed async message without waiting for an answer. */
+    ask(message: AsyncQuestionMessage): void {
+        if (this.requests.has(message.id)) return;
         const pending = new AbortController();
         this.requests.set(message.id, pending);
         const questions = formQuestions(message);
         const request: acp.CreateElicitationRequest = {
             sessionId: this.sessionId,
             mode: "form",
-            message: "Codex keeps working while you answer. Your answer continues the conversation.",
-            // Questions are answered independently, as in Codex.
-            requestedSchema: buildUserInputSchema(questions, this.clientCapabilities, false),
+            message: questionTitle(questions),
+            requestedSchema: {
+                ...buildUserInputSchema(questions, this.clientCapabilities, false),
+                description: "Codex keeps working while you answer. Your answer continues the conversation.",
+            },
             _meta: {codex: {delivery: "async"}},
         };
         void this.client.createElicitation(request, pending.signal).then(

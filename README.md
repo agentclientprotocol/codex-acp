@@ -9,15 +9,17 @@ Use [OpenAI Codex](https://github.com/openai/codex) from [Agent Client Protocol]
 ## Features
 
 - ChatGPT, API key, and client-provided custom gateway authentication.
-- Preview and select model, reasoning effort, Fast and Ultrafast modes, approval, sandbox mode, and configured [Codex permission profiles](docs/permission-profiles.md) through [session options](docs/session-options.md).
+- Connection-wide [account quotas and spend limits](docs/account-quota.md) in ACP v1 and v2.
+- Preview and select model, reasoning effort, speed (Standard, Fast, or Ultrafast), approval, sandbox mode, and configured [Codex permission profiles](docs/permissions.md) through [session options](docs/session-options.md).
 - Concrete recommended model and reasoning-effort values through the opt-in [AIR recommended config values](docs/air-extensions.md#recommended-config-values) capability.
 - Text prompts, embedded context, images, resource links, and additional workspace directories.
-- Shell command, file change, [permission request](docs/air-extensions.md#permission-presentation), MCP tool call, terminal output, reasoning, [plan](docs/plans.md), web search, image generation, image view, token usage, and review events.
+- Shell command, file change, [permission request](docs/air-extensions.md#permission-presentation), MCP tool call, terminal output, reasoning, [plan](docs/plans.md), web search, image generation, image view, [token usage](docs/token-usage.md), and review events.
 - Compact file changes through the negotiated [AIR diff patch extension](docs/air-extensions.md#diff-patch).
 - For AIR, one tool call shape with each fact in one field, as the [tool call contract](docs/air-extensions.md#tool-call-contract) defines. Other clients keep the earlier fields.
 - [Native ACP subagent sessions](docs/subagent-sessions.md) with separate child histories and permissions. ACP v2 selects the standard route without capability negotiation.
+- [Ephemeral sessions](docs/ephemeral-sessions.md) for multi-turn work that stays out of Codex history.
 - [Session cursors](docs/session-cursors.md): `cursor_update` positions and `session/fork` at a cursor.
-- Editing a user message in place with [`_session/rewind`](docs/air-extensions.md#session-rewind) for AIR.
+- Editing a user message in place with [`session/rewind`](docs/session-rewind.md) in ACP v2 and [`_session/rewind`](docs/air-extensions.md#session-rewind) for AIR on ACP v1.
 - Mid-turn input through the [_session/steering extension](docs/steering.md), with an opt-in host-owned fallback when no turn can accept it.
 - Read-only session history replay through [`_session/read`](docs/session-read.md), without acquiring the Codex writer lock or opening the session.
 - [Async Codex questions](docs/async-questions.md) as non-blocking form elicitations, with answers steered into the turn that asked them.
@@ -28,6 +30,7 @@ Use [OpenAI Codex](https://github.com/openai/codex) from [Agent Client Protocol]
 - For AIR, the [model list](docs/model-list.md) of an API key source: which models a session offers, in which order, and as which Codex model.
 - A per-turn [agent file-change report](docs/air-extensions.md#agent-file-change-report) after capability negotiation.
 - Client-provided MCP servers over stdio, HTTP, or the existing ACP connection ([MCP-over-ACP](docs/mcp-over-acp.md)).
+- [Skills of additional directories](docs/additional-directory-skills.md): each session gets the skills of the directories it was created with.
 - Slash commands: `/status`, `/mcp` (with `/mcp reconnect`), `/skills`, `/goal`, `/review`, `/review-branch`, `/review-commit`, `/compact`, and `/logout`, as well as configured skills.
 
 ## Installation
@@ -45,7 +48,7 @@ npm install -g @agentclientprotocol/codex-acp
 codex-acp --version
 ```
 
-The npm package includes a compatible `@openai/codex` dependency. Set `CODEX_PATH` only when you want the adapter to run a different Codex binary:
+The npm package includes a compatible `@openai/codex` dependency. Set `CODEX_PATH` only when you want the adapter to run a different Codex binary. It must be at least the `minimumCodexVersion` in the adapter's [`package.json`](package.json).
 
 ```bash
 CODEX_PATH=/path/to/codex npx -y @agentclientprotocol/codex-acp
@@ -61,6 +64,16 @@ replace queued previews. See
 npx -y @agentclientprotocol/codex-acp@preview
 ```
 
+### Reuse an installed Codex with npm
+
+If you already have a compatible Codex, you can skip the adapter's Codex download. Run this in a dedicated directory:
+
+```bash
+npm install --omit=optional @agentclientprotocol/codex-acp
+```
+
+Run `node_modules/.bin/codex-acp` with `CODEX_PATH` set to the path of your Codex executable. Leave the executable where it is installed, because Codex finds its bundled tools relative to it. To switch back to the adapter's copy, run `npm install --include=optional` there and unset `CODEX_PATH`.
+
 ## Authentication
 
 The adapter advertises ACP auth methods during initialization. Clients can authenticate with:
@@ -68,6 +81,8 @@ The adapter advertises ACP auth methods during initialization. Clients can authe
 - ChatGPT login. Set `NO_BROWSER=1` to hide this method in remote or browserless environments.
 - API key via `CODEX_API_KEY` or `OPENAI_API_KEY`.
 - A custom OpenAI-compatible gateway, when the client opts in to the gateway auth capability.
+
+See [authentication](docs/authentication.md) for each method's flow and outcomes.
 
 Clients can [query authentication status](docs/auth-status.md) before starting a session.
 

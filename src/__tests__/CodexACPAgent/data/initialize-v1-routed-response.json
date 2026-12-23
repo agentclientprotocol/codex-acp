@@ -11,6 +11,7 @@
       "status": {}
     },
     "providers": {},
+    "quota": {},
     "loadSession": true,
     "promptCapabilities": {
       "embeddedContext": true,
@@ -25,7 +26,10 @@
       "options": {},
       "title": {},
       "additionalDirectories": {},
-      "systemPrompt": {}
+      "systemPrompt": {},
+      "_meta": {
+        "ephemeral": {}
+      }
     },
     "mcpCapabilities": {
       "acp": true,

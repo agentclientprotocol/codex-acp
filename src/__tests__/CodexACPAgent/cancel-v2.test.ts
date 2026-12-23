@@ -11,6 +11,7 @@ import {
     itemStarted,
     itemCompleted,
     turnStarted,
+    tokenUsageUpdated,
     turnCompleted,
     turnFinished,
     settle,
@@ -85,10 +86,8 @@ describe('session/cancel and session/close over ACP v2', () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
 
-        const response = client.sendPrompt([{type: "text", text: "Hello"}]);
-        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
-        client.emit(turnStarted());
-        client.emit(itemCompleted(userMessageItem(client.turnStartParams[0]!["clientUserMessageId"] as string)));
+        const {response, clientUserMessageId} = await startRunningPrompt(client);
+        client.emit(itemCompleted(userMessageItem(clientUserMessageId)));
         await response;
 
         client.emit(itemStarted(commandExecutionItem("unfinished")));
@@ -97,15 +96,51 @@ describe('session/cancel and session/close over ACP v2', () => {
         await client.promptRunFinished();
         await settle();
 
-        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "cancelled"}]);
-        const failedTool = client.transcript.findIndex(entry => "sessionUpdate" in entry
-            && entry.sessionUpdate.sessionUpdate === "tool_call_update" && entry.sessionUpdate.status === "failed");
-        const idle = client.transcript.findIndex(entry => "sessionUpdate" in entry
-            && entry.sessionUpdate.sessionUpdate === "state_update" && entry.sessionUpdate.state === "idle");
-        expect(failedTool).toBeGreaterThanOrEqual(0);
-        expect(idle).toBeGreaterThan(failedTool);
-        await expect(dump(client.transcript, client.turnStartParams[0]!["clientUserMessageId"] as string))
-            .toMatchFileSnapshot('data/cancel-v2-running-prompt.json');
+        await expect(dump(client.transcript, clientUserMessageId)).toMatchFileSnapshot('data/cancel-v2-running-prompt.json');
+    });
+
+    it.each([1, 2] as const)('stops foreground commands reported before and during cancellation on v%i', async version => {
+        const client = await connectSession(version);
+        closeClient = () => client.connection.close();
+        const {response, clientUserMessageId} = await startRunningPrompt(client);
+        client.emit(itemCompleted(userMessageItem(clientUserMessageId)));
+        if (version === 2) await response;
+
+        const background = {itemId: "background", processId: "1", command: "sleep 12", cwd};
+        const foreground = {...background, itemId: "foreground", processId: "2"};
+        const starting = {...background, itemId: "starting", processId: "3"};
+        client.setCodexResponse("thread/backgroundTerminals/list", async () => ({data: [background, foreground, starting], nextCursor: null}));
+        const stopped = deferred<{terminated: boolean}>();
+        const terminate = vi.fn(() => stopped.promise);
+        client.setCodexResponse("thread/backgroundTerminals/terminate", terminate);
+        client.emit(itemStarted(commandExecutionItem(background.itemId)));
+        client.emit(tokenUsageUpdated());
+        client.emit(itemStarted(commandExecutionItem(foreground.itemId)));
+        client.setCodexResponse("turn/interrupt", async () => {
+            client.emit(itemStarted(commandExecutionItem(starting.itemId)));
+            client.emit(tokenUsageUpdated());
+            client.emit(turnFinished("interrupted"));
+            return {};
+        });
+        await client.cancel();
+        await vi.waitFor(() => expect(terminate).toHaveBeenCalledExactlyOnceWith({threadId: sessionId, processId: "2"}));
+        if (version === 1) expect(client.transcript.some(entry => "promptResponse" in entry)).toBe(false);
+        else expect(stateUpdates(client.transcript).at(-1)?.state).toBe("running");
+        stopped.resolve({terminated: true});
+        await client.promptRunFinished();
+        expect(terminate).toHaveBeenCalledTimes(2);
+        expect(terminate).toHaveBeenLastCalledWith({threadId: sessionId, processId: "3"});
+        if (version === 1) await expect(response).resolves.toMatchObject({stopReason: "cancelled"});
+        else await vi.waitFor(() => expect(stateUpdates(client.transcript).at(-1)).toMatchObject({state: "idle", stopReason: "cancelled"}));
+
+        const start = client.scopedUpdates.length;
+        client.emit({method: "item/commandExecution/outputDelta", params: {
+            threadId: sessionId, turnId, itemId: foreground.itemId, delta: "late",
+        }});
+        client.emit(itemCompleted(commandExecutionItem(foreground.itemId, "completed")));
+        await client.waitForNotifications();
+        await client.request("session/list", {});
+        expect(client.scopedUpdates.slice(start)).toEqual([]);
     });
 
     it('preserves child approvals across foreground Stop and ends descendant work on Close', async () => {

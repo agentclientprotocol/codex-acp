@@ -62,12 +62,16 @@ Only these differences are allowed:
   ACP defines no merge for `_meta` keys, so the `_meta` of each report keeps every key that the adapter sent before.
 - Bug fixes: a unique MCP startup tool call id, the result of a dynamic tool in `content`,
   no output after a tool call ended, a terminal status for a replayed image generation,
-  the command as the title of a command approval, and `<server>: <tool>` as the title of an MCP tool call.
+  the command as the title of a command approval, `<server>: <tool>` as the title of an MCP tool call,
+  edited file paths in the tool call's standard `locations`,
+  and the command that Codex runs in the `rawInput` of a command and of its approval.
 - Feature changes for every client: the `/mcp` command has a new description and an input hint.
   The adapter advertises [`auth.status`](auth-status.md) and sends `auth/status_update` alongside the legacy `_auth/status_update`.
-  Session `configOptions` list model, reasoning effort, Fast mode, Ultrafast mode, permissions mode, and collaboration mode
+  Session `configOptions` list model, reasoning effort, speed (Standard, Fast, Ultrafast), permissions mode, and collaboration mode
   in that order, omitting unavailable options.
-  The first recorded text prompt starts automatic naming during the turn. Its text supplies the fallback title if generation or saving fails.
+  The adapter advertises [ephemeral sessions](ephemeral-sessions.md) to every client.
+  V1 clients that opt in to [per-call token usage](token-usage.md) receive `token_usage` updates in place of the deprecated `PromptResponse.usage` field.
+  The first recorded text prompt starts automatic naming in a persistent session. Its text supplies the fallback title if generation or saving fails, and the display title in an ephemeral session.
 - The client gets no AIR-only key.
   That is no `_meta.jetbrains.air` key and none of the earlier keys in [Removed keys](#removed-keys).
 - The output of a command arrives once, in the chunks or in `content`, as [Zed conventions](#zed-conventions) describe.
@@ -264,7 +268,7 @@ The adapter keeps them where they are.
 | `is_mcp_tool_call` | tool call `_meta.is_mcp_tool_call: true` | Identifies an MCP tool call even when the first report is its completion. |
 | `is_mcp_tool_approval` | `session/request_permission` request `_meta.is_mcp_tool_approval: true` | The permission request approves an MCP tool call. |
 | `steering` | `initialize` response `_meta.steering = {supported: true}` | The agent accepts `_session/steering` for a running turn; see [session steering](steering.md). |
-| `quota` | `PromptResponse._meta.quota` | Token usage of the whole turn, the same counts as `PromptResponse.usage`: `token_count` and one `model_usage` entry for the current model, or `null` and `[]` when Codex reported no usage for the prompt, as for a prompt that started no turn. |
+| `quota` | `PromptResponse._meta.quota` | [Prompt totals](token-usage.md#prompt-totals) in `token_count` and one `model_usage` entry for the current model. When Codex reports no usage these are `null` and `[]`. |
 | `authStatus` | `initialize` response `agentCapabilities._meta.authStatus` | The agent pushes `_auth/status_update`. The object carries no payload. |
 
 ## Auth source display
@@ -364,7 +368,7 @@ The other clients get the same fields as before the AIR extensions.
 | Codex item | AIR | Other clients |
 | --- | --- | --- |
 | `commandExecution` with one `read`, `search`, or `listFiles` action | `kind` `read` or `search`, a title that names the path or the query, `locations`. No terminal. The whole output is `rawOutput` text at completion, from `aggregatedOutput`. No chunks. | The same start. The output follows [Zed conventions](#zed-conventions): chunks, or `content` text at completion. |
-| Any other `commandExecution` | `kind: execute`, `title` is the command, `rawInput = {command, cwd}`, a terminal. Output streams to `_meta.terminal_output_delta`. Stdin goes to `_meta.terminal_input`. The end sends `_meta.terminal_exit`. With `asyncTasks`, a command that keeps running gets `_meta.jetbrains.air.asyncTasks.backgrounded`. | The same start. Output and stdin follow [Zed conventions](#zed-conventions). The output goes only to the chunks. |
+| Any other `commandExecution` | `kind: execute`, `title` is the command without its shell wrapper, `rawInput = {command, cwd}` with the command that Codex runs, a terminal. Output streams to `_meta.terminal_output_delta`. Stdin goes to `_meta.terminal_input`. The end sends `_meta.terminal_exit`. With `asyncTasks`, a command that keeps running gets `_meta.jetbrains.air.asyncTasks.backgrounded`. | The same start. Output and stdin follow [Zed conventions](#zed-conventions). The output goes only to the chunks. |
 | `fileChange` | `kind: edit`, `title: "Editing files"`. With `diffPatch`, one `diff` block per changed file carries a Git patch. Without a patch, see [Fallback](#fallback): one block per hunk of an update, the whole text of an added or a deleted file. The block has `_meta.kind` `add`, `update`, or `delete`. | The same, without a patch. |
 | `mcpToolCall` | `kind: execute`, `title: "<server>: <tool>"`, `rawInput = {server, tool, arguments}`, `_meta.is_mcp_tool_call`. No `content`. `rawOutput = {result, error}` with the whole Codex result and error. AIR shows the text of `result` and `error.message`. No progress. | The same. The progress text goes to `_meta.mcp_output_delta`, trimmed. |
 | `dynamicToolCall` | `name`, `kind: execute`, `title` is the tool, `rawInput = {arguments}`. The content items go to `content`. | The same. |
@@ -373,6 +377,7 @@ The other clients get the same fields as before the AIR extensions.
 | Guardian approval review | `toolCallId: guardian_assessment:<reviewId>`, `kind: think`, `title: "Guardian Review"`, `rawInput = {action}`. The verdict goes to `content`. Without `rawInputRendering`, one `Action: ...` text in `content`. | One text in `content` with the status, the action, the risk, the authorization, and the rationale. The start has the whole Codex event in `rawInput`, a later report in `rawOutput`. |
 | MCP elicitation shown as a permission | A standalone tool call with `rawInput = {serverName, description, schema}` or `{serverName, description, url}`. Without `rawInputRendering`, one copy of the question in `content`. | The same, with the question in `content`. |
 | `webSearch` | `kind: search`, a title that names the query or the page, `rawInput = {query, action}`. | A live report has `rawInput = {type, id, query, action}`. |
+| `sleep` | `kind: other`, a title such as `Sleep 60s` or `Sleep 500ms`, and `rawInput = {durationMs}`. A live call goes from `in_progress` to `completed`. Replay sends one completed call. | The same. |
 | `imageGeneration` | `kind: other`, `title: "Image generation"`. The revised prompt and the image go to `content`. A saved image without data goes to `content` as a resource link. | The start has `rawInput = {id}`. The end has `rawOutput = {status, revisedPrompt, result, savedPath}`, and no resource link. |
 | `plan` item (the Markdown plan of plan mode) | With `planContentDelta`, appended text in `plan_update`. | `plan_update` snapshots when the client shows plans. Otherwise the whole plan in one `agent_message_chunk` when the plan item completes. |
 | Turn plan (`turn/plan/updated`) | `plan_update` with an `items` plan when the client shows plans, otherwise standard `plan` with entries. See [Plans](plans.md). | The same. |
@@ -463,7 +468,8 @@ The standard diff comes from the Codex diff alone. The adapter never reads the f
   A line keeps its line break, except a line that the `\ No newline at end of file` marker follows.
 - A pure rename gets one block for the new path, with empty `oldText` and `newText`.
 - An added or a deleted file gets its whole text, because the change is the whole file.
-- A Codex diff larger than 1 MiB gets no block. The tool call still names the change in its title.
+- The adapter omits diff blocks larger than 1 MiB. The tool call reports all edited paths in `locations`,
+  including the source and destination of a rename.
 
 When the adapter cannot parse the hunks, it omits the block and logs the change.
 These rules apply to every client, because the standard diff is the ACP diff.
@@ -553,6 +559,10 @@ The `toolCall` is an ACP `ToolCallUpdate`. The client merges it into the stored 
 
 - The request always carries `toolCallId`. Except for approvals of started MCP tool calls, it also carries `title` and `rawInput`.
 - `rawInput` holds the structured command, working directory, URL, or permission profile.
+  The command is the one that Codex sends for this approval, unchanged, with its shell wrapper. Only the title drops the wrapper.
+  For a command approval it is the tool call's `rawInput.command`.
+  A subcommand or stdin approval can name another command under the same `toolCallId`.
+  A read, search, or list tool call has no `rawInput`, and the request omits a `cwd` that Codex does not send.
 - `locations` holds the affected paths when Codex supplies them.
 - `content` holds details that do not fit a location, such as a network host, a filesystem glob, or a special Codex scope.
 - When the client already has the command or file-change tool call, the request omits `status` and `kind`.
@@ -958,9 +968,17 @@ They are not assistant text and not temporary banners.
 ### Activation
 
 The extension is active when the client declares `sessionFailure`, on ACP v1 or v2.
-Without it, the adapter keeps the legacy behavior:
-JSON-RPC errors, `Warning:` and `Config warning:` text chunks, and `session_info_update._meta.codex.error`.
 With it, a failed prompt is reported as described in [Prompt failures](#prompt-failures).
+
+Without it, ACP v1 rejects `session/prompt` when the active turn fails, even if only `turn/completed`
+reports the failure. A terminal error notification still appears as readable agent text. Retries and
+errors from other turns do not fail the prompt. Authentication and quota failures keep their own codes;
+other turn failures return `-32603` with `error.data.message: "Codex turn failed."` and, when recognized,
+`error.data.codexErrorInfo` (a code or a transport error with only its `httpStatusCode`). The rejection
+does not copy provider messages or diagnostic details. ACP v2 uses its standard error outcome.
+
+Without typed failures, warnings still use `Warning:` and `Config warning:` text chunks, and retries
+and unrelated errors use `session_info_update._meta.codex.error`.
 
 A client can also declare the ACP `clientCapabilities.session.notices`.
 Then a `warning`, `configWarning`, or `deprecationNotice` notification goes out as an ACP `notice` session update.
@@ -1019,11 +1037,12 @@ A prompt fails when its turn fails, or when an app-server request of the prompt 
 
 | Protocol | Failure | The client gets |
 | --- | --- | --- |
-| v1 | any | A `PromptResponse` with `stopReason: end_turn` and the record in `_meta.jetbrains.air`, next to `_meta.quota`. The request does not fail. |
-| v2 | before the user message is inserted | The `session/prompt` request fails. The error message is the record's title. The code is the code of the app-server error, `1001` for an app-server exit, and `-32603` for an unexpected adapter error. The record is not sent. |
+| v1 | Account quota exhausted | A `-32003` request error. A failed Codex turn carries its negotiated terminal record in `error.data._meta.jetbrains.air.sessionFailure`. |
+| v1 | Other runtime failures | A `PromptResponse` with `stopReason: end_turn` and the record in `_meta.jetbrains.air`, next to `_meta.quota`. The request does not fail. |
+| v2 | before the user message is inserted | The `session/prompt` request fails. The error message is the record's title. A quota refusal uses `-32003`, an app-server exit uses `1001`, and an unexpected adapter error uses `-32603`. Other app-server errors keep their respective codes. The record is not sent. |
 | v2 | after the user message is inserted | A `state_update` with `state: idle` and `stopReason: error`. Its `error.message` is the record's title, and its `_meta.jetbrains.air` holds the record. |
 
-An ACP request error, such as `authRequired` or invalid params, ends the prompt with that error on both versions and sends no record.
+Authentication and invalid-parameter errors end the request on both versions. See [account quota](account-quota.md) for the placement of quota failures before and after insertion.
 
 ### Categories and actions
 
@@ -1031,7 +1050,7 @@ An ACP request error, such as `authRequired` or invalid params, ends the prompt 
 | --- | --- | --- |
 | `httpConnectionFailed`, `responseStreamConnectionFailed`, `responseStreamDisconnected`, `responseTooManyFailedAttempts`, app-server exit | `connection` | `retry`, `new_session` |
 | `rateLimitExceeded`, HTTP 429 | `limit` | `retry` |
-| `usageLimitExceeded` | `limit` | none |
+| `usageLimitExceeded`, `apiKeySpendLimitExceeded`, `projectSpendLimitExceeded`, `organizationSpendLimitExceeded` | `limit` | none |
 | `contextWindowExceeded`, `sessionBudgetExceeded` | `limit` | `new_session` |
 | `cyberPolicy`, `misalignmentPolicyViolation`, `badRequest` | `request` | none |
 | `serverOverloaded` | `service` | `retry` |
@@ -1091,7 +1110,7 @@ It sends `subagent_spawned` and `subagent_state_update`.
 AIR uses `session/list` as its index of Codex threads when it declares `sessionIndex`.
 Everything in this section applies only to such a client. The `initialize` answer to it lists `sessionIndex`,
 `sessionBatchGet`, `sessionArchive`, `sessionRename`, `sessionListSubscribe` and `sessionWorktrees` in `_meta.jetbrains.air.capabilities`.
-Another client, AIR included, keeps the old `session/list`, `session/delete` and `initialize` answers.
+Clients without the extension get the standard session list and initialization response.
 ACP v1 and v2 connections get the same session index.
 
 The extension follows two ACP RFDs field for field: the session list extensions RFD (`limit`, order, row fields)
@@ -1267,12 +1286,15 @@ A thread that is not loaded here has no `state`. A change of `state` is a row ch
   - `session/load` and `session/resume` of an archived thread fail, and do not unarchive it.
 - Errors:
   - A thread that another Codex process holds fails with the `thread_active_writer` reason in `data.reason`.
+  - If a fork still reads the thread's history, deletion fails with `-32600`, `data.reason: "forked_history_in_use"`
+    and the parent's `data.sessionId`. Retry after deleting the dependent forks.
   - A thread that Codex does not have, or has deleted, fails with `-32002`, as does a thread that `thread/read`
     shows without a rollout. V2 `session/delete` succeeds if the thread is already gone. Unarchive never brings back a deleted thread.
-- Without `sessionIndex` the three `_session/*` methods answer method-not-found, and `session/delete` keeps
-  archiving the thread: old AIR builds send `session/delete` for "Done". Threads they closed that way show as
-  archived to a `sessionIndex` client. For a v2 client without the separate archive operation, resume, fork
-  and set-title on a soft-deleted session return `-32002` with `data.sessionId`.
+- Without `sessionIndex` the three `_session/*` methods answer method-not-found. Ordinary ACP v2 clients
+  permanently delete the thread with `session/delete`. ACP v1 clients and AIR clients without `sessionIndex`
+  archive it. Older AIR builds use this for "Done", and the thread remains available in the archived list.
+  For v2 clients without the archive operation, resume, fork and set-title on an archived session return
+  `-32002` with `data.sessionId`.
 
 ### Batch get
 
@@ -1366,6 +1388,8 @@ Ordinary list and batch requests contain no transcript text.
 
 The adapter reads paginated items through the app-server. Legacy history uses a bounded full-history read.
 Archived and old sessions remain eligible, including compressed rollouts.
+For a zstd-compressed legacy rollout, `transcriptTextSnapshot` requires Node.js 22.15+ on 22.x or 23.8+.
+Without zstd support, the request returns `-32603` with the required Node.js versions. `transcriptRevision` still works.
 The projection excludes tools, reasoning, and non-text input.
 Assistant text is converted as in the chat: file citations become Markdown links resolved in the thread's directory,
 and the `<heartbeat>` block that a Codex App automation adds at the end of its answer is omitted.
@@ -1531,7 +1555,10 @@ It adds this object to the `session/fork` request:
 ## Session rewind
 
 AIR edits a user message by removing that message and everything after it from the Codex thread, in the same session: same session id, no fork.
-`_session/rewind` asks the agent for that, at a [session cursor](session-cursors.md):
+`_session/rewind` asks the agent for that, at a [session cursor](session-cursors.md).
+ACP v2 has a standard [`session/rewind`](session-rewind.md) method. The AIR extension returns `rewound: false` when work is running and sends no `session_rewound` update.
+
+The request:
 
 ```json
 { "sessionId": "0f7c…", "cursorId": "before:<turn id>" }
@@ -1542,7 +1569,7 @@ The client keeps its own history then.
 
 - ACP v1 only. The agent lists `sessionRewind` in its `initialize` capabilities only for an AIR client that declares it. Every other client, and every ACP v2 client, gets the method not found (`-32601`).
 - `cursorId` is a cursor that the session announced with the `rewind` capability: the cursor before a turn that starts with a visible user message.
-  The agent adds `rewind` to a cursor only for a declared v1 client, and only when the thread has paginated history and is not ephemeral: Codex cannot revert another thread. Other cursors keep `{ "fork": {} }`, and a request that names one fails with `-32602`.
+  The agent adds `rewind` to a cursor on v1 only for an AIR client that declares `sessionRewind` and only when the thread has paginated, persistent history. Other cursors keep `{ "fork": {} }`, and a request that names one fails with `-32602`. Ephemeral sessions have no cursors.
   The first turn has no cursor, so a client offers no edit for it.
 - The cut removes the cursor's turn and every later turn. The session no longer announces those cursors, and a request that names one fails with `-32602` as an unknown cursor.
 - A live v1 prompt is not reported to the client that sent it, so its cursor is anchored `after` the last entity that the client holds.
@@ -1554,7 +1581,7 @@ The client keeps its own history then.
 
 | `reason`          | When                                                                                                                                                                                                      |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `busy`            | A prompt runs, is queued or starts, Codex runs a turn that no prompt started (such as a goal continuation), or a steering request or a system prompt update is in flight. AIR stops the turn before it sends the request. |
+| `busy`            | A prompt runs, is queued or starts, Codex runs a turn that no prompt started (such as a goal continuation), or a steering request, system prompt update or MCP server reload is in flight. AIR stops the turn before it sends the request. |
 | `backgroundWork`  | A background terminal command or a native subagent runs. The reload of the thread would kill it.                                                                                                         |
 | `providerRefused` | `thread/revert` failed and the turn is still in the thread. The conversation is as it was.                                                                                                               |
 

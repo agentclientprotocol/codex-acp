@@ -24,7 +24,9 @@ function sessionMessages(entries: Array<{sessionId: string; update: acp.SessionU
 
 describeIntegration("integration: live standard subagents", () => {
     it.each(([1, 2] as const).flatMap(version =>
-        (["complete", "cancel", "child-cancel", "close", "terminal", "exchange"] as const).map(ending => ({version, ending})),
+        (["complete", "cancel", "child-cancel", "close", "terminal", "exchange", "rewind"] as const)
+            .filter(ending => ending !== "rewind" || version === 2)
+            .map(ending => ({version, ending})),
     ))("keeps live child delivery and ownership through ACP v$version reattachment ($ending)", async ({version, ending}) => {
         const mock = await startMockResponsesServer();
         let delegated = false;
@@ -48,7 +50,9 @@ describeIntegration("integration: live standard subagents", () => {
                 }
                 return textResponse("CHILD_RESULT");
             }
-            if ((request as {model?: string}).model === INTEGRATION_MODEL_ID.model && !delegated) {
+            // The rewind needs a turn before the one that delegates: the first turn has no cursor.
+            const delegates = ending !== "rewind" || JSON.stringify((request as {input?: unknown}).input).includes("Delegate once");
+            if ((request as {model?: string}).model === INTEGRATION_MODEL_ID.model && !delegated && delegates) {
                 delegated = true;
                 return functionCallResponse("delegate-once", "spawn_agent", {
                     message: ending === "exchange" && version === 1 ? "opaque-test-body" : "Reply with CHILD_RESULT",
@@ -97,13 +101,22 @@ describeIntegration("integration: live standard subagents", () => {
             catch (error) { if (error instanceof Error) error.message = `${method}: ${error.message}\n${stderr}`; throw error; }
         };
         try {
+            const rewinds = ending === "rewind";
             await request("initialize", version === 1
-                ? {protocolVersion: 1, clientCapabilities: {subagents: {}, auth: {_meta: {gateway: true}}}}
-                : {protocolVersion: 2, info: {name: "standard-live-test", version: "1"}, capabilities: {auth: {_meta: {gateway: true}}}});
+                ? {protocolVersion: 1, clientCapabilities: {subagents: {}, session: {tokenUsage: {}}, auth: {_meta: {gateway: true}}}}
+                : {protocolVersion: 2, info: {name: "standard-live-test", version: "1"},
+                    capabilities: {auth: {_meta: {gateway: true}}, ...(rewinds && {session: {rewind: {}}})}});
             await request(version === 1 ? "authenticate" : "auth/login", {
                 methodId: "gateway", _meta: {gateway: {baseUrl: mock.baseUrl, headers: {}}},
             });
             const {sessionId} = await request("session/new", {cwd, mcpServers: []});
+            const rootIdles = () => updates.filter(entry => entry.sessionId === sessionId
+                && entry.update.sessionUpdate === "state_update" && entry.update.state === "idle").length;
+            if (rewinds) {
+                await request("session/prompt", {sessionId, prompt: [{type: "text", text: "First turn"}]});
+                // v2 answers the prompt when it is inserted.
+                await vi.waitFor(() => expect(rootIdles(), stderr).toBe(1), {timeout: 15_000});
+            }
             const prompt = request("session/prompt", {sessionId, prompt: [{type: "text", text: "Delegate once"}]});
             void prompt.catch(() => {});
             await vi.waitFor(() => {
@@ -113,6 +126,12 @@ describeIntegration("integration: live standard subagents", () => {
             const childId = updates.find(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "subagent_update")!.update.sessionId;
             if (ending === "exchange") {
                 await vi.waitFor(() => expect(updates.some(entry => entry.update.title === "Wait for agent activity"), stderr).toBe(true));
+                if (version === 2) {
+                    const states = updates.filter(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "state_update");
+                    expect(states).toContainEqual({sessionId, update: {sessionUpdate: "state_update", state: "running",
+                        background: [{type: "subagent", sessionId: childId}]}});
+                    expect(states.at(-1)?.update).toMatchObject({state: "running", background: []});
+                }
                 releaseChild();
                 await prompt;
                 await vi.waitFor(() => expect(updates.some(entry => entry.sessionId === sessionId
@@ -131,12 +150,18 @@ describeIntegration("integration: live standard subagents", () => {
                 expect(live).toContainEqual(expect.objectContaining({owner: sessionId, senderSessionId: childId, recipientSessionId: sessionId,
                     content: [{type: "text", text: "CHILD_RESULT"}]}));
                 expect(JSON.stringify(updates)).not.toContain("opaque-test-body");
+                if (version === 2) await vi.waitFor(() => expect(rootIdles()).toBeGreaterThan(0));
+                // Every mock call costs the same. Repeated totals from Codex must not duplicate calls.
+                const calls = updates.filter(entry => entry.update.sessionUpdate === "token_usage");
+                expect(calls.filter(entry => entry.sessionId === childId)).toHaveLength(1);
+                expect(calls.filter(entry => entry.sessionId === sessionId)).toHaveLength(3);
                 const checkReplay = async () => {
                     const boundary = updates.length;
                     await request(version === 1 ? "session/load" : "session/resume", {
                         sessionId, cwd, mcpServers: [], ...(version === 2 ? {replayFrom: {type: "start"}} : {}),
                     });
                     expect(sessionMessages(updates.slice(boundary))).toEqual(live);
+                    expect(updates.slice(boundary).some(entry => entry.update.sessionUpdate === "token_usage")).toBe(false);
                 };
                 await checkReplay();
                 await request("session/close", {sessionId});
@@ -168,6 +193,26 @@ describeIntegration("integration: live standard subagents", () => {
             expect(childEffort).toBeDefined();
             await vi.waitFor(() => expect(effortReported(updates)).toBe(true));
             await prompt;
+            if (rewinds) {
+                // The parent's turn has ended, and the child still waits for its model: it runs in the background.
+                await vi.waitFor(() => expect(rootIdles(), stderr).toBe(2), {timeout: 15_000});
+                const cursor = updates.find(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "cursor_update"
+                    && entry.update.capabilities?.rewind != null)!.update;
+                const boundary = updates.length;
+                await request("session/rewind", {sessionId, cursorId: cursor.cursorId});
+                const since = updates.slice(boundary);
+                const cancelled = since.findIndex(entry => state(entry)?.state === "idle" && state(entry)?.stopReason === "cancelled");
+                expect(cancelled, stderr).toBeGreaterThanOrEqual(0);
+                expect(since.findIndex(entry => entry.update.sessionUpdate === "session_rewound")).toBeGreaterThan(cancelled);
+                // The cut removed the turn that delegated.
+                await request("session/prompt", {sessionId, prompt: [{type: "text", text: "After the rewind"}]});
+                const sent = () => mock.requests.map(modelRequest => JSON.stringify(modelRequest))
+                    .find(modelRequest => modelRequest.includes("After the rewind"));
+                await vi.waitFor(() => expect(sent(), stderr).toBeDefined(), {timeout: 15_000});
+                expect(sent()).toContain("First turn");
+                expect(sent()).not.toContain("Delegate once");
+                return;
+            }
             const load = (id: string) => request(version === 1 ? "session/load" : "session/resume", {
                 sessionId: id, cwd, mcpServers: [], ...(version === 2 ? {replayFrom: {type: "start"}} : {}),
             });
@@ -190,6 +235,12 @@ describeIntegration("integration: live standard subagents", () => {
                 await vi.waitFor(() => expect(updates.some(entry => entry.sessionId === childId && (version === 2
                     ? entry.update.sessionUpdate === "terminal_update" && typeof entry.update.command === "string"
                     : entry.update._meta?.terminal_info)), stderr).toBe(true), {timeout: 15_000});
+                if (version === 2) {
+                    // This command is still waiting on the release file inside its initial tool call.
+                    await request("session/resume", {sessionId, cwd});
+                    const latest = updates.filter(entry => entry.sessionId === childId && entry.update.sessionUpdate === "state_update").at(-1);
+                    expect(latest?.update).toMatchObject({state: "running", background: []});
+                }
                 await request("session/prompt", {sessionId, prompt: [{type: "text", text: "Continue independently"}]});
                 const terminalStart = updates.length;
                 writeFileSync(join(cwd, "release-child"), "");
@@ -210,7 +261,7 @@ describeIntegration("integration: live standard subagents", () => {
                     state(entry)?.state === "idle" && state(entry)?.stopReason === "cancelled"), stderr).toBe(true), {timeout: 15_000});
                 await request("session/prompt", {sessionId, prompt: [{type: "text", text: "Continue independently"}]});
             } else if (ending === "cancel" && version === 2) {
-                // The parent's final turn released the child. Parent cancel must not interrupt it.
+                // The child is still independent after its parent finishes the turn.
                 await vi.waitFor(() => expect(updates.some(entry => entry.sessionId === sessionId
                     && entry.update.sessionUpdate === "state_update" && entry.update.state === "idle"
                     && entry.update.background?.some((item: {type: string; sessionId?: string}) =>

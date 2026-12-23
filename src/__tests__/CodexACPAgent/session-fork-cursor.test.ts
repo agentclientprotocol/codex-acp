@@ -80,6 +80,14 @@ describe.each([1, 2] as const)("session/fork at a cursor, ACP v%s", version => {
         expect(forkParams).toEqual([]);
     });
 
+    it("reports the missing source session ID even when no cursor was requested", async () => {
+        await connect();
+        client.setCodexResponse("thread/fork", async () => { throw new Error("no rollout found for thread id unknown-source"); });
+        const error = await fork({sessionId: "unknown-source"}).then(() => null, err =>
+            ({code: err.code, message: err.message, data: err.data}));
+        await expect(dump(error)).toMatchFileSnapshot("data/session-fork-unknown-source.json");
+    });
+
     it("rejects a cursor on a subagent session", async () => {
         await connect();
         vi.spyOn(client.agent as unknown as {isRestrictedChild(id: string): boolean}, "isRestrictedChild").mockReturnValue(true);

@@ -4,7 +4,7 @@
     "update": {
       "toolCallId": "async-question-reply:answer",
       "name": "request_user_input_async",
-      "title": "Answered questions",
+      "title": "Which environment?",
       "kind": "other",
       "status": "completed",
       "content": [

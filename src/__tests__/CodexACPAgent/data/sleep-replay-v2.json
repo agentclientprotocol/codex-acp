@@ -1,0 +1,18 @@
+[
+  {
+    "toolCallId": "short",
+    "name": null,
+    "title": "Sleep 500ms",
+    "kind": "other",
+    "status": "completed",
+    "content": null,
+    "locations": null,
+    "rawInput": {
+      "durationMs": 500
+    },
+    "rawOutput": null,
+    "capabilities": null,
+    "_meta": null,
+    "sessionUpdate": "tool_call_update"
+  }
+]

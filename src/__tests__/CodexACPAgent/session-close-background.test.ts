@@ -19,7 +19,8 @@ describe.each([1, 2] as const)("ACP v%s background teardown", version => {
             return {terminated: true};
         });
         h.setCodexResponse("thread/unsubscribe", async () => { events.push("unsubscribe"); return {status: "unsubscribed"}; });
-        h.setCodexResponse("thread/archive", async () => { events.push("archive"); return {}; });
+        const removeThread = version === 1 ? "thread/archive" : "thread/delete";
+        h.setCodexResponse(removeThread, async () => { events.push(removeThread); return {}; });
         const closed = h.request(method, {sessionId}).then(result => { events.push("response"); return result; });
         try {
             await vi.waitFor(() => expect(events).toHaveLength(3));
@@ -32,7 +33,7 @@ describe.each([1, 2] as const)("ACP v%s background teardown", version => {
             await expect(closed).resolves.toEqual({});
             expect(events.slice(3)).toEqual([
                 {terminate: {threadId: sessionId, processId: "2"}}, "unsubscribe",
-                ...(method === "session/delete" ? ["archive"] : []), "response",
+                ...(method === "session/delete" ? [removeThread] : []), "response",
             ]);
             const before = events.length;
             await expect(h.request("session/close", {sessionId})).resolves.toEqual({});

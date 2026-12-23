@@ -5,8 +5,10 @@ import {createAcpAgentRouter} from '../../AcpAgentRouter';
 import {CodexAcpServer} from '../../CodexAcpServer';
 import {CodexAcpClient, type JsonObject} from '../../CodexAcpClient';
 import {CodexAppServerClient} from '../../CodexAppServerClient';
+import type {CursorUpdate} from '../../SessionCursors';
+import {ZERO_TOKEN_COUNT} from '../../TokenCount';
 import type {ServerNotification} from '../../app-server';
-import type {Thread, ThreadItem, Turn, TurnStatus} from '../../app-server/v2';
+import type {Thread, ThreadGoal, ThreadItem, Turn, TurnStatus} from '../../app-server/v2';
 import type {McpStartupResult} from '../../mcp/McpStartupTracker';
 import type {McpOverAcpToHttp} from '../../McpServerConfig';
 import {createTestModel} from '../acp-test-utils';
@@ -51,22 +53,37 @@ export function createThread(): Thread {
     };
 }
 
-export function createTurn(status: TurnStatus, id = turnId): Turn {
+export function createThreadGoal(overrides?: Partial<ThreadGoal>): ThreadGoal {
+    return {
+        threadId: sessionId,
+        objective: "Ship it",
+        status: "active",
+        tokenBudget: null,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: 0,
+        updatedAt: 0,
+        ...overrides,
+    };
+}
+
+export function createTurn(status: TurnStatus, id = turnId, error: Turn["error"] = null): Turn {
     return {
         id,
         items: [],
+        clientTurnId: null,
         rootTurnId: null,
         itemsView: "notLoaded",
         status,
-        error: null,
+        error,
         startedAt: null,
         completedAt: null,
         durationMs: null,
     };
 }
 
-function titleGenerationResponse(method: string, params?: {ephemeral?: boolean; threadId?: string}) {
-    if (method === "thread/start" && params?.ephemeral) {
+function titleGenerationResponse(method: string, params?: {ephemeral?: boolean; sandbox?: string; threadId?: string}) {
+    if (method === "thread/start" && params?.ephemeral && params.sandbox === "read-only") {
         return {thread: {...createThread(), id: titleThreadId, ephemeral: true}};
     }
     if (method === "turn/start" && params?.threadId === titleThreadId) {
@@ -76,12 +93,15 @@ function titleGenerationResponse(method: string, params?: {ephemeral?: boolean; 
 }
 
 /** Canned Codex app-server responses, keyed by method. */
-export function codexResponse(method: string): unknown {
+export function codexResponse(method: string, params?: {ephemeral?: boolean}): unknown {
     switch (method) {
         case "thread/start":
         case "thread/resume":
             return {
-                thread: createThread(),
+                thread: {...createThread(), ephemeral: params?.ephemeral === true},
+                ...(method === "thread/start" && {
+                    activePermissionProfile: {id: ":workspace"}, approvalPolicy: "on-request", approvalsReviewer: "auto_review",
+                }),
                 model: "gpt-5",
                 modelProvider: "openai",
                 reasoningEffort: "medium",
@@ -199,7 +219,7 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
         if (titleResponse) return titleResponse;
         if (method !== "turn/start") {
             const override = codexResponseOverrides.get(method);
-            return override ? await override(params) : codexResponse(method);
+            return override ? await override(params) : codexResponse(method, params);
         }
         turnStartParams.push(params as Record<string, unknown>);
         transcript.push({codexRequest: method, params});
@@ -212,7 +232,9 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     if (options.mcpBridge) vi.spyOn(appServer, "hasExperimentalFeature").mockResolvedValue(true);
     vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
     vi.spyOn(codexAcpClient, "getAgentConfiguredModelProvider").mockResolvedValue("openai");
-    vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
+    if (!codexResponseOverrides.has("account/read")) {
+        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({account: null, userId: null, requiresOpenaiAuth: false});
+    }
     vi.spyOn(codexAcpClient, "awaitMcpServerStartup").mockResolvedValue(options.mcpStartup ?? {ready: [], failed: [], cancelled: []});
     let agent: CodexAcpServer | null = null;
     const router = createAcpAgentRouter((connection) => {
@@ -448,7 +470,7 @@ export function createReplacementCodexAcpClient(): {
         const titleResponse = titleGenerationResponse(method, params);
         if (titleResponse) return titleResponse;
         if (method !== "turn/start") {
-            return codexResponse(method);
+            return codexResponse(method, params);
         }
         turnStartParams.push(params as Record<string, unknown>);
         return await turnStart(params as Record<string, unknown>);
@@ -508,6 +530,11 @@ export function turnStarted(id = turnId): ServerNotification {
     return {method: "turn/started", params: {threadId: sessionId, turn: createTurn("inProgress", id)}};
 }
 
+export function tokenUsageUpdated(id = turnId): ServerNotification {
+    return {method: "thread/tokenUsage/updated", params: {threadId: sessionId, turnId: id,
+        tokenUsage: {last: ZERO_TOKEN_COUNT, total: ZERO_TOKEN_COUNT, modelContextWindow: null}}};
+}
+
 export function turnCompleted(id = turnId): ServerNotification {
     return {method: "turn/completed", params: {threadId: sessionId, turn: createTurn("completed", id)}};
 }
@@ -537,8 +564,35 @@ export const isState = (state: string) => (entry: TranscriptEntry) =>
     "sessionUpdate" in entry && entry.sessionUpdate.sessionUpdate === "state_update"
     && (entry.sessionUpdate as {state: string}).state === state;
 
-export function turnFinished(status: TurnStatus, id = turnId): ServerNotification {
-    return {method: "turn/completed", params: {threadId: sessionId, turn: createTurn(status, id)}};
+export function turnFinished(status: TurnStatus, id = turnId, error: Turn["error"] = null): ServerNotification {
+    return {method: "turn/completed", params: {threadId: sessionId, turn: createTurn(status, id, error)}};
+}
+
+/** Run a prompt through its reply, or interrupt the turn before it produces output. */
+export async function runTurn(client: PromptSession, id: string, {output = true} = {}) {
+    const from = client.transcript.length;
+    const index = client.turnStartParams.length;
+    const text = `Prompt ${index + 1}`;
+    client.setTurnStart(async () => ({turn: createTurn("inProgress", id)}));
+    const response = client.sendPrompt([{type: "text", text}]);
+    await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(index + 1));
+    client.emit(turnStarted(id));
+    const clientId = client.turnStartParams[index]!["clientUserMessageId"] as string | undefined;
+    client.emit(itemCompleted(userMessageItem(clientId ?? null, text), id));
+    if (output) client.emit(agentMessageDelta("Reply", id, `agent-${index + 1}`));
+    client.emit(turnFinished(output ? "completed" : "interrupted", id));
+    await response;
+    if (client.agent.protocolVersion === 2) {
+        await vi.waitFor(() => expect(client.transcript.slice(from).some(isState("idle"))).toBe(true));
+    }
+}
+
+export function sessionUpdates(client: PromptSession): Array<acp.SessionUpdate | acpV2.SessionUpdate> {
+    return client.scopedUpdates.map(({update}) => update);
+}
+
+export function cursorUpdates(client: PromptSession): CursorUpdate[] {
+    return sessionUpdates(client).filter((update): update is CursorUpdate => update.sessionUpdate === "cursor_update");
 }
 
 export function dump(value: unknown, messageId?: string): string {

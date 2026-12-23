@@ -26,35 +26,15 @@ export type AirCapabilities = {
     readonly diffPatch: boolean;
 };
 
-type ClientCapabilityValues = {
-    readonly airClient: boolean;
-    readonly airToolCallContract: boolean;
-    readonly terminalOutput: boolean;
-    readonly terminalOutputDelta: boolean;
-    readonly planUpdates: boolean;
-    readonly air: AirCapabilities;
-    readonly diffPatchFormat: DiffPatchFormat;
-    readonly permissionPromptFields: boolean;
-};
-
 /**
- * The client capabilities that decide how the adapter reports tool calls and plans.
+ * The client capabilities that decide how the adapter reports session updates.
  * The adapter reads them once in `initialize`. See `docs/air-extensions.md#tool-call-contract`.
  *
  * Only AIR gets the reports of the tool call contract.
  * Every other client gets the reports of the adapter before the contract, see `StandardToolCallFields`.
  */
 export class ClientCapabilities {
-    static readonly DEFAULT = new ClientCapabilities({
-        airClient: false,
-        airToolCallContract: false,
-        terminalOutput: false,
-        terminalOutputDelta: false,
-        planUpdates: false,
-        air: {rawInputRendering: false, planContentDelta: false, diffPatch: false},
-        diffPatchFormat: "none",
-        permissionPromptFields: false,
-    });
+    static readonly DEFAULT = ClientCapabilities.from(null);
 
     /** The client declares `_meta.jetbrains.air`. */
     readonly airClient: boolean;
@@ -66,17 +46,19 @@ export class ClientCapabilities {
     readonly terminalOutputDelta: boolean;
     /** The client shows `plan_update`. Other clients get the plan as agent message text. */
     readonly planUpdates: boolean;
+    readonly tokenUsage: boolean;
     readonly air: AirCapabilities;
     readonly diffPatchFormat: DiffPatchFormat;
     /** A permission request has its own `title` and `description` (ACP v2). */
     readonly permissionPromptFields: boolean;
 
-    private constructor(values: ClientCapabilityValues) {
+    private constructor(values: Omit<ClientCapabilities, "terminalOutputKey">) {
         this.airClient = values.airClient;
         this.airToolCallContract = values.airToolCallContract;
         this.terminalOutput = values.terminalOutput;
         this.terminalOutputDelta = values.terminalOutputDelta;
         this.planUpdates = values.planUpdates;
+        this.tokenUsage = values.tokenUsage;
         this.air = values.air;
         this.diffPatchFormat = values.diffPatchFormat;
         this.permissionPromptFields = values.permissionPromptFields;
@@ -91,6 +73,7 @@ export class ClientCapabilities {
             terminalOutput: capabilities?._meta?.["terminal_output"] === true,
             terminalOutputDelta: capabilities?._meta?.["terminal_output_delta"] === true,
             planUpdates: capabilities?.plan != null,
+            tokenUsage: capabilities?.session?.tokenUsage != null,
             air: {
                 rawInputRendering: clientSupportsAirCapability(capabilities, AIR_RAW_INPUT_RENDERING_KEY),
                 planContentDelta: clientSupportsAirCapability(capabilities, AIR_PLAN_CONTENT_DELTA_KEY),
@@ -107,7 +90,7 @@ export class ClientCapabilities {
      * Every v2 client gets the standard tool call reports, also AIR: v2 has its own terminal and diff updates.
      * A shell command streams its output into its terminal. A read, search or list command has no terminal,
      * so its output goes to `content` at the end. A diff carries a Git patch. A permission request has its own title.
-     * Plan updates need no capability on v2.
+     * Plan and token usage updates need no capability on v2.
      */
     static fromV2(capabilities: acp.ClientCapabilities | null | undefined): ClientCapabilities {
         return new ClientCapabilities({
@@ -116,6 +99,7 @@ export class ClientCapabilities {
             terminalOutput: true,
             terminalOutputDelta: false,
             planUpdates: true,
+            tokenUsage: true,
             air: {rawInputRendering: false, planContentDelta: false, diffPatch: false},
             diffPatchFormat: "acpV2",
             permissionPromptFields: true,

@@ -1,4 +1,4 @@
-import {describe, expect, it, vi} from 'vitest';
+import {describe, expect, it, onTestFinished, vi} from 'vitest';
 import type * as acp from '@agentclientprotocol/sdk/unstable';
 import type * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import {createTestModel} from '../acp-test-utils';
@@ -10,7 +10,7 @@ import {CodexAppServerClient} from '../../CodexAppServerClient';
 
 /** Starts a session and returns the config sent to Codex `thread/start`. */
 async function startSessionWithMcpServers(
-    mcpServers: Array<AcpMcpServer> | undefined, configuredNames: string[] = [], toHttp?: McpOverAcpToHttp, overrides?: JsonObject,
+    mcpServers: Array<AcpMcpServer>, configuredNames: string[] = [], toHttp?: McpOverAcpToHttp, overrides?: JsonObject,
 ) {
     const codexAppServerClient = new CodexAppServerClient(createMockConnections().mockCodexConnection);
     const codexAcpClient = new CodexAcpClient(codexAppServerClient, overrides, undefined, toHttp);
@@ -32,10 +32,7 @@ async function startSessionWithMcpServers(
         nextCursor: null,
     });
 
-    await codexAcpClient.newSession({
-        cwd: "/workspace",
-        ...(mcpServers !== undefined && {mcpServers}),
-    });
+    await codexAcpClient.newSession({cwd: "/workspace", mcpServers});
     return threadStartSpy.mock.calls[0]![0].config!;
 }
 
@@ -80,10 +77,6 @@ describe('MCP server config from ACP v1 and v2 session requests', () => {
             .toMatchFileSnapshot("data/mcp-config-v1-servers.json");
     });
 
-    it('adds no MCP config when mcpServers is omitted', async () => {
-        expect(await startSessionWithMcpServers(undefined)).not.toHaveProperty("mcp_servers");
-    });
-
     it('re-exports ACP registrations after name filtering and preserves their opaque server IDs', async () => {
         const toHttp = vi.fn<McpOverAcpToHttp>().mockResolvedValue({
             type: "http", name: "my_tools", url: "http://127.0.0.1:1234/tools", headers: [{name: "Authorization", value: "Bearer test-only"}],
@@ -108,40 +101,32 @@ describe('MCP server config from ACP v1 and v2 session requests', () => {
 
         const filtered = await startSessionWithMcpServers([skipped, local], ["existing"], toHttp, overrides);
         expect(filtered["features"]).toMatchObject({other: true, mcp_2026_07_28: false});
+        expect(filtered).not.toHaveProperty("thread_unload_delay_secs");
         expect(toHttp).toHaveBeenCalledTimes(1);
     });
 
-    it.each([
-        ["filtering on", "table", {mcp_servers: {files: {tools: {finish: {approval_mode: "approve"}}, startup_timeout_sec: 30}}}],
-        ["filtering on", "dotted keys", {"mcp_servers.files.tools.finish.approval_mode": "approve", "mcp_servers.files.startup_timeout_sec": 30}],
-        ["filtering off", "table", {mcp_servers: {files: {tools: {finish: {approval_mode: "approve"}}, startup_timeout_sec: 30}}}],
-    ] as const)('adds CODEX_CONFIG settings without a transport to the ACP server of that name (%s, %s)', async (filtering, _form, overrides) => {
-        if (filtering === "filtering off") vi.stubEnv("DISABLE_MCP_CONFIG_FILTERING", "true");
-        try {
-            const config = await startSessionWithMcpServers(
-                [{type: "stdio", name: "files", command: "/bin/mcp-fs"}], [], undefined, overrides);
-            expect(config["mcp_servers"]).toEqual({files: {
-                tools: {finish: {approval_mode: "approve"}}, startup_timeout_sec: 30,
-                command: "/bin/mcp-fs", args: [], env: {},
-            }});
-        } finally { vi.unstubAllEnvs(); }
-    });
-
-    it('replaces a CODEX_CONFIG entry with its own transport when filtering is off', async () => {
-        vi.stubEnv("DISABLE_MCP_CONFIG_FILTERING", "true");
-        try {
-            const config = await startSessionWithMcpServers([{type: "stdio", name: "files", command: "/bin/mcp-fs"}], [], undefined,
-                {mcp_servers: {files: {url: "https://example.com/mcp", tools: {finish: {approval_mode: "approve"}}}}});
-            expect(config["mcp_servers"]).toEqual({files: {command: "/bin/mcp-fs", args: [], env: {}}});
-        } finally { vi.unstubAllEnvs(); }
+    it.each([false, true])('merges only CODEX_CONFIG entries without a transport (filtering disabled: %s)', async disabled => {
+        vi.stubEnv("DISABLE_MCP_CONFIG_FILTERING", String(disabled));
+        onTestFinished(() => void vi.unstubAllEnvs());
+        const tools = {finish: {approval_mode: "approve"}};
+        const local = {command: "/bin/local", tools};
+        const url = "https://example.com/mcp";
+        const config = await startSessionWithMcpServers([
+            {type: "stdio", name: "files", command: "/bin/mcp-fs"},
+            {type: "http", name: "other", url},
+        ], [], undefined, {mcp_servers: {files: {tools}, other: local}, "mcp_servers.files.startup_timeout_sec": 30});
+        expect(config["mcp_servers"]).toEqual({
+            files: {command: "/bin/mcp-fs", args: [], env: {}, tools, startup_timeout_sec: 30},
+            other: disabled ? {url, http_headers: {}} : local,
+        });
     });
 
     it('keeps healthy servers when an ACP bridge fails to open', async () => {
         const toHttp = vi.fn<McpOverAcpToHttp>().mockRejectedValue(new Error("listen failed"));
         const config = await startSessionWithMcpServers([
             {type: "acp", name: "tools", serverId: "id"}, {type: "http", name: "healthy", url: "https://example.com"},
-        ], [], toHttp);
-        expect(config["mcp_servers"]).toEqual({healthy: {url: "https://example.com", http_headers: {}}});
+        ], [], toHttp, {mcp_servers: {tools: {startup_timeout_sec: 30}, healthy: {tool_timeout_sec: 15}}});
+        expect(config["mcp_servers"]).toEqual({healthy: {url: "https://example.com", http_headers: {}, tool_timeout_sec: 15}});
         expect(config["features"]).not.toHaveProperty("mcp_2026_07_28");
     });
 
@@ -220,5 +205,21 @@ describe('MCP server config from ACP v1 and v2 session requests', () => {
         const config = await startSessionWithMcpServers([{type: "stdio", name: "files", command: "C:\\Tools\\mcp-fs.exe",
             env: [{name: "EXAMPLE", value: "first"}, {name: "EXAMPLE", value: "last"}]}]);
         expect(config["mcp_servers"]).toMatchObject({files: {env: {EXAMPLE: "last"}}});
+    });
+
+    it('does not finish unloading a fork when only its parent closes', async () => {
+        const {mockCodexConnection, getUnhandledNotificationHandler} = createMockConnections();
+        const client = new CodexAppServerClient(mockCodexConnection);
+        mockCodexConnection.sendRequest.mockResolvedValueOnce({thread: {id: "fork"}})
+            .mockResolvedValueOnce({status: "unsubscribed"});
+        await client.threadFork({threadId: sessionId, config: {thread_unload_delay_secs: 0}});
+
+        vi.useFakeTimers();
+        onTestFinished(() => void vi.useRealTimers());
+        const closing = client.threadUnsubscribe({threadId: "fork"});
+        getUnhandledNotificationHandler()!({method: "thread/closed", params: {threadId: sessionId}});
+        const timeout = expect(closing).rejects.toThrow("Timed out waiting for Codex to close thread fork");
+        await vi.runAllTimersAsync();
+        await timeout;
     });
 });
