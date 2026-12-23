@@ -2,6 +2,7 @@ import {mkdir, mkdtemp, realpath, rm, symlink, unlink} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {describe, expect, it, onTestFinished, vi} from "vitest";
+import {ResponseError} from "vscode-jsonrpc";
 import {connectSession, createThread, cwd, sessionId} from "./v2-prompt-harness";
 
 describe("session/list", () => {
@@ -45,6 +46,20 @@ describe("session/list", () => {
         expect((await h.request("session/list", {cwd: alias})).sessions).toMatchObject([{sessionId, cwd: workspace}]);
         await unlink(alias);
         expect((await h.request("session/list", {cwd: alias})).sessions).toEqual([]);
+    });
+
+    it.each([1, 2] as const)("reports a rejected Codex cursor as invalid params on ACP v%s", async version => {
+        const h = await connect(version);
+        h.setCodexResponse("thread/list", async () => { throw new ResponseError(-32600, "invalid cursor: bad"); });
+        await expect(h.request("session/list", {cursor: "bad"})).rejects.toMatchObject({code: -32602});
+    });
+
+    it("passes empty cursors through and preserves unrelated list errors", async () => {
+        const h = await connect();
+        const list = vi.fn().mockRejectedValue(new ResponseError(-32600, "invalid sort key"));
+        h.setCodexResponse("thread/list", list);
+        await expect(h.request("session/list", {cursor: ""})).rejects.toMatchObject({code: -32603});
+        expect(list).toHaveBeenCalledWith(expect.objectContaining({cursor: ""}));
     });
 
     it("sends one thread/list request for an empty page", async () => {

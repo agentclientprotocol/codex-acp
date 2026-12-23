@@ -10,6 +10,7 @@ import {
 import type {EmbeddedResourceResource} from "@agentclientprotocol/sdk/unstable";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
+import {ResponseError} from "vscode-jsonrpc";
 import type {
     ApprovalHandler,
     CodexAppServerClient,
@@ -81,6 +82,7 @@ import {StoredSessionSettings} from "./StoredSessionSettings";
 import {
     LOCAL_ENVIRONMENT_ID, onlySkillsInRoots, selectedCapabilityRoots, skillRootDirectory, skillRootsOf, ThreadSkillRoots,
 } from "./SkillRoots";
+import {invalidCursorError} from "./SessionIndex";
 import {isArchivedRolloutPath} from "./SessionIndexMutations";
 import {canonicalCwds} from "./SessionIndexWorktrees";
 import {runAccountLogin} from "./CodexAccountLogin";
@@ -1831,6 +1833,10 @@ export class CodexAcpClient {
             sourceKinds: ["cli", "vscode", "appServer", "unknown"],
             // Scanning and repairing every rollout file took about 4 s per page.
             useStateDbOnly: true,
+        }).catch(error => {
+            if (request.cursor != null && error instanceof ResponseError && error.code === -32600
+                && error.message.startsWith("invalid cursor:")) throw invalidCursorError(request.cursor);
+            throw error;
         });
 
         const cwds = request.cwd ? canonicalCwds(request.cwd) : null;
