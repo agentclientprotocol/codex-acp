@@ -1397,26 +1397,37 @@ export class CodexAcpClient {
             return {config, skippedMcpServers: [], ...metadata};
         }
 
-        // config/read sees Codex's layers, but not the per-thread overrides from CODEX_CONFIG.
+        const layerServers = effectiveConfig.layers.map(({config}) => isJsonObject(config) ? config["mcp_servers"] : undefined);
+        const configuredServers = [effectiveConfig.config?.["mcp_servers"], ...layerServers].filter(isJsonObject);
+        const existingNames = new Set(configuredServers.flatMap(Object.keys));
+        const filterConflicts = process.env["DISABLE_MCP_CONFIG_FILTERING"] !== "true";
         const localServers = overrides["mcp_servers"];
-        const requestedServers = normalizeMcpServers(mcpServers, this.verifiedMcpBridge);
-        let serversToConfigure = requestedServers;
-        if (shouldDeduplicateMcpConflicts()) {
-            // Prevents Codex from deep-merging incompatible field types, such as url and stdio schemas.
-            const existingNames = this.getConfigMcpServerNames(effectiveConfig, localServers);
-            serversToConfigure = requestedServers.filter(mcp => !existingNames.has(mcp.name));
+        const serverConfigs = new Map(isJsonObject(localServers) ? Object.entries(localServers) : []);
+        const skippedMcpServers: string[] = [];
+        const pending = [];
+        for (const server of normalizeMcpServers(mcpServers, this.verifiedMcpBridge)) {
+            const {name} = server;
+            const entry = serverConfigs.get(name);
+            // A CODEX_CONFIG entry without a transport supplies settings for the client server.
+            const settings = isJsonObject(entry) && !("command" in entry) && !("url" in entry) ? entry : null;
+            const localDefinition = entry !== undefined && settings === null;
+            if (filterConflicts && (localDefinition || existingNames.has(name))) {
+                skippedMcpServers.push(name);
+                continue;
+            }
+            // Don't leave settings without a transport if the ACP bridge fails to open.
+            if (settings) serverConfigs.delete(name);
+            pending.push(prepareMcpServer(server, settings));
         }
-        const skippedMcpServers = requestedServers
-            .filter(mcp => !serversToConfigure.includes(mcp))
-            .map(mcp => mcp.name);
         if (skippedMcpServers.length > 0) {
             logger.log("Skipping requested MCP servers that the Codex config already defines", {
                 projectPath,
                 skippedMcpServers,
             });
         }
-        const prepared = await Promise.all(serversToConfigure.map(prepareMcpServer));
+        const prepared = await Promise.all(pending);
         const configured = prepared.filter(server => "config" in server);
+        for (const server of configured) serverConfigs.set(server.name, server.config);
         const failures = prepared.flatMap(server => "failure" in server ? [server.failure] : []);
         const features = config["features"];
         return {
@@ -1426,29 +1437,14 @@ export class CodexAcpClient {
                 ...(configured.some(server => server.bridged) && {
                     features: {...(isJsonObject(features) ? features : {}), [STATELESS_MCP_FEATURE]: true},
                 }),
-                ...(configured.length > 0 && {
-                    mcp_servers: {
-                        ...(isJsonObject(localServers) ? localServers : {}),
-                        ...Object.fromEntries(configured.map(({name, config}) => [name, config])),
-                    },
-                    // Stop session-scoped MCP servers as soon as the thread is unsubscribed.
-                    thread_unload_delay_secs: 0,
-                }),
+                ...(prepared.length > 0 && {mcp_servers: Object.fromEntries(serverConfigs)}),
+                // Stop session-scoped MCP servers as soon as the thread is unsubscribed.
+                ...(configured.length > 0 && {thread_unload_delay_secs: 0}),
             },
             skippedMcpServers,
             ...(failures.length > 0 && {mcpStartupFailures: failures}),
             ...metadata,
         };
-    }
-
-    private getConfigMcpServerNames(response: ConfigReadResponse, localServers: JsonValue | undefined): Set<string> {
-        const effectiveMcpServers = response?.config?.["mcp_servers"];
-        const configLayers = response?.layers ?? [];
-        const layerMcpServers = configLayers.map(layer => {
-            return isJsonObject(layer.config) ? layer.config["mcp_servers"] : undefined;
-        });
-        const configuredMcpServers = [localServers, effectiveMcpServers, ...layerMcpServers].filter(isJsonObject);
-        return new Set(configuredMcpServers.flatMap(server => Object.keys(server)));
     }
 
     private async readWorkspaceConfig(projectPath: string, additionalDirectories: string[]) {
@@ -1991,11 +1987,6 @@ function formatUriAsLink(name: string | null | undefined, uri: string): string {
         return `[@${fileName}](${uri})`;
     }
     return uri;
-}
-
-function shouldDeduplicateMcpConflicts(): boolean {
-    const disabledByEnv = process.env["DISABLE_MCP_CONFIG_FILTERING"] === "true";
-    return !disabledByEnv;
 }
 
 type WireApi = "responses";

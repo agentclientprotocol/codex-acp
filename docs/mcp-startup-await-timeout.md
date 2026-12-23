@@ -35,8 +35,12 @@ it on the next prompt. If it was inactive, retry `session/resume` before sending
 
 ## Behavior after the request completes
 
-If Codex already defines a server with the same name, the adapter skips the client's entry and reports that it
-did not start. The adapter excludes that entry from the wait because any startup events belong to the configured server.
+By default, a server defined in Codex takes precedence over a requested server of the same name, even if it is
+disabled. The adapter reports the requested server as skipped and excludes it from the wait.
+
+A `CODEX_CONFIG` entry without a `command` or `url` supplies settings for the requested server. For example,
+`mcp_servers.files.tools.echo.approval_mode` sets the approval policy for `echo` while the client supplies the
+`files` server's transport.
 
 An active project configuration takes precedence over a client server of the same name, including in an unmarked
 read-only workspace. When the project configuration is disabled, for example because the project is marked

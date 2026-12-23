@@ -581,7 +581,7 @@ describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
         await connect();
         const item: ThreadItem = {type: "agentMessage", id: "parent-answer", text: "Parent history", phase: null,
             moderation: null,
-            memoryCitation: null, delivery: null, questions: null};
+            memoryCitation: null, fileEnvironment: null, delivery: null, questions: null};
         history(h, [activityItem(), item], "foreign-root");
         await load();
         await flush(h);

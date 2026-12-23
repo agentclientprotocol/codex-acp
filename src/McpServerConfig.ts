@@ -89,7 +89,7 @@ export function normalizeMcpServer(server: AcpMcpServer, toHttp?: McpOverAcpToHt
 }
 
 /** Declarations have already been validated. A listener failure affects only this server. */
-export async function prepareMcpServer(server: NormalizedMcpServer): Promise<
+export async function prepareMcpServer(server: NormalizedMcpServer, settings: JsonObject | null): Promise<
     {name: string; config: JsonObject; bridged: boolean} | {failure: McpStartupFailure}
 > {
     const {name} = server;
@@ -104,12 +104,14 @@ export async function prepareMcpServer(server: NormalizedMcpServer): Promise<
     switch (server.type) {
         case "stdio":
             return {name, bridged, config: {
+                ...settings,
                 "command": server.command,
                 "args": server.args,
                 "env": Object.fromEntries(server.env.map(env => [env.name, env.value])),
             }};
         case "http":
             return {name, bridged, config: {
+                ...settings,
                 "url": server.url,
                 "http_headers": Object.fromEntries(server.headers.map(h => [h.name, h.value])),
             }};
