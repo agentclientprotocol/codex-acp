@@ -70,6 +70,7 @@ Only these differences are allowed:
   Session `configOptions` list model, reasoning effort, speed (Standard, Fast, Ultrafast), permissions mode, and collaboration mode
   in that order, omitting unavailable options.
   The adapter advertises [ephemeral sessions](ephemeral-sessions.md) to every client.
+  V1 clients that opt in to [per-call token usage](token-usage.md) receive `token_usage` updates in place of the deprecated `PromptResponse.usage` field.
   The first recorded text prompt starts automatic naming in a persistent session. Its text supplies the fallback title if generation or saving fails, and the display title in an ephemeral session.
 - The client gets no AIR-only key.
   That is no `_meta.jetbrains.air` key and none of the earlier keys in [Removed keys](#removed-keys).
@@ -267,7 +268,7 @@ The adapter keeps them where they are.
 | `is_mcp_tool_call` | tool call `_meta.is_mcp_tool_call: true` | Identifies an MCP tool call even when the first report is its completion. |
 | `is_mcp_tool_approval` | `session/request_permission` request `_meta.is_mcp_tool_approval: true` | The permission request approves an MCP tool call. |
 | `steering` | `initialize` response `_meta.steering = {supported: true}` | The agent accepts `_session/steering` for a running turn; see [session steering](steering.md). |
-| `quota` | `PromptResponse._meta.quota` | Token usage of the whole turn, the same counts as `PromptResponse.usage`: `token_count` and one `model_usage` entry for the current model, or `null` and `[]` when Codex reported no usage for the prompt, as for a prompt that started no turn. |
+| `quota` | `PromptResponse._meta.quota` | [Prompt totals](token-usage.md#prompt-totals) in `token_count` and one `model_usage` entry for the current model. When Codex reports no usage these are `null` and `[]`. |
 | `authStatus` | `initialize` response `agentCapabilities._meta.authStatus` | The agent pushes `_auth/status_update`. The object carries no payload. |
 
 ## Auth source display
@@ -1555,7 +1556,7 @@ It adds this object to the `session/fork` request:
 
 AIR edits a user message by removing that message and everything after it from the Codex thread, in the same session: same session id, no fork.
 `_session/rewind` asks the agent for that, at a [session cursor](session-cursors.md).
-The standard method for it is [`session/rewind`](session-rewind.md). The extension differs in two ways: it refuses with `rewound: false` where the standard method stops the work, and it sends no `session_rewound` update.
+ACP v2 has a standard [`session/rewind`](session-rewind.md) method. The AIR extension returns `rewound: false` when work is running and sends no `session_rewound` update.
 
 The request:
 
@@ -1568,7 +1569,7 @@ The client keeps its own history then.
 
 - ACP v1 only. The agent lists `sessionRewind` in its `initialize` capabilities only for an AIR client that declares it. Every other client, and every ACP v2 client, gets the method not found (`-32601`).
 - `cursorId` is a cursor that the session announced with the `rewind` capability: the cursor before a turn that starts with a visible user message.
-  The agent adds `rewind` to a cursor only for a declared v1 client or a client that declared [`session.rewind`](session-rewind.md#capability), and only when the thread has paginated, persistent history. Other cursors keep `{ "fork": {} }`, and a request that names one fails with `-32602`. Ephemeral sessions have no cursors.
+  The agent adds `rewind` to a cursor on v1 only for an AIR client that declares `sessionRewind` and only when the thread has paginated, persistent history. Other cursors keep `{ "fork": {} }`, and a request that names one fails with `-32602`. Ephemeral sessions have no cursors.
   The first turn has no cursor, so a client offers no edit for it.
 - The cut removes the cursor's turn and every later turn. The session no longer announces those cursors, and a request that names one fails with `-32602` as an unknown cursor.
 - A live v1 prompt is not reported to the client that sent it, so its cursor is anchored `after` the last entity that the client holds.

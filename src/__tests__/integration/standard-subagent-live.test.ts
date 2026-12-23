@@ -24,7 +24,9 @@ function sessionMessages(entries: Array<{sessionId: string; update: acp.SessionU
 
 describeIntegration("integration: live standard subagents", () => {
     it.each(([1, 2] as const).flatMap(version =>
-        (["complete", "cancel", "child-cancel", "close", "terminal", "exchange", "rewind"] as const).map(ending => ({version, ending})),
+        (["complete", "cancel", "child-cancel", "close", "terminal", "exchange", "rewind"] as const)
+            .filter(ending => ending !== "rewind" || version === 2)
+            .map(ending => ({version, ending})),
     ))("keeps live child delivery and ownership through ACP v$version reattachment ($ending)", async ({version, ending}) => {
         const mock = await startMockResponsesServer();
         let delegated = false;
@@ -101,8 +103,7 @@ describeIntegration("integration: live standard subagents", () => {
         try {
             const rewinds = ending === "rewind";
             await request("initialize", version === 1
-                ? {protocolVersion: 1, clientCapabilities: {subagents: {}, auth: {_meta: {gateway: true}},
-                    ...(rewinds && {session: {cursors: {}, rewind: {}}})}}
+                ? {protocolVersion: 1, clientCapabilities: {subagents: {}, session: {tokenUsage: {}}, auth: {_meta: {gateway: true}}}}
                 : {protocolVersion: 2, info: {name: "standard-live-test", version: "1"},
                     capabilities: {auth: {_meta: {gateway: true}}, ...(rewinds && {session: {rewind: {}}})}});
             await request(version === 1 ? "authenticate" : "auth/login", {
@@ -114,7 +115,7 @@ describeIntegration("integration: live standard subagents", () => {
             if (rewinds) {
                 await request("session/prompt", {sessionId, prompt: [{type: "text", text: "First turn"}]});
                 // v2 answers the prompt when it is inserted.
-                if (version === 2) await vi.waitFor(() => expect(rootIdles(), stderr).toBe(1), {timeout: 15_000});
+                await vi.waitFor(() => expect(rootIdles(), stderr).toBe(1), {timeout: 15_000});
             }
             const prompt = request("session/prompt", {sessionId, prompt: [{type: "text", text: "Delegate once"}]});
             void prompt.catch(() => {});
@@ -149,12 +150,18 @@ describeIntegration("integration: live standard subagents", () => {
                 expect(live).toContainEqual(expect.objectContaining({owner: sessionId, senderSessionId: childId, recipientSessionId: sessionId,
                     content: [{type: "text", text: "CHILD_RESULT"}]}));
                 expect(JSON.stringify(updates)).not.toContain("opaque-test-body");
+                if (version === 2) await vi.waitFor(() => expect(rootIdles()).toBeGreaterThan(0));
+                // Every mock call costs the same. Repeated totals from Codex must not duplicate calls.
+                const calls = updates.filter(entry => entry.update.sessionUpdate === "token_usage");
+                expect(calls.filter(entry => entry.sessionId === childId)).toHaveLength(1);
+                expect(calls.filter(entry => entry.sessionId === sessionId)).toHaveLength(3);
                 const checkReplay = async () => {
                     const boundary = updates.length;
                     await request(version === 1 ? "session/load" : "session/resume", {
                         sessionId, cwd, mcpServers: [], ...(version === 2 ? {replayFrom: {type: "start"}} : {}),
                     });
                     expect(sessionMessages(updates.slice(boundary))).toEqual(live);
+                    expect(updates.slice(boundary).some(entry => entry.update.sessionUpdate === "token_usage")).toBe(false);
                 };
                 await checkReplay();
                 await request("session/close", {sessionId});
@@ -188,7 +195,7 @@ describeIntegration("integration: live standard subagents", () => {
             await prompt;
             if (rewinds) {
                 // The parent's turn has ended, and the child still waits for its model: it runs in the background.
-                if (version === 2) await vi.waitFor(() => expect(rootIdles(), stderr).toBe(2), {timeout: 15_000});
+                await vi.waitFor(() => expect(rootIdles(), stderr).toBe(2), {timeout: 15_000});
                 const cursor = updates.find(entry => entry.sessionId === sessionId && entry.update.sessionUpdate === "cursor_update"
                     && entry.update.capabilities?.rewind != null)!.update;
                 const boundary = updates.length;

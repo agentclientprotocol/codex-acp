@@ -155,6 +155,8 @@ function isHistoryUpdate(update: acp.SessionUpdate): boolean {
         case "config_option_update":
         case "session_info_update":
         case "usage_update":
+        case "token_usage":
+        case "session_rewound":
         case "notice":
         case "prompt_suggestions_update":
             return false;

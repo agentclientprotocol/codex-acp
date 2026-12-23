@@ -456,6 +456,7 @@ export function createTestSessionState(overrides?: Partial<SessionState>): Sessi
         codexReportedRunningTurnId: null,
         lastTokenUsage: null,
         totalTokenUsage: null,
+        tokenUsageByThread: new Map(),
         promptTokenUsage: null,
         threadHasHistory: true,
         hasTurn: false,
