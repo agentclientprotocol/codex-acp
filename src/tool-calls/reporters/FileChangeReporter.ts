@@ -12,6 +12,7 @@ import {
     DIFF_PATCH_MAX_BYTES,
 } from "../../GitPatch";
 import {logger} from "../../Logger";
+import {APPLY_PATCH} from "../../ToolCallName";
 import type {DiffPatchFormat} from "../ClientCapabilities";
 import type {PermissionToolFacts, ToolFacts} from "../ToolFacts";
 import {toTerminalToolStatus, toToolStatus} from "./ToolStatus";
@@ -38,7 +39,7 @@ export class FileChangeReporter {
         return {
             toolCallId: item.id,
             report: "start",
-            name: "apply_patch",
+            name: APPLY_PATCH,
             title: FILE_CHANGE_TITLE,
             kind: "edit",
             status: toToolStatus(item.status),
@@ -64,7 +65,7 @@ export class FileChangeReporter {
     static permission(params: FileChangeRequestApprovalParams, item: FileChangeItem | undefined): PermissionToolFacts {
         return {
             toolCallId: params.itemId,
-            name: "apply_patch",
+            name: APPLY_PATCH,
             title: FILE_CHANGE_TITLE,
             ...(item === undefined ? {kind: "edit", status: "pending"} : {}),
             ...fileChangeLocations(item?.changes ?? []),

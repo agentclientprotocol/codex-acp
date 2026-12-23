@@ -14,7 +14,7 @@ import {
 import type {SessionState} from "../../CodexAcpServer";
 import {AgentMode} from "../../AgentMode";
 import {ApprovalOptionId} from "../../permissions/option-ids";
-import {commandExecutionItem} from "./v2-prompt-harness";
+import {commandExecutionItem, stdinApprovalOutcomes} from "./v2-prompt-harness";
 
 type CommandParams = CommandExecutionRequestApprovalParams & {
     additionalPermissions?: AdditionalPermissionProfile | null;
@@ -115,8 +115,6 @@ describe("Approval Events", () => {
             ["unifiedExecInteraction", "write_stdin", "/bin/zsh -c npm test", "npm test"],
             ["agent", "exec_command", "powershell.exe -Command Get-Date", "powershell.exe -Command Get-Date"],
             ["userShell", "exec_command", "", "Run command"],
-            ["unifiedExecStartup", "write_stdin", "write_stdin --session-id 7 hello", "Run command",
-                {kind: "writeStdin", approvalId: "stdin-approval"}],
             ["unifiedExecStartup", "exec_command", "write_stdin --session-id 7 hello", "write_stdin --session-id 7 hello",
                 {kind: "writeStdin"}],
         ] as const)("preserves tool identity for a started %s call with approval name %s and command %s", async (
@@ -145,35 +143,33 @@ describe("Approval Events", () => {
                 commandParams(["accept", "cancel"], {...overrides, command}));
 
             expect(permissionRequest().toolCall).toEqual({
-                toolCallId: overrides.approvalId ?? "command-item",
+                toolCallId: "command-item",
                 name,
                 title,
                 rawInput: {command, cwd: "/workspace"},
-                ...(overrides.approvalId ? {kind: "execute", status: "pending"} : {}),
             });
-            const updates = fixture.getAcpConnectionEvents([]).flatMap(event => {
-                const update = event.args[0]?.update;
-                return update?.sessionUpdate === "tool_call_update" ? [update] : [];
-            });
-            expect(updates).toEqual(overrides.approvalId ? [{
-                sessionUpdate: "tool_call_update", toolCallId: overrides.approvalId, status: "completed",
-            }] : []);
             await finish(prompt);
         });
 
-        it.each([
-            ["decline", {outcome: "selected", optionId: ApprovalOptionId.Decline}],
-            ["cancel", {outcome: "cancelled"}],
-        ] as const)("closes a standalone stdin approval on %s", async (decision, outcome) => {
+        it.each(stdinApprovalOutcomes)("closes a standalone stdin approval on $name", async ({decision, outcome, status}) => {
             const prompt = setupSessionWithPendingPrompt();
-            fixture.setPermissionResponse({outcome});
+            if (outcome) {
+                fixture.setPermissionResponse({outcome});
+            } else {
+                const error = Promise.reject(new Error("Client could not show the approval"));
+                void error.catch(() => {});
+                fixture.setPermissionResponse(error);
+            }
 
             const response = await fixture.sendServerRequest("item/commandExecution/requestApproval",
-                commandParams(["accept", "decline", "cancel"], {kind: "writeStdin", approvalId: "stdin-approval"}));
+                commandParams(["accept", "acceptForSession", "decline", "cancel"], {kind: "writeStdin", approvalId: "stdin-approval"}));
 
             expect(response).toEqual({decision});
+            expect(permissionRequest().toolCall).toMatchObject({
+                toolCallId: "stdin-approval", name: "write_stdin", status: "pending",
+            });
             expect(fixture.getAcpConnectionEvents([]).map(event => event.args[0]?.update)).toContainEqual({
-                sessionUpdate: "tool_call_update", toolCallId: "stdin-approval", status: "failed",
+                sessionUpdate: "tool_call_update", toolCallId: "stdin-approval", status,
             });
             await finish(prompt);
         });

@@ -54,16 +54,17 @@ export class CodexApprovalHandler implements ApprovalHandler {
         }
 
         // Codex uses the parent command's itemId and a distinct approvalId for a stdin write.
-        const itemId = params.kind === "writeStdin" ? params.approvalId ?? params.itemId : params.itemId;
-        const standalone = itemId !== params.itemId;
+        const toolCallId = params.kind === "writeStdin" ? params.approvalId ?? params.itemId : params.itemId;
+        const standalone = toolCallId !== params.itemId;
+        let dispatched = false;
         let selection: DecisionOption<CommandExecutionApprovalDecision> | undefined;
         try {
             const response = await this.requestPermission({
                 sessionId: params.threadId,
                 toolCall: this.renderer.renderPermissionToolCall(CommandReporter.permission(
-                    {...authoritativeParams, itemId},
-                    this.permissionContext.commandStarted(params.threadId, itemId),
-                    this.permissionContext.commandName(params.threadId, itemId),
+                    {...authoritativeParams, itemId: toolCallId},
+                    this.permissionContext.commandStarted(params.threadId, toolCallId),
+                    this.permissionContext.commandName(params.threadId, toolCallId),
                 )),
                 options: decisions.map(({option}) => option),
                 ...requestPermissionMeta(
@@ -71,18 +72,18 @@ export class CodexApprovalHandler implements ApprovalHandler {
                     params.networkApprovalContext ? CODEX_NETWORK_PERMISSION_TITLE : CODEX_COMMAND_PERMISSION_TITLE,
                     params.reason,
                 ),
-            }, standalone ? params.itemId : undefined);
+            }, standalone ? params.itemId : undefined, standalone ? () => { dispatched = true; } : undefined);
             selection = this.selectedOption(response, decisions);
         } catch (error) {
             logger.error("Error requesting command execution permission", error);
         }
-        if (standalone) {
+        if (standalone && dispatched) {
             const kind = selection?.option.kind;
             const allowed = kind === "allow_once" || kind === "allow_always";
             try {
                 await this.connection.notify(acp.methods.client.session.update, {
                     sessionId: params.threadId,
-                    update: this.renderer.render(CommandReporter.stdinApprovalFinished(itemId, allowed)),
+                    update: this.renderer.render(CommandReporter.stdinApprovalFinished(toolCallId, allowed)),
                 });
             } catch (error) {
                 logger.error("Failed to finalize standalone stdin approval tool call", error);
@@ -143,6 +144,7 @@ export class CodexApprovalHandler implements ApprovalHandler {
     private requestPermission(
         request: acp.RequestPermissionRequest,
         blockedItemId?: string,
+        onDispatch?: () => void,
     ): Promise<acp.RequestPermissionResponse> {
         const signal = subagentInteractionSignal(request.sessionId, this.cancellationSignal);
         const options: PermissionRequestOptions | undefined = signal || blockedItemId !== undefined
@@ -151,11 +153,13 @@ export class CodexApprovalHandler implements ApprovalHandler {
                 ...(blockedItemId !== undefined ? {blockedItemId} : {}),
             }
             : undefined;
-        return withSubagentUserAction(request.sessionId, () => this.connection.request(
-            acp.methods.client.session.requestPermission,
-            request,
-            options,
-        ), blockedItemId ?? request.toolCall.toolCallId);
+        return withSubagentUserAction(request.sessionId, () => {
+            if (onDispatch) {
+                signal?.throwIfAborted();
+                onDispatch();
+            }
+            return this.connection.request(acp.methods.client.session.requestPermission, request, options);
+        }, blockedItemId ?? request.toolCall.toolCallId);
     }
 
     private selectedOption<T>(response: acp.RequestPermissionResponse, decisions: DecisionOption<T>[]): DecisionOption<T> | undefined {

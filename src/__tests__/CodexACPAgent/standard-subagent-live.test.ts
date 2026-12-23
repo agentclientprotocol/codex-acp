@@ -302,6 +302,28 @@ describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
         accept();
     });
 
+    it("drops a late stdin approval for a completed child turn without reporting a tool call", async () => {
+        const onRequestPermission = vi.fn(() => ({outcome: {outcome: "cancelled" as const}}));
+        await connect({onRequestPermission});
+        h.emit(itemStarted(activityItem()));
+        h.emit(onWorker(turnStarted("child-turn")));
+        h.emit(onWorker(itemStarted(commandExecutionItem("child-command"), "child-turn")));
+        await flush(h);
+        h.emit(onWorker(turnCompleted("child-turn")));
+        await flush(h);
+
+        const approvalId = "late-child-stdin-approval";
+        const response = await h.triggerApproval("item/commandExecution/requestApproval", {
+            kind: "writeStdin", threadId: worker, turnId: "child-turn", itemId: "child-command",
+            approvalId, availableDecisions: ["accept", "decline"],
+        });
+        await flush(h);
+
+        expect(response).toEqual({decision: "cancel"});
+        expect(onRequestPermission).not.toHaveBeenCalled();
+        expect(childUpdates()).not.toContainEqual({sessionId: childId, update: expect.objectContaining({toolCallId: approvalId})});
+    });
+
     it.skipIf(version === 1)("tracks stdin approval against the child's running command", async () => {
         await connect({onRequestPermission: request => ({outcome: {outcome: "selected", optionId: request.options[0]!.optionId}})});
         h.emit(itemStarted(activityItem()));

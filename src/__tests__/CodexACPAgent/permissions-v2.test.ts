@@ -12,6 +12,7 @@ import {
     connectSession,
     userMessageItem,
     commandExecutionItem,
+    stdinApprovalOutcomes,
     itemStarted,
     itemCompleted,
     turnStarted,
@@ -131,16 +132,15 @@ describe('session/request_permission over ACP v2', () => {
     });
 
     it.each([
-        {background: false, clientError: false},
-        {background: true, clientError: false},
-        {background: false, clientError: true},
-    ])('settles stdin approval independently (background: $background, client error: $clientError)', async ({background, clientError}) => {
+        ...stdinApprovalOutcomes.map(outcome => ({...outcome, background: false})),
+        {...stdinApprovalOutcomes[0], background: true},
+    ])('settles stdin approval on $name (background: $background)', async ({background, decision, outcome, status}) => {
         const requests: acpV2.RequestPermissionRequest[] = [];
         const client = await connectSession(2, {
             onRequestPermission: async request => {
                 requests.push(request);
-                if (clientError) throw new Error("Client could not show the approval");
-                return {outcome: {outcome: "selected", optionId: "allow_once"}};
+                if (!outcome) throw new Error("Client could not show the approval");
+                return {outcome};
             },
         });
         closeClient = () => client.connection.close();
@@ -163,14 +163,13 @@ describe('session/request_permission over ACP v2', () => {
             approvalId: "stdin-approval",
         }));
 
-        expect(response).toEqual({decision: clientError ? "cancel" : "accept"});
+        expect(response).toEqual({decision});
         expect(requests).toEqual([expect.objectContaining({
             subject: {type: "tool_call", toolCall: expect.objectContaining({
                 toolCallId: "stdin-approval", name: "write_stdin", status: "pending",
             })},
         })]);
-        const approvalUpdate = {sessionUpdate: "tool_call_update", toolCallId: "stdin-approval",
-            status: clientError ? "failed" : "completed"};
+        const approvalUpdate = {sessionUpdate: "tool_call_update", toolCallId: "stdin-approval", status};
         await vi.waitFor(() => expect(client.transcript).toContainEqual({sessionUpdate: approvalUpdate}));
         expect(client.transcript).toContainEqual({sessionUpdate: expect.objectContaining({
             sessionUpdate: "tool_call_update", toolCallId: command.id, name: "exec_command",

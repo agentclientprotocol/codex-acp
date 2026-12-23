@@ -2,6 +2,7 @@ import type {CommandExecutionApprovalKind, CommandExecutionSource} from "./app-s
 
 const EXEC_COMMAND = "exec_command";
 const WRITE_STDIN = "write_stdin";
+export const APPLY_PATCH = "apply_patch";
 
 /** Matches Codex's flattened ToolName at boundaries that require a single string. */
 export function functionToolName(name: string, namespace?: string | null): string {

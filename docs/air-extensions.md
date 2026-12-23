@@ -71,7 +71,9 @@ Only these differences are allowed:
   in that order, omitting unavailable options.
   The adapter advertises [ephemeral sessions](ephemeral-sessions.md) to every client.
   The first recorded text prompt starts automatic naming in a persistent session. Its text supplies the fallback title if generation or saving fails, and the display title in an ephemeral session.
-  [Tool identity in reports and approvals](tool-identity.md) adds command and file-change names and repeats the server, tool, and arguments on correlated MCP approvals.
+  [Tool identity in reports and approvals](tool-identity.md) adds command and file-change names.
+  A stdin approval with a distinct `approvalId` uses that ID as its own tool call ID and closes with a `completed` or `failed` update.
+  A [correlated MCP tool approval](tool-identity.md#correlated-mcp-tool-approvals) repeats the server, tool, and arguments and carries `_meta.is_mcp_tool_call: true`.
 - The client gets no AIR-only key.
   That is no `_meta.jetbrains.air` key and none of the earlier keys in [Removed keys](#removed-keys).
 - The output of a command arrives once, in the chunks or in `content`, as [Zed conventions](#zed-conventions) describe.
@@ -571,7 +573,7 @@ The `toolCall` is an ACP `ToolCallUpdate`. The client merges it into the stored 
   The title is then the title that the tool call already shows.
   The request does not reset a started tool call to `pending`.
 - A network approval has its network title.
-- A correlated MCP tool approval repeats `rawInput = {server, tool, arguments}`
+- A [correlated MCP tool approval](tool-identity.md#correlated-mcp-tool-approvals) repeats `rawInput = {server, tool, arguments}`
   and `_meta.is_mcp_tool_call: true` from the original call, with `kind: execute` and `status: pending`.
   It leaves `toolCall.title` unset.
 - The question of a standalone MCP elicitation is in `rawInput.description`.

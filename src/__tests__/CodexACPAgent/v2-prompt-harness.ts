@@ -514,6 +514,15 @@ export function commandExecutionItem(id: string, status: "inProgress" | "complet
     };
 }
 
+/** Terminal status expected for each client answer to a standalone stdin approval. */
+export const stdinApprovalOutcomes = [
+    {name: "allow once", outcome: {outcome: "selected", optionId: "allow_once"}, decision: "accept", status: "completed"},
+    {name: "allow for session", outcome: {outcome: "selected", optionId: "allow_for_session"}, decision: "acceptForSession", status: "completed"},
+    {name: "decline", outcome: {outcome: "selected", optionId: "decline"}, decision: "decline", status: "failed"},
+    {name: "cancelled", outcome: {outcome: "cancelled"}, decision: "cancel", status: "failed"},
+    {name: "request error", outcome: null, decision: "cancel", status: "failed"},
+] as const;
+
 export function itemStarted(item: ThreadItem, id = turnId): ServerNotification {
     return {method: "item/started", params: {threadId: sessionId, turnId: id, item, startedAtMs: 0}};
 }

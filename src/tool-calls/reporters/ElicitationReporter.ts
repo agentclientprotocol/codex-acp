@@ -16,7 +16,7 @@ export class ElicitationReporter {
         nextStandaloneToolCallId: () => string,
     ): PermissionToolFacts {
         if (params.mode === "form" || params.mode === "openai/form") {
-            if (isToolApproval && correlatedToolCall !== undefined) {
+            if (correlatedToolCall !== undefined) {
                 return McpToolReporter.permission(correlatedToolCall);
             }
             return {
