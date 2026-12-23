@@ -252,7 +252,7 @@ schema alone:
   the receipt while the message is retained. Resume alone does not prove that a live-only command
   or its key survived a disconnect, so clients should not blindly resubmit an unanswered command.
 - Every successful `session/resume` sends a current-state snapshot after any replay and before its
-  response. An idle snapshot is not another completed turn and repeats no usage or failure metadata.
+  response. An idle snapshot omits completion metadata. [Token usage](docs/token-usage.md) streams separately for each model call.
 - When `session/resume` (or v1 `session/load`) of an open session fails, the session stays open and its
   work continues. The request's MCP servers and options might already apply, and subagents cannot be
   cancelled until a later resume succeeds. On v2, a failed replay sends no `replay_complete`, and the

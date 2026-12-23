@@ -61,13 +61,13 @@ export function toV2SessionUpdate(update: AcpSessionUpdate): acpV2.SessionUpdate
         case "plan_removed":
         case "session_info_update":
         case "usage_update":
+        case "token_usage":
         case "notice":
         case "compaction_update":
         case "compaction_summary_chunk":
         case "session_message":
         case "session_message_chunk":
         case "prompt_suggestions_update":
-        case "session_rewound":
             return update;
         case "config_option_update":
             return {...update, configOptions: toV2ConfigOptions(update.configOptions)};

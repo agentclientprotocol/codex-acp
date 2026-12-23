@@ -13,8 +13,10 @@ sending a session setup request: Codex can discover tools before the request ret
 }
 ```
 
-`name` is the server name in Codex. `serverId` is the provider's opaque registration ID; sessions on the same
-connection can share it. The same declaration works on new, resume, fork, and v1 load. The usual rules for
+`name` is the server name in Codex. The provider chooses the opaque `serverId`. Sessions on the same
+connection can share it if they share the same tools. Use a separate ID when tools depend on the session.
+Discovery can run before the session has an ID, and a shared server can have a cached tool list.
+The same declaration works on new, resume, fork, and v1 load. The usual rules for
 [name conflicts, startup failures, and `/mcp` status](mcp-startup-await-timeout.md) apply.
 
 Codex speaks HTTP to the ACP SDK's authenticated loopback bridge. The client does not need an HTTP listener.

@@ -127,13 +127,12 @@ export function toV1PromptRequest(params: acpV2.PromptRequest): acp.PromptReques
 }
 
 /**
- * Carry v1 usage and metadata into v2, but report terminal failures through the standard error
+ * Carry v1 metadata into v2 and report terminal failures through the standard error
  * stop reason. Cancellation takes precedence over errors raised while aborting work.
  */
 export function toV2IdleState(response: acp.PromptResponse, failure?: acpV2.Error | null): acpV2.StateUpdate {
     const state = {
         state: "idle" as const,
-        ...(response.usage != null ? {usage: response.usage} : {}),
         ...(response._meta != null ? {_meta: response._meta} : {}),
     };
     if (failure != null && response.stopReason !== "cancelled") return {...state, stopReason: "error", error: failure};
