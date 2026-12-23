@@ -15,6 +15,8 @@ import {
  * its turn notifications, so a prompt of an unsubscribed session waits forever.
  */
 function subscribingAppServer(fixture: RecoveryFixture): Set<string> {
+    // The recovery fixture's placeholder home is outside the test directory.
+    fixture.answers.set("initialize", () => ({userAgent: "codex-test"}));
     const subscribed = new Set<string>();
     const subscribe = (method: string) => fixture.answers.set(method, params => {
         const answer = method === "thread/fork"

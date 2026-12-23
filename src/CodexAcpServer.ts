@@ -189,6 +189,7 @@ import {
     resolveForkTurn,
     clientSupportsCursors,
     forkCursorUpdate,
+    ForkCursors,
     ReplayCursors,
     type CursorAnchor,
     type CursorEntity,
@@ -642,6 +643,7 @@ export class CodexAcpServer {
     /** Sessions with a v2 prompt that has not finished yet, including before its turn starts. */
     private readonly v2PromptsInFlight = new Set<string>();
     private readonly v2PromptKeys = new Map<string, AcpV2PromptKeys>();
+    private readonly forkCursors = new ForkCursors(() => this.codexAcpClient.getHomePath());
     /** A cancelled Codex-initiated turn has no prompt reservation to keep later prompts behind its idle. */
     private readonly stoppingRuntimeTurns = new Map<string, {turnId: string; release(): void}>();
     private readonly readingSessions = new Set<string>();
@@ -733,8 +735,8 @@ export class CodexAcpServer {
     private createPeer(connection: AcpClientConnection | AcpV2Connection) {
         const sessionIsClosing = (id: string) => this.sessionIsClosing(this.subagentAssociations.get(id)?.rootSessionId ?? id);
         const delivery = connection instanceof AcpV2Connection
-            ? new AcpClientDelivery(connection.extensionOnlyV1View(), sessionIsClosing, 2)
-            : new AcpClientDelivery(connection, sessionIsClosing);
+            ? new AcpClientDelivery(connection.extensionOnlyV1View(), sessionIsClosing, 2, this.forkCursors)
+            : new AcpClientDelivery(connection, sessionIsClosing, 1, this.forkCursors);
         const client = delivery.asClientConnection();
         if (connection instanceof AcpV2Connection) {
             connection.registerView(client);
@@ -1579,7 +1581,7 @@ export class CodexAcpServer {
                 threadId => this.sessionIndex.forkCreated(forkRequest.sessionId, threadId),
                 source?.instructions,
                 (sessionId, cursorId) => resolveForkTurn(
-                    cursorId, sessionId, this.codexAcpClient.appServerClient, this.turnStartUpdates,
+                    cursorId, sessionId, this.codexAcpClient.appServerClient, this.turnStartUpdates, this.forkCursors,
                 ),
                 forkMode,
             ));
@@ -1594,6 +1596,7 @@ export class CodexAcpServer {
         let authState: ActiveAuthState;
         let optionState: SessionOptionState;
         try {
+            if (operation === "fork") await this.forkCursors.create(sessionId);
             authState = await this.getAuthStateForProvider(authProvider, knownAccount);
             optionState = this.createSessionOptionState(sessionMetadata, operation === "resume" ? this.sessions.get(sessionId) : undefined);
             // A fork must neither lose nor gain host isolation from INITIAL_AGENT_MODE.
@@ -2685,7 +2688,9 @@ export class CodexAcpServer {
             rewindable: sessionState.rewindable,
             isCodexTurnRunning: () => this.isCodexTurnRunning(sessionId),
             hasRunningSubagents: () => sessionState.subagents.hasOutstanding(),
-            resolveCursorTurn: cursorId => resolveCursorTurn(cursorId, sessionId, this.codexAcpClient.appServerClient, this.turnStartUpdates),
+            resolveCursorTurn: cursorId => resolveCursorTurn(
+                cursorId, sessionId, this.codexAcpClient.appServerClient, this.turnStartUpdates, this.forkCursors,
+            ),
             ...(this.peer.v2 && {
                 stopBackgroundWork: async () => {
                     // The children first, also the ones in the background: a subagent's terminals are stopped with the session's.
@@ -2895,6 +2900,7 @@ export class CodexAcpServer {
             // Older AIR clients use delete for their recoverable "Done" action.
             if (this.sessionIndex.enabled || (this.protocolVersion === 2 && !this.capabilities.airClient)) {
                 await this.sessionIndex.deleteThread(sessionId, this.protocolVersion === 2 || shouldCloseLocalSession);
+                await this.forkCursors.delete(sessionId).catch(error => logger.error("Failed to remove fork cursors", error));
             } else {
                 await this.runWithProcessCheck(() => this.codexAcpClient.deleteSession(sessionId));
             }

@@ -10,7 +10,7 @@ The adapter announces them with `cursor_update` and accepts them in `session/for
 The adapter announces two kinds: the position before a turn, and the [end of the session](#the-end-of-the-session).
 Codex cuts whole turns, so a cursor lies at a turn boundary.
 
-- `cursorId` is `before:<turnId>`, or `after:<turnId>` for the end of the session. Codex stores the turn id, so the id is the same live, in every replay and after a restart. The adapter keeps no cursors of its own.
+- `cursorId` is `before:<turnId>`, or `after:<turnId>` for the end of the session. Codex stores the turn id, so the id is the same live, in every replay and after a restart.
 - ACP v1 clients opt in with `clientCapabilities.session.cursors`. ACP v2 clients need no opt-in. [Ephemeral sessions](ephemeral-sessions.md) have no cursors on either version because Codex cannot fork or rewind them.
 - `capabilities` is `{ "fork": {} }`. A v2 client that declared `capabilities.session.rewind`, or a v1 AIR client with `sessionRewind`, gets `{ "fork": {}, "rewind": {} }` on the cursors before a turn of a session whose thread has paginated, non-ephemeral history. An end cursor has no `rewind`.
 
@@ -40,6 +40,17 @@ The adapter announces it, anchored `after` the last entity that the client holds
 
 It announces none when the client got no entity since the last end cursor, such as after a v1 turn without output: nothing places the new end. A `_session/read` gets none either.
 
+## Cursors in a fork
+
+Codex copies turn IDs into a fork. A new fork starts with no cursors, even for turns that had cursors in the source session.
+Use a cursor for the fork only after the fork announces it in a `cursor_update`. A replay can announce the same ID as the source.
+The cursor then works independently in each session.
+
+The adapter records the cursor IDs each new fork announces under `$CODEX_HOME/codex-acp/fork-cursors/`.
+The record contains no messages. It survives closing the session and restarting the adapter. Permanently deleting the fork removes it.
+If Codex supplies no home directory or the adapter cannot write the record, it keeps new cursor IDs in memory for the life of the adapter.
+Sessions without a record, including older forks, keep their history-based lookup.
+
 ## Fork at a cursor
 
 `session/fork` takes the `cursorId` of the standard request. The fork contains every turn before the turn of a `before:` cursor, and every turn up to and including the turn of an `after:` cursor.
@@ -47,6 +58,7 @@ The request fails with `-32602` for:
 
 - a `cursorId` that is not a cursor of the session: an unknown id, an id that is no cursor, the cursor of the first turn, of a turn without a visible first user message, or of a turn that is still running (or follows one that is);
 - an end cursor of a turn that the session does not have or that is still running;
+- a cursor that only the source session announced, when used on a [new fork](#cursors-in-a-fork);
 - a `cursorId` together with a `jetbrains.air.fork` [fork point](air-extensions.md#session-fork-point);
 - a session id that names a native subagent's child session.
 

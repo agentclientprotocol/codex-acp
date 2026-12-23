@@ -1,6 +1,6 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import type {AcpClientConnection, UpdateSessionEvent} from "./ACPSessionConnection";
-import {LastReportedEntity} from "./SessionCursors";
+import {type ForkCursors, LastReportedEntity} from "./SessionCursors";
 import {ToolCallReports} from "./ToolCallReports";
 import type {SessionReadCapture} from "./SessionReadSnapshot";
 
@@ -26,6 +26,7 @@ export class AcpClientDelivery {
         private readonly client: AcpClientConnection,
         private readonly sessionIsClosing: (sessionId: string) => boolean = () => false,
         private readonly protocolVersion: 1 | 2 = 1,
+        private readonly forkCursors?: ForkCursors,
         private readonly assertUpdateAllowed?: () => void,
         private readonly captureReadUpdate?: SessionReadCapture,
     ) {
@@ -45,7 +46,7 @@ export class AcpClientDelivery {
 
     /** A history preview owns its reports and child announcements until it finishes. */
     forSessionRead(assertOpen: () => void, client = this.client, capture?: SessionReadCapture): AcpClientDelivery {
-        const delivery = new AcpClientDelivery(client, undefined, this.protocolVersion, assertOpen, capture);
+        const delivery = new AcpClientDelivery(client, undefined, this.protocolVersion, this.forkCursors, assertOpen, capture);
         delivery.reports.compareMeta = this.reports.compareMeta;
         return delivery;
     }
@@ -105,6 +106,7 @@ export class AcpClientDelivery {
     closeSession(sessionId: string): void {
         this.closedSessions.add(sessionId);
         this.entities.forget(sessionId);
+        this.forkCursors?.close(sessionId);
         this.finishSessionSetup(sessionId);
         for (const [id, scope] of this.urlElicitations) {
             if (scope.sessionId === sessionId) this.urlElicitations.delete(id);
@@ -121,12 +123,24 @@ export class AcpClientDelivery {
 
     notify(method: string, params?: unknown): Promise<void> {
         if (method === acp.methods.client.session.update && isSessionUpdateParams(params)) {
-            const send = (prepared: unknown) => this.client.notify(method, prepared as acp.SessionNotification);
+            const send = (prepared: unknown) => {
+                const frame = prepared as acp.SessionNotification;
+                const {sessionId, update} = frame;
+                const sent = this.client.notify(method, frame);
+                return this.protocolVersion === 1 && update.sessionUpdate === "cursor_update"
+                    ? this.recordCursor(sessionId, update, sent) : sent;
+            };
             return this.withSessionUpdate(params, prepared => this.captureReadUpdate
                 ? this.captureReadUpdate(prepared, send)
                 : send(prepared));
         }
         return this.sendNotification(method, params);
+    }
+
+    // Replay and history previews can hold or omit a prepared update. Count only actual writes.
+    recordCursor(sessionId: string, {cursorId, capabilities}: acp.CursorUpdate, sent: Promise<void>): Promise<void> {
+        const forks = this.forkCursors;
+        return forks && capabilities?.fork ? sent.then(() => forks.record(sessionId, cursorId)) : sent;
     }
 
     private async sendNotification(method: string, params?: unknown): Promise<void> {

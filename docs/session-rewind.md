@@ -43,7 +43,7 @@ A successful response is `{}`. A replay or a fork sees the rewound history. Befo
 | Code | When |
 | --- | --- |
 | `-32601` | The request uses ACP v1 or the v2 client did not declare `capabilities.session.rewind`. |
-| `-32602` | The cursor is unknown, expired, or ineligible. This includes the first turn and turns without an initial visible user message. A child session or a thread that Codex cannot revert also gets this error. |
+| `-32602` | The cursor is unknown, expired, or ineligible. This includes [a source cursor the fork has yet to announce](session-cursors.md#cursors-in-a-fork), the first turn and turns without an initial visible user message. A child session or a thread that Codex cannot revert also gets this error. |
 | `-32002` | The agent does not hold the session. |
 | `-32600` | A system prompt update or MCP server reload is in progress. Retry after session setup. |
 | `-32603` | The cut did not happen, and a retry can succeed. See below. |

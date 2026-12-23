@@ -1,4 +1,7 @@
-import {afterEach, describe, expect, it, vi} from "vitest";
+import {mkdtemp, rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {afterEach, describe, expect, it, onTestFinished, vi} from "vitest";
 import type {Thread, ThreadItem, Turn, TurnStatus} from "../../app-server/v2";
 import {connectSession, createThread, createTurn, dump, sessionId, userMessageItem, type PromptSession} from "./v2-prompt-harness";
 
@@ -24,15 +27,19 @@ describe.each([1, 2] as const)("session/fork at a cursor, ACP v%s", version => {
     let forkParams: unknown[];
     afterEach(() => client?.connection.close());
 
-    async function connect() {
-        client = await connectSession(version, version === 1 ? {v1ClientCapabilities: {session: {cursors: {}}}} : {});
+    async function connect(codexHome?: string) {
+        client = await connectSession(version, {
+            v1ClientCapabilities: {session: {cursors: {}}},
+            codexResponses: {initialize: async () => ({codexHome})},
+        });
         forkParams = [];
         client.setCodexResponse("thread/turns/list", async () => ({data: turns, nextCursor: null}));
         client.setCodexResponse("thread/fork", async params => {
             forkParams.push(params);
             const thread: Thread = createThread();
+            const id = (params as {threadId: string}).threadId === forkId ? "fork-2" : forkId;
             return {
-                thread: {...thread, id: forkId, sessionId: forkId},
+                thread: {...thread, id, sessionId: id},
                 model: "gpt-5",
                 modelProvider: "openai",
                 reasoningEffort: "medium",
@@ -58,6 +65,38 @@ describe.each([1, 2] as const)("session/fork at a cursor, ACP v%s", version => {
         await fork({cursorId: "after:turn-3"});
 
         expect(forkParams).toMatchObject([{threadId: sessionId, lastTurnId: "turn-3"}]);
+    });
+
+    it("keeps a closed fork's cursors separate without a writable Codex home", async () => {
+        await connect(import.meta.filename); // A file cannot hold the fork's record.
+        await fork({cursorId: "after:turn-1"});
+        await client.request("session/close", {sessionId: forkId});
+        await expect(fork({sessionId: forkId, cursorId: "after:turn-1"})).rejects.toMatchObject({code: -32602});
+    });
+
+    it("remembers which copied cursors a fork announced across connections", async () => {
+        const home = await mkdtemp(join(tmpdir(), "codex-acp-fork-"));
+        onTestFinished(() => rm(home, {recursive: true, force: true}));
+        await connect(home);
+        await fork({});
+        client.connection.close();
+
+        await connect(home);
+        const copied = {sessionId: forkId, cursorId: "before:turn-2"};
+        await expect(fork(copied)).rejects.toMatchObject({code: -32602});
+        const thread = {...createThread(), id: forkId, sessionId: forkId, turns: turns.slice(0, 2)};
+        client.setCodexResponse("thread/resume", async () => ({
+            thread, model: "gpt-5", modelProvider: "openai", reasoningEffort: "medium", serviceTier: null,
+        }));
+        client.setCodexResponse("thread/read", async () => ({thread}));
+        await client.request(version === 1 ? "session/load" : "session/resume", {
+            sessionId: forkId, cwd: "/workspace", mcpServers: [], ...(version === 2 ? {replayFrom: {type: "start"}} : {}),
+        });
+        client.connection.close();
+
+        await connect(home);
+        await expect(fork({...copied, cursorId: "after:turn-1"})).rejects.toMatchObject({code: -32602});
+        await expect(fork(copied)).resolves.toMatchObject({sessionId: "fork-2"});
     });
 
     it.each([

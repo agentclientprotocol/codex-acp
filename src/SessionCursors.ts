@@ -1,7 +1,10 @@
-import type {ClientCapabilities} from "@agentclientprotocol/sdk/unstable";
+import {type ClientCapabilities, RequestError} from "@agentclientprotocol/sdk/unstable";
+import {createHash} from "node:crypto";
+import {appendFile, mkdir, readFile, rm} from "node:fs/promises";
+import {dirname, join} from "node:path";
 import type {UpdateSessionEvent} from "./ACPSessionConnection";
-import {RequestError} from "@agentclientprotocol/sdk/unstable";
 import type {CodexAppServerClient} from "./CodexAppServerClient";
+import {logger} from "./Logger";
 import type {ThreadItem} from "./app-server/v2";
 
 /**
@@ -18,7 +21,8 @@ import type {ThreadItem} from "./app-server/v2";
  *   ended, whatever ran since.
  *
  * The `cursorId` is derived from the turn id, which Codex stores. So it is the same live, in
- * every replay and after a restart, and the adapter keeps no cursors of its own.
+ * every replay and after a restart. Codex copies turn ids into a fork, so the adapter also
+ * remembers which cursors it announced for that fork.
  */
 
 /** What the id of a cursor before a turn starts with. The rest is the id of that turn. */
@@ -27,6 +31,85 @@ const BEFORE_TURN = "before:";
 const AFTER_TURN = "after:";
 
 export type CursorUpdate = Extract<UpdateSessionEvent, {sessionUpdate: "cursor_update"}>;
+
+type ForkRecord = {file: string | null; issued: Set<string>};
+
+/** A new fork starts with no cursors. Older sessions have no record and keep history-based lookup. */
+export class ForkCursors {
+    private readonly forks = new Map<string, ForkRecord | null>();
+
+    constructor(private readonly home: () => string | null) {}
+
+    private file(sessionId: string): string | null {
+        const home = this.home();
+        return home ? join(home, "codex-acp", "fork-cursors", createHash("sha256").update(sessionId).digest("hex")) : null;
+    }
+
+    async create(sessionId: string): Promise<void> {
+        const fork = {file: this.file(sessionId), issued: new Set<string>()};
+        this.forks.set(sessionId, fork);
+        // An empty file distinguishes a new fork from an older session.
+        await this.append(fork, "");
+    }
+
+    private async append(fork: ForkRecord, line: string): Promise<void> {
+        if (!fork.file) return;
+        try {
+            if (!line) await mkdir(dirname(fork.file), {recursive: true, mode: 0o700});
+            await appendFile(fork.file, line, {mode: 0o600});
+        } catch (error) {
+            // A read-only Codex home must not prevent a fork or a replay.
+            fork.file = null;
+            logger.error("Keeping fork cursors in memory because the record could not be written", error);
+        }
+    }
+
+    private async read(sessionId: string): Promise<ForkRecord | null> {
+        const file = this.file(sessionId);
+        if (!file) return null;
+        try {
+            return {file, issued: new Set((await readFile(file, "utf8")).split("\n"))};
+        } catch (error) {
+            const {code} = error as NodeJS.ErrnoException;
+            if (code === "ENOENT" || code === "ENOTDIR") return null;
+            throw error;
+        }
+    }
+
+    async record(sessionId: string, cursorId: string): Promise<void> {
+        let fork = this.forks.get(sessionId);
+        if (fork === undefined) {
+            fork = await this.read(sessionId);
+            this.forks.set(sessionId, fork);
+        }
+        if (!fork) return;
+        const key = JSON.stringify(cursorId);
+        if (fork.issued.has(key)) return;
+        fork.issued.add(key);
+        await this.append(fork, key + "\n");
+    }
+
+    async assertIssued(sessionId: string, cursorId: string): Promise<void> {
+        const cached = this.forks.get(sessionId);
+        const key = JSON.stringify(cursorId);
+        if (cached === null || cached?.issued.has(key)) return;
+        // Another connection can issue a cursor, including while this session is closed here.
+        const fork = cached?.file === null ? cached : await this.read(sessionId) ?? cached;
+        if (fork && !fork.issued.has(key)) {
+            throw RequestError.invalidParams({cursorId}, `Cursor ${cursorId} was not announced for session ${sessionId}`);
+        }
+    }
+
+    close(sessionId: string): void {
+        if (this.forks.get(sessionId)?.file !== null) this.forks.delete(sessionId);
+    }
+
+    async delete(sessionId: string): Promise<void> {
+        this.forks.delete(sessionId);
+        const file = this.file(sessionId);
+        if (file) await rm(file, {force: true});
+    }
+}
 
 /** The entity that a cursor is anchored to. */
 export type CursorEntity =
@@ -238,11 +321,13 @@ export async function resolveCursorTurn(
     threadId: string,
     codexClient: Pick<CodexAppServerClient, "threadTurnPages">,
     historyUpdates: (item: ThreadItem) => Promise<UpdateSessionEvent[]>,
+    forks: ForkCursors,
 ): Promise<CursorTurn> {
     const turnId = turnIdOfCursor(cursorId);
     if (turnId === null) {
         throw RequestError.invalidParams({cursorId}, `"${cursorId}" is not a session cursor. Use a cursorId from a cursor_update of the session`);
     }
+    await forks.assertIssued(threadId, cursorId);
     let previous: {id: string; status: string} | null = null;
     // "summary" holds the first user message of a turn, which is all that a cursor needs.
     for await (const page of codexClient.threadTurnPages({threadId, limit: 100, sortDirection: "asc", itemsView: "summary"})) {
@@ -277,10 +362,12 @@ export async function resolveForkTurn(
     threadId: string,
     codexClient: Pick<CodexAppServerClient, "threadTurnPages">,
     historyUpdates: (item: ThreadItem) => Promise<UpdateSessionEvent[]>,
+    forks: ForkCursors,
 ): Promise<string> {
     if (!cursorId.startsWith(AFTER_TURN)) {
-        return (await resolveCursorTurn(cursorId, threadId, codexClient, historyUpdates)).previousTurnId;
+        return (await resolveCursorTurn(cursorId, threadId, codexClient, historyUpdates, forks)).previousTurnId;
     }
+    await forks.assertIssued(threadId, cursorId);
     const turnId = cursorId.slice(AFTER_TURN.length);
     for await (const page of codexClient.threadTurnPages({threadId, limit: 100, sortDirection: "asc", itemsView: "notLoaded"})) {
         const turn = page.find(candidate => candidate.id === turnId);

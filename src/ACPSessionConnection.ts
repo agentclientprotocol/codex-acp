@@ -39,7 +39,13 @@ export class AcpV2Connection {
         const client = transportClient;
         this.replay = new AcpV2Replay(async params => {
             assertReplayOpen?.();
-            const send = (frame: unknown) => client.notify(acpV2.methods.client.session.update, frame as acpV2.UpdateSessionNotification);
+            const send = (frame: unknown) => {
+                const notification = frame as acpV2.UpdateSessionNotification;
+                const sent = client.notify(acpV2.methods.client.session.update, notification);
+                const {sessionId, update} = notification;
+                return this.sessionDelivery && acpV2.SessionUpdate.isCursorUpdate(update)
+                    ? this.sessionDelivery.recordCursor(sessionId, update, sent) : sent;
+            };
             await (capture ? capture(params, send) : send(params));
         });
         this.sendElicitationCompletion = params => client.notify(acpV2.methods.client.elicitation.complete, params as acpV2.CompleteElicitationNotification);
