@@ -1,22 +1,15 @@
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
-import {isRecord} from "./permissions/json";
 
-/** Validate the whole list before opening a session or applying any values. */
-export function validateInitialConfigOptions(entries: unknown, protocolVersion: 1 | 2 = 1): void {
-    if (entries == null) return;
-    if (!Array.isArray(entries)) {
-        throw RequestError.invalidParams(undefined, "configOptions must be a list");
-    }
+/** The SDK parses entries. Check supported types and unique IDs before opening a session. */
+export function validateInitialConfigOptions(entries?: {configId: string; type?: string}[] | null, protocolVersion: 1 | 2 = 1): void {
     const seen = new Set<string>();
-    for (const entry of entries) {
-        if (!isRecord(entry) || typeof entry["configId"] !== "string"
-            || (protocolVersion === 2 && entry["type"] !== "id" && entry["type"] !== "boolean")
-            || typeof entry["value"] !== (entry["type"] === "boolean" ? "boolean" : "string")) {
-            throw RequestError.invalidParams(undefined, "Invalid initial config option");
+    for (const {configId, type} of entries ?? []) {
+        if (protocolVersion === 2 && type !== "id" && type !== "boolean") {
+            throw RequestError.invalidParams(undefined, "Unsupported config option value");
         }
-        if (seen.has(entry["configId"])) {
-            throw RequestError.invalidParams(undefined, `Duplicate config option: ${entry["configId"]}`);
+        if (seen.has(configId)) {
+            throw RequestError.invalidParams(undefined, `Duplicate config option: ${configId}`);
         }
-        seen.add(entry["configId"]);
+        seen.add(configId);
     }
 }

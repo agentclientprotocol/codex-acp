@@ -296,7 +296,7 @@ function modelRerouted(threadId: string): ServerNotification {
 }
 
 function createTurn(status: Turn["status"]): Turn {
-    return {id: turnId, rootTurnId: null, items: [], itemsView: "full", status, error: null, startedAt: null, completedAt: null, durationMs: null};
+    return {id: turnId, clientTurnId: null, rootTurnId: null, items: [], itemsView: "full", status, error: null, startedAt: null, completedAt: null, durationMs: null};
 }
 
 function createThread(): Thread {
@@ -329,9 +329,9 @@ function createThread(): Thread {
         gitInfo: null,
         name: null,
         turns: [{...createTurn("completed"), items: [
-            {type: "agentMessage", id: "before-compaction", text: "Before compaction.", phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null},
+            {type: "agentMessage", id: "before-compaction", text: "Before compaction.", phase: null, moderation: null, memoryCitation: null, fileEnvironment: null, delivery: null, questions: null},
             {type: "contextCompaction", id: "history-compaction"},
-            {type: "agentMessage", id: "after-compaction", text: "After compaction.", phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null},
+            {type: "agentMessage", id: "after-compaction", text: "After compaction.", phase: null, moderation: null, memoryCitation: null, fileEnvironment: null, delivery: null, questions: null},
         ]}],
     };
 }

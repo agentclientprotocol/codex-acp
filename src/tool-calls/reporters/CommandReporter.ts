@@ -1,8 +1,8 @@
+import type {ToolKind} from "@agentclientprotocol/sdk/unstable";
 import type {
     AdditionalPermissionProfile,
     CommandAction,
     CommandExecutionRequestApprovalParams,
-    CommandExecutionStatus,
     ThreadItem,
 } from "../../app-server/v2";
 import {stripShellPrefix} from "../../CommandUtils";
@@ -121,7 +121,7 @@ export class CommandReporter {
 
     /**
      * The tool call of an approval request. It carries the title and the parameters.
-     * A started command keeps its title, kind, status and locations, so the request repeats none of them.
+     * A started command keeps its kind, status and locations. The request repeats its display title.
      * A network request and additional permissions add their own title, locations and text.
      */
     static permission(params: CommandPermissionParams, started: boolean, name?: string): PermissionToolFacts {
@@ -130,12 +130,14 @@ export class CommandReporter {
             ? `${network.protocol}://${network.host}`
             : undefined;
         const input = {
-            ...(params.command ? {command: stripShellPrefix(params.command)} : {}),
-            ...(params.cwd ? {cwd: params.cwd} : {}),
+            ...(params.command != null ? {command: params.command} : {}),
+            ...(params.cwd != null ? {cwd: params.cwd} : {}),
             ...(networkUrl ? {url: networkUrl} : {}),
             ...(params.additionalPermissions ? {additionalPermissions: params.additionalPermissions} : {}),
         };
         const actions = params.commandActions ?? [];
+        const permissionPaths = permissionProfilePaths(params.additionalPermissions);
+        const locations = [...new Set([...actionPaths(actions), ...permissionPaths])];
         const permissionContent = params.additionalPermissions
             ? permissionProfileContent(params.additionalPermissions)
             : [];
@@ -149,24 +151,16 @@ export class CommandReporter {
             ...(started ? {} : {kind: "execute" as const, status: "pending" as const}),
             title: network
                 ? `${network.protocol} network access to ${network.host}`
-                : started ? startedCommandTitle(params, actions) : permissionTitle(actions),
+                : started ? commandActionFacts(actions, params.command || "Run command").title : permissionTitle(actions),
             ...(Object.keys(input).length > 0 ? {input} : {}),
-            locations: [...new Set([
-                ...(started ? [] : actionPaths(actions)),
-                ...permissionProfilePaths(params.additionalPermissions),
-            ])],
+            locations: started ? permissionPaths : locations,
             ...(content.length > 0 ? {result: content} : {}),
             standard: {
                 kind: "execute",
                 status: "pending",
-                // Zed uses the title as the command label, including when merging an approval into a started call.
-                title: network
-                    ? `${network.protocol} network access to ${network.host}`
-                    : started ? startedCommandTitle(params, actions) : input.command ?? permissionTitle(actions),
-                locations: [...new Set([
-                    ...actionPaths(actions),
-                    ...permissionProfilePaths(params.additionalPermissions),
-                ])],
+                // Zed uses the standalone approval title as the command label.
+                ...(!network && !started && params.command ? {title: stripShellPrefix(params.command)} : {}),
+                locations,
             },
         };
     }
@@ -196,39 +190,31 @@ export function commandUsesTerminal(item: CommandItem): boolean {
     return action === undefined || action.type === "unknown";
 }
 
-
-function startFacts(item: CommandItem): ToolFacts {
-    const name = commandToolName(item.source);
-    const action = singleAction(item.commandActions);
+function startFacts({id, source, status, command, commandActions, cwd}: CommandItem): ToolFacts {
+    const name = commandToolName(source);
+    const action = commandActionFacts(commandActions, command);
     return {
-        ...commandActionFacts(item.id, item.status, item.cwd, action ?? {type: "unknown", command: item.command}),
+        toolCallId: id,
+        report: "start",
+        status: toToolStatus(status),
         ...(name === undefined ? {} : {name}),
+        ...action,
+        ...(action.kind === "execute" ? {input: {command, cwd}, terminal: {cwd}} : {}),
     };
 }
 
-/** The start report of a command with one parsed action. */
-function commandActionFacts(
-    id: string,
-    status: CommandExecutionStatus,
-    cwd: string,
-    action: CommandAction,
-): ToolFacts {
-    const common = {toolCallId: id, report: "start" as const, status: toToolStatus(status)};
+/** Parsed actions describe the command for display. The input always comes from Codex. */
+function commandActionFacts(actions: CommandAction[], command: string): {kind: ToolKind; title: string; locations?: string[]} {
+    const action = singleAction(actions) ?? {type: "unknown", command};
     switch (action.type) {
         case "read":
-            return {...common, kind: "read", title: `Read file '${action.path}'`, locations: [action.path]};
+            return {kind: "read", title: `Read file '${action.path}'`, locations: [action.path]};
         case "search":
-            return {...common, kind: "search", title: searchTitle(action.query, action.path)};
+            return {kind: "search", title: searchTitle(action.query, action.path)};
         case "listFiles":
-            return {...common, kind: "read", title: action.path ? `List files in '${action.path}'` : "List files"};
+            return {kind: "read", title: action.path ? `List files in '${action.path}'` : "List files"};
         case "unknown":
-            return {
-                ...common,
-                kind: "execute",
-                title: stripShellPrefix(action.command),
-                input: {command: action.command, cwd},
-                terminal: {cwd},
-            };
+            return {kind: "execute", title: stripShellPrefix(action.command)};
     }
 }
 
@@ -270,14 +256,6 @@ export function searchTitle(query: string | null, path: string | null): string {
     if (query) return `Search for '${query}'`;
     if (path) return `Search in '${path}'`;
     return "Search";
-}
-
-/** The title that the started tool call already shows. */
-function startedCommandTitle(params: CommandPermissionParams, actions: CommandAction[]): string {
-    const action = singleAction(actions) ?? (params.command ? {type: "unknown" as const, command: params.command} : undefined);
-    return action === undefined
-        ? "Run command"
-        : commandActionFacts(params.itemId, "inProgress", params.cwd ?? "", action).title ?? "Run command";
 }
 
 function permissionTitle(actions: CommandAction[]): string {

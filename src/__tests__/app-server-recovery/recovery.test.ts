@@ -1,10 +1,11 @@
+import {unlink} from "node:fs/promises";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {describe, expect, it, vi} from "vitest";
 import {ConnectionError, ConnectionErrors, ResponseError} from "vscode-jsonrpc/node";
 import {createRecoveryFixture, defaultAnswer, initialize, MODEL, type RecoveryFixture, requestsOf} from "./recovery-fixture";
 import {AppServerRecovery} from "../../app-server-recovery/AppServerRecovery";
 import type {CodexAcpClient} from "../../CodexAcpClient";
-import {stubGatewayModelListing} from "../acp-test-utils";
+import {createSymlinkedMacWorkspace, stubGatewayModelListing} from "../acp-test-utils";
 
 const resumed = (id: string) => ({
     thread: {id, turns: [], historyMode: "paginated", status: {type: "idle"}, preview: "", ephemeral: false, modelProvider: "openai",
@@ -86,7 +87,7 @@ describe("app-server recovery", () => {
         const preview = await fixture.agent.sessionOptions({cwd: "/work", sessionId});
 
         expect(preview.configOptions).toContainEqual(expect.objectContaining({id: "model", currentValue: "gpt-test"}));
-        expect(requestsOf(fixture.current(), "thread/read")).toEqual([{threadId: sessionId}]);
+        expect(requestsOf(fixture.current(), "thread/read")).toEqual([{threadId: sessionId, includeTurns: false}]);
         expect(requestsOf(fixture.current(), "thread/start")).toEqual([]);
         expect(requestsOf(fixture.current(), "thread/resume")).toEqual([]);
         expect(fixture.updates()).toHaveLength(before);
@@ -201,6 +202,69 @@ describe("app-server recovery", () => {
         await fixture.agent.trustHooks("/work", []);
         expect(fixture.servers).toHaveLength(3);
         expect(requestsOf(fixture.current(), "hooks/list")).toHaveLength(2);
+    });
+
+    it("starts the app-server again to list the known models, and fails with 1001 when it dies during model/list", async () => {
+        const fixture = createRecoveryFixture();
+        await initialize(fixture);
+
+        await fixture.kill();
+        await expect(fixture.agent.listKnownModels({candidateModels: ["openai/gpt-test"]})).resolves.toEqual({
+            knownModels: [{id: "gpt-test", name: "GPT Test"}],
+            knownCandidates: [{id: "openai/gpt-test", knownId: "gpt-test"}],
+        });
+        expect(fixture.servers).toHaveLength(2);
+
+        fixture.answers.set("model/list", (_params, server) => {
+            setImmediate(() => server.child.die(null, "SIGKILL"));
+            return undefined;
+        });
+        await expect(fixture.agent.listKnownModels({})).rejects.toMatchObject({code: 1001, message: expect.stringContaining("SIGKILL")});
+    });
+
+    it("lists the known models only after the provider update in flight", async () => {
+        const fixture = createRecoveryFixture();
+        const sessionId = await openSession(fixture);
+        fixture.answers.set("thread/resume", () => undefined);
+        const update = fixture.agent.setProvider({providerId: "openai", apiType: "openai", baseUrl: "https://gateway.example/v1"});
+        await vi.waitFor(() => expect(fixture.servers.length === 2 && fixture.current().rpc.hasPending("thread/resume")).toBe(true));
+
+        let listed = false;
+        const known = fixture.agent.listKnownModels({}).then(response => {
+            listed = true;
+            return response;
+        });
+        await new Promise(resolve => setTimeout(resolve, 10));
+        expect(listed).toBe(false);
+
+        fixture.current().rpc.resolve("thread/resume", resumed(sessionId));
+        await update;
+        await expect(known).resolves.toEqual({knownModels: [{id: "gpt-test", name: "GPT Test"}], knownCandidates: []});
+        expect(fixture.servers).toHaveLength(2);
+    });
+
+    it("lists the known models and the hooks after a provider update that failed to resume a session", async () => {
+        const fixture = createRecoveryFixture();
+        await openSession(fixture);
+        fixture.answers.set("hooks/list", () => ({data: [{cwd: "/work", hooks: [], warnings: [], errors: []}]}));
+        fixture.answers.set("thread/resume", () => undefined);
+        const update = fixture.agent.setProvider({providerId: "openai", apiType: "openai", baseUrl: "https://gateway.example/v1"});
+        const failed = expect(update).rejects.toThrow("Failed to resume");
+        await vi.waitFor(() => expect(fixture.servers.length === 2 && fixture.current().rpc.hasPending("thread/resume")).toBe(true));
+
+        const reads = Promise.all([
+            fixture.agent.listKnownModels({}),
+            fixture.agent.listHooks("/work"),
+            fixture.agent.trustHooks("/work", []),
+        ]);
+        fixture.current().rpc.reject("thread/resume", new Error("resume failed"));
+        await failed;
+        await expect(reads).resolves.toEqual([
+            {knownModels: [{id: "gpt-test", name: "GPT Test"}], knownCandidates: []},
+            {cwd: "/work", hooks: [], warnings: [], errors: []},
+            {trusted: true},
+        ]);
+        expect(fixture.servers).toHaveLength(2);
     });
 
     it("starts one app-server for concurrent requests", async () => {
@@ -414,11 +478,12 @@ describe("app-server recovery", () => {
         });
     });
 
-    it("keeps a collaboration mode chosen while the app-server was down", async () => {
+    it("keeps permission and collaboration modes chosen while the app-server was down", async () => {
         const fixture = createRecoveryFixture();
         const sessionId = await openSession(fixture);
         await fixture.kill();
 
+        await fixture.agent.setSessionConfigOption({sessionId, configId: "mode", value: "read-only"});
         await fixture.agent.setSessionConfigOption({sessionId, configId: "collaboration_mode", value: "plan"});
         expect(fixture.servers).toHaveLength(1);
         const {prompt} = await startTurn(fixture, sessionId);
@@ -429,6 +494,7 @@ describe("app-server recovery", () => {
             threadId: sessionId,
             collaborationMode: expect.objectContaining({mode: "plan"}),
         })]);
+        expect(requestsOf(fixture.current(), "turn/start")).toMatchObject([{sandboxPolicy: {type: "readOnly"}}]);
     });
 
     it("does not start an app-server during shutdown", async () => {
@@ -455,6 +521,20 @@ describe("app-server recovery", () => {
 
         await expect(list).rejects.toMatchObject({code: 1001});
         await vi.waitFor(() => expect(restarted.rpc.disposed).toBe(true));
+    });
+
+    it("does not recover a session from a changed macOS workspace link", async () => {
+        const {alias} = createSymlinkedMacWorkspace();
+        const fixture = createRecoveryFixture();
+        await initialize(fixture);
+        const {sessionId} = await fixture.agent.newSession({cwd: alias, mcpServers: []});
+        await fixture.kill();
+        await unlink(alias);
+
+        await expect(fixture.agent.prompt({sessionId, prompt: [{type: "text", text: "hi"}]})).rejects.toMatchObject({
+            code: 1001, message: expect.stringContaining("workspace symlink changed"),
+        });
+        expect(requestsOf(fixture.current(), "thread/resume")).toEqual([]);
     });
 
     it("resumes a session once for concurrent uses after a crash", async () => {

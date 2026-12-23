@@ -60,10 +60,12 @@
             "phase": "final_answer",
             "moderation": null,
             "memoryCitation": null,
+            "fileEnvironment": null,
             "delivery": null,
             "questions": null
           }
         ],
+        "clientTurnId": null,
         "rootTurnId": null,
         "itemsView": "full",
         "status": "completed",
@@ -94,10 +96,12 @@
             "phase": "final_answer",
             "moderation": null,
             "memoryCitation": null,
+            "fileEnvironment": null,
             "delivery": null,
             "questions": null
           }
         ],
+        "clientTurnId": null,
         "rootTurnId": null,
         "itemsView": "full",
         "status": "completed",
@@ -128,10 +132,12 @@
             "phase": "final_answer",
             "moderation": null,
             "memoryCitation": null,
+            "fileEnvironment": null,
             "delivery": null,
             "questions": null
           }
         ],
+        "clientTurnId": null,
         "rootTurnId": null,
         "itemsView": "full",
         "status": "completed",

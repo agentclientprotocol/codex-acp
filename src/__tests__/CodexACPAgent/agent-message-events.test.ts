@@ -39,6 +39,7 @@ describe("CodexEventHandler - agent message events", () => {
                         phase: "commentary",
                         moderation: null,
                         memoryCitation: null,
+                        fileEnvironment: null,
                         delivery: null,
                         questions: null,
                     },
@@ -66,6 +67,7 @@ describe("CodexEventHandler - agent message events", () => {
                         phase: "final_answer",
                         moderation: null,
                         memoryCitation: null,
+                        fileEnvironment: null,
                         delivery: null,
                         questions: null,
                     },
@@ -113,6 +115,7 @@ describe("CodexEventHandler - agent message events", () => {
                         phase: "final_answer",
                         moderation: null,
                         memoryCitation: null,
+                        fileEnvironment: null,
                         delivery: null,
                         questions: null,
                     },
@@ -127,6 +130,43 @@ describe("CodexEventHandler - agent message events", () => {
         );
     });
 
+    it("drops a streamed Codex App heartbeat block at the end of the answer", async () => {
+        const delta = (text: string): ServerNotification => ({
+            method: "item/agentMessage/delta",
+            params: {threadId: sessionId, turnId: "turn-1", itemId: "final-message", delta: text},
+        });
+        const notifications: ServerNotification[] = [
+            delta("Nothing new in :codex-file-citation{path=\"tickets.md\"}.\n\n<heart"),
+            delta("beat>\n<automation_id>daily-work-monitor</automation_id>\n<decision>NOT"),
+            delta("IFY</decision>\n<message>Today's monitor is complete.</message>\n</heartbeat>"),
+            {
+                method: "item/completed",
+                params: {
+                    threadId: sessionId,
+                    turnId: "turn-1",
+                    completedAtMs: 10,
+                    item: {
+                        type: "agentMessage",
+                        id: "final-message",
+                        text: "",
+                        phase: "final_answer",
+                        moderation: null,
+                        memoryCitation: null,
+                        fileEnvironment: null,
+                        delivery: null,
+                        questions: null,
+                    },
+                },
+            },
+        ];
+
+        await setupPromptAndSendNotifications(mockFixture, sessionId, sessionState, notifications);
+
+        await expect(mockFixture.getAcpConnectionDump([])).toMatchFileSnapshot(
+            "data/agent-message-heartbeat.json"
+        );
+    });
+
     it("sends an agent message that arrives whole, without deltas", async () => {
         const item = {
             type: "agentMessage" as const,
@@ -135,6 +175,7 @@ describe("CodexEventHandler - agent message events", () => {
             phase: "final_answer" as const,
             moderation: null,
             memoryCitation: null,
+            fileEnvironment: null,
             delivery: "async" as const,
             questions: [{title: "Which environment? See :codex-file-citation{path=\"docs/envs.md\"}", options: ["Staging", "Production"]}],
         };

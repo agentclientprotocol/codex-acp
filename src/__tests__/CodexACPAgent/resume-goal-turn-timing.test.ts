@@ -158,6 +158,7 @@ describe('baseline tracker installed before thread/resume, so an auto-started go
         closeClient = () => client.connection.close();
         const replayedTurn: Thread["turns"][number] = {
             id: "replayed-turn",
+            clientTurnId: null,
             rootTurnId: null,
             itemsView: "full",
             status: "completed",
@@ -179,6 +180,7 @@ describe('baseline tracker installed before thread/resume, so an auto-started go
                     phase: null,
                     moderation: null,
                     memoryCitation: null,
+                    fileEnvironment: null,
                     delivery: null,
                     questions: null,
                 },

@@ -21,7 +21,10 @@
       "systemPrompt": {},
       "fork": {},
       "options": {},
-      "title": {}
+      "title": {},
+      "_meta": {
+        "ephemeral": {}
+      }
     },
     "auth": {
       "status": {},
@@ -29,7 +32,8 @@
         "authStatus": {}
       }
     },
-    "providers": {}
+    "providers": {},
+    "quota": {}
   },
   "authMethods": [
     {
@@ -92,7 +96,9 @@
           "sessionFailure",
           "agentFileChangeReport",
           "customInstructions",
-          "recommendedValue"
+          "recommendedValue",
+          "modelList",
+          "knownModels"
         ]
       }
     }

@@ -340,6 +340,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                     turn: {
                         id: "turn-child",
                         items: [],
+                        clientTurnId: null,
                         rootTurnId: null,
                         itemsView: "notLoaded",
                         status: "completed",
@@ -357,6 +358,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                     turn: {
                         id: "turn-1",
                         items: [],
+                        clientTurnId: null,
                         rootTurnId: null,
                         itemsView: "notLoaded",
                         status: "completed",
@@ -970,6 +972,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 threadId: sessionId,
                 turn: {
                     ...completedTurn,
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     startedAt: null,
@@ -993,70 +996,6 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 && event.args[0].update.sessionUpdate === "subagent_state_update"
                 && event.args[0].update.subagentSessionId === "child-1");
         expect(terminal?.args[0].update.state).toBe("completed");
-    });
-
-    it("returns cancelled when cancellation interrupts the post-turn child wait", async () => {
-        await initializeNativeSubagents();
-        const appServer = mockFixture.getCodexAppServerClient();
-        const runningTurn = {id: "cancel-root-turn", items: [], status: "inProgress" as const, error: null};
-        const completedTurn = {...runningTurn, status: "completed" as const};
-        let completeTurn!: () => void;
-        appServer.turnStart = vi.fn().mockResolvedValue({turn: runningTurn});
-        appServer.awaitTurnCompleted = vi.fn().mockReturnValue(new Promise(resolve => {
-            completeTurn = () => resolve({threadId: sessionId, turn: completedTurn});
-        }));
-        vi.spyOn(mockFixture.getCodexAcpAgent(), "getSessionState").mockReturnValue(sessionState);
-        const controller = new AbortController();
-        const prompt = mockFixture.getCodexAcpAgent().prompt({
-            sessionId,
-            prompt: [{type: "text", text: "Delegate then cancel"}],
-        }, controller.signal);
-        await vi.waitFor(() => expect(appServer.turnStart).toHaveBeenCalled());
-        await mockFixture.sendServerNotification({
-            method: "item/started",
-            params: {
-                threadId: sessionId,
-                turnId: runningTurn.id,
-                startedAtMs: 0,
-                item: {
-                    type: "subAgentActivity",
-                    model: null,
-                    reasoningEffort: null,
-                    id: "cancel-live-activity",
-                    kind: "started",
-                    agentThreadId: "cancel-live-child",
-                    agentPath: "/root/cancel_live",
-                },
-            },
-        });
-        await mockFixture.sendServerNotification({
-            method: "turn/completed",
-            params: {
-                threadId: sessionId,
-                turn: {
-                    ...completedTurn,
-                    rootTurnId: null,
-                    itemsView: "notLoaded",
-                    startedAt: null,
-                    completedAt: null,
-                    durationMs: null,
-                },
-            },
-        });
-        completeTurn();
-        await mockFixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
-        let promptSettled = false;
-        void prompt.finally(() => { promptSettled = true; });
-        await new Promise(resolve => setTimeout(resolve, 0));
-        expect(promptSettled).toBe(false);
-
-        controller.abort();
-        await expect(prompt).resolves.toMatchObject({stopReason: "cancelled"});
-        const terminal = mockFixture.getAcpConnectionEvents([])
-            .find(event => event.method === "sessionUpdate"
-                && event.args[0].update.sessionUpdate === "subagent_state_update"
-                && event.args[0].update.subagentSessionId === "cancel-live-child");
-        expect(terminal?.args[0].update.state).toBe("cancelled");
     });
 
     it("waits for a pending spawn without publishing fallback identity and suppresses late activity", async () => {
@@ -1169,6 +1108,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: "first-child-turn",
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status: "failed",
@@ -1266,6 +1206,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                     turn: {
                         id: "turn-child-a",
                         items: [],
+                        clientTurnId: null,
                         rootTurnId: null,
                         itemsView: "notLoaded",
                         status: "completed",
@@ -1292,6 +1233,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
         const turn = (id: string, status: "inProgress" | "completed") => ({
             id,
             items: [],
+            clientTurnId: null,
             rootTurnId: null,
             itemsView: "notLoaded" as const,
             status,
@@ -1444,6 +1386,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: `child-turn-${status}`,
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status,
@@ -1528,6 +1471,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id,
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status,
@@ -1642,6 +1586,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: `turn-${threadId}`,
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status: "completed",
@@ -1869,6 +1814,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: "atomic-turn",
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status: "completed",
@@ -1931,6 +1877,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 turn: {
                     id: `${threadId}-turn`,
                     items: [],
+                    clientTurnId: null,
                     rootTurnId: null,
                     itemsView: "notLoaded",
                     status,

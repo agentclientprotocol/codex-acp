@@ -583,6 +583,7 @@ function createTurn(status: Turn["status"]): Turn {
     return {
         id: turnId,
         items: [],
+        clientTurnId: null,
         rootTurnId: null,
         itemsView: "full",
         status,
@@ -594,7 +595,7 @@ function createTurn(status: Turn["status"]): Turn {
 }
 
 function agentMessage(id: string, text: string): ThreadItem {
-    return {type: "agentMessage", id, text, phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null};
+    return {type: "agentMessage", id, text, phase: null, moderation: null, memoryCitation: null, fileEnvironment: null, delivery: null, questions: null};
 }
 
 function createThread(items: ThreadItem[]): Thread {

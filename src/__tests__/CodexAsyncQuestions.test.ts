@@ -70,12 +70,11 @@ describe("async question disposal", () => {
         const capabilities = {elicitation: {form: {}}, session: {notices: {}}};
         const client = new AsyncQuestionClient("thread-1", connection, capabilities, steering);
         const questions = new AsyncQuestionElicitations("thread-1", capabilities, client);
-        questions.handleNotification({method: "item/completed", params: {
-            threadId: "thread-1", turnId: "turn-1", completedAtMs: 0,
-            item: {type: "agentMessage", id: "question", text: "Which environment?", phase: "final_answer",
-                moderation: null, memoryCitation: null, delivery: "async",
-                questions: [{title: "Which environment?", options: ["Staging", "Production"]}]},
-        }});
+        questions.ask({
+            type: "agentMessage", id: "question", text: "Which environment?", phase: "final_answer",
+            moderation: null, memoryCitation: null, fileEnvironment: null, delivery: "async",
+            questions: [{title: "Which environment?", options: ["Staging", "Production"]}],
+        });
         questions.dispose();
         answer(response);
         await pending;

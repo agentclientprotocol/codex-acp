@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { CodexAcpServer } from '../../CodexAcpServer';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import { createMockConnections } from './test-utils';
+import {deferred} from '../acp-test-utils';
 import {getCodexAuthMethods} from "../../CodexAuthMethod";
 import {CodexAcpClient} from "../../CodexAcpClient";
 import {CodexAppServerClient} from "../../CodexAppServerClient";
@@ -25,6 +26,18 @@ describe('CodexACPAgent - initialize', () => {
         vi.clearAllMocks();
     });
 
+    it('shares an in-flight Codex handshake and retries it after a failure', async () => {
+        const first = deferred<never>();
+        mockCodexConnection.sendRequest.mockReturnValueOnce(first.promise);
+        const params = {protocolVersion: acp.PROTOCOL_VERSION};
+        const attempts = Promise.allSettled([agent.initialize(params), agent.initialize(params)]);
+        await vi.waitFor(() => expect(mockCodexConnection.sendRequest).toHaveBeenCalledTimes(1));
+        first.reject(new Error("Codex unavailable"));
+        expect((await attempts).map(result => result.status)).toEqual(["rejected", "rejected"]);
+        await expect(agent.initialize(params)).resolves.toHaveProperty("protocolVersion", 1);
+        expect(mockCodexConnection.sendRequest.mock.calls.filter(([method]: [string]) => method === "initialize")).toHaveLength(2);
+    });
+
     it('should return protocol version and agent capabilities', async () => {
         const params: acp.InitializeRequest = {
             protocolVersion: acp.PROTOCOL_VERSION
@@ -43,6 +56,7 @@ describe('CodexACPAgent - initialize', () => {
                     status: {},
                 },
                 providers: {},
+                quota: {},
                 loadSession: true,
                 promptCapabilities: {
                     embeddedContext: true,
@@ -58,6 +72,7 @@ describe('CodexACPAgent - initialize', () => {
                     title: {},
                     additionalDirectories: {},
                     systemPrompt: {},
+                    _meta: {ephemeral: {}},
                 },
                 mcpCapabilities: {
                     acp: false,
@@ -80,12 +95,14 @@ describe('CodexACPAgent - initialize', () => {
         });
     });
 
-    it.each([1, 2] as const)("omits the options capability for JetBrains 2026.1 on v%s", async version => {
+    it.each([1, 2] as const)("disables session/options for JetBrains 2026.1 on v%s", async version => {
         const info = {name: "JetBrains.WebStorm", version: "2026.1.1"};
         const session = version === 1
             ? (await agent.initialize({protocolVersion: 1, clientInfo: info})).agentCapabilities?.sessionCapabilities
             : (await agent.initializeV2({protocolVersion: 2, info})).capabilities?.session;
         expect(session).not.toHaveProperty("options");
+        const preview = version === 1 ? agent.sessionOptions({cwd: "/repo"}) : agent.sessionOptionsV2({cwd: "/repo"});
+        await expect(preview).rejects.toMatchObject({code: -32601});
     });
 
     it('should advertise the AIR extension only to AIR', async () => {
@@ -108,7 +125,7 @@ describe('CodexACPAgent - initialize', () => {
                         controlMethod: "_session/goal",
                         actions: ["set", "pause", "resume", "clear"],
                     },
-                    capabilities: ["sessionFailure", "diffPatch", "agentFileChangeReport", "customInstructions", "nativeSubagentSessions", "asyncTasks", "recommendedValue", "rawInputRendering", "planContentDelta", "codexHooks"],
+                    capabilities: ["sessionFailure", "diffPatch", "agentFileChangeReport", "customInstructions", "nativeSubagentSessions", "asyncTasks", "recommendedValue", "rawInputRendering", "planContentDelta", "codexHooks", "modelList", "knownModels"],
                 },
             },
         });
