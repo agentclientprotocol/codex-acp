@@ -1,6 +1,6 @@
 # Session options
 
-Use `session/options` to populate a settings picker before opening a session. Check the capability in the initialize response before calling the method or sending initial values. The adapter omits the capability for JetBrains 2026.1 clients, which have session config options disabled.
+Use `session/options` to populate a settings picker before opening a session. Check the capability in the initialize response before calling the method or sending initial values. For JetBrains 2026.1 clients, the adapter disables session config options, omits the capability and returns `-32601` (Method not found) for `session/options`.
 
 | | ACP v1 | ACP v2 |
 | --- | --- | --- |

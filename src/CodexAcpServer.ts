@@ -2936,6 +2936,7 @@ export class CodexAcpServer {
     }
 
     async sessionOptions(params: acp.SessionOptionsRequest): Promise<acp.SessionOptionsResponse> {
+        if (!this.isSessionConfigEnabled()) throw RequestError.methodNotFound(acp.methods.agent.session.options);
         if (this.providerUpdate !== null) await this.waitForProviderUpdate();
         const appServer = this.ensureAppServer();
         if (appServer) await appServer;
