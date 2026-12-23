@@ -8,6 +8,8 @@ Use `session/options` to populate a settings picker before opening a session. Ch
 | Preview result | `configOptions`, `modes` | `configOptions`, advisory `availableCommands` |
 | Setup methods accepting initial values | `session/new`, `session/load`, `session/resume`, `session/fork` | `session/new`, `session/resume`, `session/fork` |
 
+The setup options and `session/options` are part of the stable schema in both versions. `session/fork` remains experimental.
+
 ## Preview a session
 
 ```json

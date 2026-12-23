@@ -11,6 +11,7 @@ import {subagentProtocol} from "../../subagents/AcpSubagents";
 import {AIR_NATIVE_SUBAGENT_SESSIONS_KEY, withAirMeta} from "../../AirExtension";
 import {GOAL_CONTROL_METHOD, SESSION_READ_METHOD, SESSION_STEERING_METHOD, LEGACY_SET_SESSION_MODEL_METHOD} from "../../AcpExtensions";
 import {SESSION_RENAME_METHOD, SESSION_ARCHIVE_METHOD, SESSION_UNARCHIVE_METHOD} from "../../SessionIndex";
+import {SESSION_REWIND_METHOD} from "../../SessionRewind";
 import {ASYNC_TASK_STOP_METHOD} from "../../async-tasks/AsyncTaskExtension";
 
 const worker = "worker";
@@ -248,6 +249,7 @@ describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
             ["session/close", {}], ["session/delete", {}], ["session/fork", {cwd, mcpServers: []}],
             ["session/set_config_option", {configId: "model", value: "gpt-5", ...(version === 2 ? {type: "id"} : {})}],
             ["session/resume", {cwd, mcpServers: []}],
+            [version === 1 ? SESSION_REWIND_METHOD : "session/rewind", {cursorId: "before:turn-2"}],
             [SESSION_RENAME_METHOD, {title: "No"}], [SESSION_ARCHIVE_METHOD, {}], [SESSION_UNARCHIVE_METHOD, {}],
             [SESSION_STEERING_METHOD, {prompt: [{type: "text", text: "No"}]}],
             [SESSION_READ_METHOD, {cwd}],

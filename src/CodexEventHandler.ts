@@ -29,13 +29,12 @@ import type {
     ReasoningTextDeltaNotification,
     ThreadGoalClearedNotification,
     ThreadGoalUpdatedNotification,
-    ThreadTokenUsageUpdatedNotification,
     Turn,
     TurnDiffUpdatedNotification,
     TurnPlanUpdatedNotification,
     WarningNotification
 } from "./app-server/v2";
-import {toTokenCount} from "./TokenCount";
+import {ThreadTokenUsage, toAcpUsage, toTokenCount, ZERO_TOKEN_COUNT} from "./TokenCount";
 import { stripShellPrefix } from "./CommandUtils";
 import {AcpToolCallRenderer} from "./tool-calls/AcpToolCallRenderer";
 import {commandUsesTerminal} from "./tool-calls/reporters/CommandReporter";
@@ -461,11 +460,6 @@ export class CodexEventHandler {
         if (this.subagents instanceof StandardSubagentEventRouter && this.subagents.isRetired()
             && typeof threadId === "string" && threadId !== this.sessionState.sessionId) return;
         this.recordV2TurnError(notification);
-        if (notification.method === "item/started"
-            && notification.params.threadId === this.sessionState.sessionId
-            && isModelOutputItem(notification.params.item)) {
-            this.sessionState.promptTokenUsage?.observeModelOutput();
-        }
         // Before subagent routing, which drops updates of ended children and of spawns that never materialized.
         if (notification.method === "turn/diff/updated" && notification.params.threadId !== this.sessionState.sessionId) {
             this.recordChildTurnDiff(notification.params);
@@ -473,6 +467,9 @@ export class CodexEventHandler {
         if (this.subagents instanceof StandardSubagentEventRouter && !await this.subagents.prepareNotification(notification)) {
             for (const event of this.subagents.takeBufferedNotifications()) await this.handleNotification(event);
             return;
+        }
+        if (notification.method === "item/started" && !NON_MODEL_OUTPUT_ITEM_TYPES.has(notification.params.item.type)) {
+            this.threadTokenUsage(notification.params.threadId)?.observeModelOutput();
         }
         await this.flushPendingErrors();
         await this.finishCompactionsForNotification(notification);
@@ -687,7 +684,7 @@ export class CodexEventHandler {
                 this.sessionState.toolCallReports.releaseOpen(this.subagents.notificationSessionId(notification));
                 return null;
             case "thread/tokenUsage/updated":
-                return this.createUsageUpdate(notification.params);
+                return this.createUsageUpdate(notification);
             case "thread/name/updated": {
                 const title = normalizeSessionTitle(notification.params.threadName);
                 this.sessionState.titleGen?.observeRename();
@@ -1399,21 +1396,40 @@ export class CodexEventHandler {
         return {[kind]: {httpStatusCode: this.getHttpStatusCode(info)}};
     }
 
-    private handleTokenUsageUpdated(params: ThreadTokenUsageUpdatedNotification): void {
-        this.sessionState.lastTokenUsage = toTokenCount(params.tokenUsage.last);
-        this.sessionState.totalTokenUsage = toTokenCount(params.tokenUsage.total);
-        this.sessionState.promptTokenUsage?.observe(this.sessionState.totalTokenUsage, this.sessionState.lastTokenUsage);
-        this.sessionState.modelContextWindow = params.tokenUsage.modelContextWindow;
+    private threadTokenUsage(threadId: string): ThreadTokenUsage | null {
+        const state = this.sessionState;
+        const root = threadId === state.sessionId;
+        if (!root && !this.subagents.isNativeSubagentThread(threadId)) return null;
+        let tracker = state.tokenUsageByThread.get(threadId);
+        if (!tracker) {
+            // Only a new root thread is known to have started at zero.
+            tracker = new ThreadTokenUsage(root && !state.threadHasHistory ? ZERO_TOKEN_COUNT : null);
+            state.tokenUsageByThread.set(threadId, tracker);
+        }
+        return tracker;
     }
 
-    private createUsageUpdate(params: ThreadTokenUsageUpdatedNotification): UpdateSessionEvent | null {
-        if (params.threadId === this.sessionState.sessionId) {
-            this.handleTokenUsageUpdated(params);
-        } else if (!this.subagents.isNativeSubagentThread(params.threadId)) {
-            return null;
+    private async createUsageUpdate(
+        notification: Extract<ServerNotification, {method: "thread/tokenUsage/updated"}>,
+    ): Promise<UpdateSessionEvent | null> {
+        const {threadId, tokenUsage} = notification.params;
+        const tracker = this.threadTokenUsage(threadId);
+        if (!tracker) return null;
+        const state = this.sessionState;
+        const {last, modelContextWindow} = tokenUsage;
+        const total = toTokenCount(tokenUsage.total);
+        const count = toTokenCount(last);
+        const root = threadId === state.sessionId;
+        if (root) {
+            state.lastTokenUsage = count;
+            state.totalTokenUsage = total;
+            state.modelContextWindow = modelContextWindow;
         }
-        // A child's update is routed to its own session and leaves the parent's counts alone.
-        const {last, modelContextWindow} = params.tokenUsage;
+        const newCall = tracker.observe(total, count, root ? state.promptTokenUsage : null);
+        const usage = newCall && state.clientCapabilities.tokenUsage ? toAcpUsage(last) : null;
+        if (usage) {
+            await this.publishUpdate({sessionUpdate: "token_usage", usage}, this.subagents.notificationSessionId(notification));
+        }
         // TODO: Once ACP v2 is stable, send its usage fields independently. Current clients expect both counts.
         if (last.totalTokens == null || modelContextWindow == null || modelContextWindow <= 0) return null;
         return {
@@ -1443,10 +1459,6 @@ const NON_MODEL_OUTPUT_ITEM_TYPES: ReadonlySet<ThreadItem["type"]> = new Set([
     "subAgentActivity",
     "contextCompaction",
 ]);
-
-function isModelOutputItem(item: ThreadItem): boolean {
-    return !NON_MODEL_OUTPUT_ITEM_TYPES.has(item.type);
-}
 
 function toolCallTitle(update: UpdateSessionEvent | null | undefined): string | undefined {
     if (update?.sessionUpdate !== "tool_call") return undefined;

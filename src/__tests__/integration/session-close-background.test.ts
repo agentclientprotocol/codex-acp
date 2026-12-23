@@ -91,7 +91,7 @@ describeIntegration("integration: session cancellation and close", () => {
         }
     });
 
-    it("lists, resumes, and individually stops real ACP v2 background terminals", async () => {
+    it.each(["close", "rewind"])("lists and resumes ACP v2 background terminals, then stops work on session/%s", async ending => {
         const mock = await startMockResponsesServer();
         const temp = path.join(process.cwd(), "tmp");
         fs.mkdirSync(temp, {recursive: true});
@@ -118,7 +118,7 @@ describeIntegration("integration: session cancellation and close", () => {
             const methods = v2.methods.agent;
             await agent.request(methods.initialize, {
                 protocolVersion: 2, info: {name: "background-fixture", version: "1"},
-                capabilities: {auth: {_meta: {gateway: true}}},
+                capabilities: {auth: {_meta: {gateway: true}}, session: {rewind: {}}},
             });
             await agent.request(methods.auth.login, {methodId: "gateway", _meta: {gateway: {baseUrl: mock.baseUrl, headers: {}}}});
             const {sessionId} = await agent.request(methods.session.new, {cwd});
@@ -178,6 +178,33 @@ describeIntegration("integration: session cancellation and close", () => {
             });
             expect(updates.slice(foregroundStart).some(({update}) => v2.SessionUpdate.isStateUpdate(update)
                 && update.state === "idle")).toBe(false);
+            await expect(agent.request(methods.terminal.cancel, {sessionId, terminalId: first!.terminalId}))
+                .rejects.toMatchObject({code: -32602});
+
+            if (ending === "rewind") {
+                // Cut before the second background process, while the foreground command is still running.
+                const cursor = updates.map(({update}) => update).filter(v2.SessionUpdate.isCursorUpdate)
+                    .find(update => update.capabilities?.rewind != null)!;
+                const before = updates.length;
+                await agent.request(methods.session.rewind, {sessionId, cursorId: cursor.cursorId});
+                const cut = updates.slice(before).map(({update}) => update);
+                expect(cut.at(-1)).toEqual({sessionUpdate: "session_rewound", cursorId: cursor.cursorId});
+                expect(cut).toContainEqual(expect.objectContaining({state: "idle", stopReason: "cancelled"}));
+                expect(cut).toContainEqual(expect.objectContaining({
+                    sessionUpdate: "terminal_update", terminalId: second!.terminalId, exitStatus: expect.anything(),
+                }));
+                await vi.waitFor(() => expect(pids.some(pid => processStatus(pid).running)).toBe(false));
+
+                mock.enqueue(textResponse("After rewind"));
+                await agent.request(methods.session.prompt, {sessionId, prompt: [{type: "text", text: "Continue"}]});
+                await vi.waitFor(() => expect(latestState()).toMatchObject({state: "idle", stopReason: "end_turn"}));
+                const history = JSON.stringify(mock.promptRequests.at(-1));
+                expect(history).toContain("Start the first test process");
+                expect(history).not.toContain("Start the second test process");
+                expect(history).not.toContain("Keep working in the foreground");
+                expectNoUnscriptedModelRequests(mock);
+                return;
+            }
 
             await agent.notify(methods.session.cancel, {sessionId});
             await vi.waitFor(() => expect(updates.slice(foregroundStart).some(({update}) => v2.SessionUpdate.isStateUpdate(update)
