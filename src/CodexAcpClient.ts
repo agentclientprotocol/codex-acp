@@ -128,6 +128,8 @@ type SessionRestoreOptions = {
     instructions?: SessionInstructions | undefined;
     live?: LiveSessionOptions | undefined;
     reload?: SessionReloadReason | undefined;
+    /** Called if a reload unsubscribes the thread and both attempts to resume it fail. */
+    onSubscriptionLost?: () => void;
 };
 
 /**
@@ -809,7 +811,7 @@ export class CodexAcpClient {
             ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
         };
         const response = reload && thread && thread.status.type !== "notLoaded"
-            ? await this.reloadThread(params, reload, thread)
+            ? await this.reloadThread(params, reload, thread, options?.onSubscriptionLost)
             : await this.resumeThread(params);
         onSubscribed?.(response.thread.status);
         const settings = response.rollout?.settings ?? this.liveThreadOptions(response.thread.id, options?.live) ?? {
@@ -1158,6 +1160,7 @@ export class CodexAcpClient {
         params: ExperimentalThreadResumeParams,
         setting: SessionReloadReason,
         thread: Thread,
+        onSubscriptionLost?: () => void,
     ): Promise<ResumedThread> {
         const {threadId} = params;
         if (thread.status.type !== "idle" || thread.path === null) {
@@ -1189,6 +1192,7 @@ export class CodexAcpClient {
             await this.codexClient.threadUnsubscribe({threadId});
             const response = await this.resumeThread(params).catch(async error => {
                 await this.resumeThread({threadId, excludeTurns: true}).catch(restoreError => {
+                    onSubscriptionLost?.();
                     logger.error(`Failed to restore session ${threadId} after a failed reload`, restoreError);
                 });
                 throw error;

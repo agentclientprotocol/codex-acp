@@ -138,6 +138,12 @@ export class CodexCommands {
         return commands;
     }
 
+    /** Send any changed commands that the client would have received in a successful resume response. */
+    async publishAfterFailedResume(previous: SessionState, current: SessionState): Promise<void> {
+        const snapshot = this.snapshots.get(current);
+        if (snapshot) await this.sendCommands(current, snapshot.commands, this.published.get(previous));
+    }
+
     private async loadCommands(sessionState: SessionState): Promise<{revision: number; commands: AvailableCommand[]}> {
         const revision = (this.publishRevisions.get(sessionState) ?? 0) + 1;
         this.publishRevisions.set(sessionState, revision);
@@ -171,22 +177,21 @@ export class CodexCommands {
             if (availableCommands.length === 0 || !shouldPublish()) {
                 return;
             }
-            const key = JSON.stringify(availableCommands);
-            if (onlyChanges && this.published.get(sessionState) === key) {
-                return;
-            }
-            this.published.set(sessionState, key);
-
-            const session = new ACPSessionConnection(this.connection, sessionState.sessionId);
-            await session.update({
-                sessionUpdate: "available_commands_update",
-                availableCommands
-            });
+            await this.sendCommands(sessionState, availableCommands, onlyChanges ? this.published.get(sessionState) : undefined);
         } catch (err) {
             if (shouldPublish()) {
                 logger.error(`Failed to publish available commands for session ${sessionState.sessionId}`, err);
             }
         }
+    }
+
+    private async sendCommands(state: SessionState, availableCommands: AvailableCommand[], previous?: string): Promise<void> {
+        const key = JSON.stringify(availableCommands);
+        this.published.set(state, key);
+        if (previous === key) return;
+        await new ACPSessionConnection(this.connection, state.sessionId).update({
+            sessionUpdate: "available_commands_update", availableCommands,
+        });
     }
 
     private buildAvailableCommands(skillsEntries: SkillsListEntry[], airClient: boolean): AvailableCommand[] {
