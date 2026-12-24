@@ -1080,7 +1080,7 @@ export class CodexEventHandler {
                     .hasBackgroundItem({type: "terminal", terminalId: event.item.id})) {
                     commands.observeTerminal(event.item.id);
                 }
-                return this.renderer.render(commands.completed(event.item, true));
+                return this.renderer.render(commands.completed(event.item));
             }
             case "imageView":
                 if (this.streamsFor(event.threadId).emittedImageViewItems.delete(event.item.id)) {

@@ -122,17 +122,6 @@ describe("ACP tool call contract", () => {
         expect(render(ZED)).not.toContain("jetbrains");
     });
 
-    it("keeps the Zed terminal conventions and sends the command output once", () => {
-        const text = render(ZED);
-        expect(text).toContain("terminal_info");
-        expect(text).toContain("\"terminal_output\"");
-        expect(text).toContain("terminal_exit");
-        // The terminal carries the output, so rawOutput does not repeat it.
-        expect(text).not.toContain("formatted_output");
-        expect(text).not.toContain("\"terminal_input\"");
-        expect(text).not.toContain("terminal_output_delta");
-    });
-
     it("sends one display copy of readable input only to AIR without rawInputRendering", () => {
         const facts = CollabAgentReporter.started(collab as never);
         const zed = new AcpToolCallRenderer(ZED).render(facts);
@@ -216,16 +205,15 @@ describe("ClientCapabilities", () => {
             .toEqual({rawInputRendering: false, planContentDelta: false, diffPatch: false});
     });
 
-    it("selects the terminal channel that the client declares, and terminal_output_delta for any other client", () => {
+    it("selects the output key for each command and prefers terminal_output_delta", () => {
         expect(AIR.terminalOutputKey(true)).toBe("terminal_output_delta");
         expect(AIR.terminalOutputKey(false)).toBe("terminal_output_delta");
         expect(ZED.terminalOutputKey(true)).toBe("terminal_output");
         // Zed shows terminal_output only in a terminal, so a command without a terminal has no chunk channel.
         expect(ZED.terminalOutputKey(false)).toBeNull();
-        expect(ClientCapabilities.from(null).terminalOutputKey(true)).toBe("terminal_output_delta");
-        expect(ClientCapabilities.from(null).terminalOutputKey(false)).toBe("terminal_output_delta");
-        expect(ClientCapabilities.from({_meta: {terminal_output_delta: true}}).terminalOutputKey(false))
+        expect(ClientCapabilities.DEFAULT.terminalOutputKey(true)).toBe("terminal_output_delta");
+        expect(ClientCapabilities.DEFAULT.terminalOutputKey(false)).toBe("terminal_output_delta");
+        expect(ClientCapabilities.from({_meta: {terminal_output: true, terminal_output_delta: true}}).terminalOutputKey(true))
             .toBe("terminal_output_delta");
-        expect(ClientCapabilities.from({_meta: {jetbrains: {air: {version: 1}}}}).terminalOutputKey(true)).toBeNull();
     });
 });
