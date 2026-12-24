@@ -31,6 +31,7 @@ import {
     type ApprovalHandler,
     CodexAppServerClient,
     type ElicitationHandler,
+    extractTurnRouting,
 } from "./CodexAppServerClient";
 import {
     isAccountReadAccountChangedError,
@@ -6146,52 +6147,42 @@ export class CodexAcpServer {
                 await this.publishTitleForUserMessage(sessionState, params.prompt);
             };
             let notificationFailed = false;
-            const trackNotificationFailure = (handle: (event: ServerNotification) => Promise<void>) =>
-                async (event: ServerNotification) => {
-                    const duringTurn = promptNotificationsActive;
-                    try {
-                        await handle(event);
-                    } catch (error) {
-                        // Let the queue log the error and drain before reporting an incomplete turn.
-                        if (duringTurn) notificationFailed = true;
-                        throw error;
-                    }
-                };
             await promptClient.subscribeToSessionEvents(params.sessionId,
-                trackNotificationFailure(async (event) => {
-                    // Tracks turns this prompt doesn't own too (a `/goal` continuation after this
-                    // prompt's own turn already went idle): the same subscription keeps receiving
-                    // notifications for as long as no later prompt replaces it.
-                    await this.trackCodexForegroundWork(sessionState, event);
-                    await this.trackSteerLanding(sessionState, event);
-                    this.handleSkillsChanged(sessionState, event);
-                    if (isInsertedUserMessage(event, params.sessionId, insertion?.clientUserMessageId ?? null)) {
-                        await resolvePendingInsertion();
-                        if (event.method === "item/completed" && activePrompt.inputKind.kind === "prompt"
-                            && this.activePrompts.get(params.sessionId) === activePrompt) {
-                            void publishRecordedPromptTitle(event.params.turnId).catch(error => logger.error("Failed to publish session title", error));
-                        }
-                    }
-                    await observeInteraction(event);
-                    if (!promptNotificationsActive) {
-                        await promptEventHandler.handleSessionScopedNotification(event);
-                        this.handleAsyncQuestion(sessionState, event);
-                        await this.trackCodexTurnCompletion(sessionState, event, promptEventHandler);
-                        return;
-                    }
-                    const completesActiveTurn = event.method === "turn/completed"
-                        && event.params.threadId === sessionState.sessionId
-                        && event.params.turn.id === sessionState.currentTurnId;
-                    await promptEventHandler.handleNotification(event);
-                    // After the question text is shown.
-                    this.handleAsyncQuestion(sessionState, event);
-                    if (completesActiveTurn) {
-                        // The prompt may remain open for plan approval after its turn has ended. Switch at
-                        // the causal boundary so a queued late error cannot enter the completed turn's buffer.
+                async (event) => {
+                    const duringTurn = promptNotificationsActive;
+                    // The handler clears the turn ID. Later events belong to the session, even during plan approval.
+                    if (event.method === "turn/completed" && event.params.threadId === sessionState.sessionId
+                        && event.params.turn.id === sessionState.currentTurnId) {
                         promptNotificationsActive = false;
                     }
-                    await this.trackCodexTurnCompletion(sessionState, event, promptEventHandler);
-                }),
+                    try {
+                        // The subscription also receives later turns, such as a `/goal` continuation.
+                        await this.trackCodexForegroundWork(sessionState, event);
+                        await this.trackSteerLanding(sessionState, event);
+                        this.handleSkillsChanged(sessionState, event);
+                        if (isInsertedUserMessage(event, params.sessionId, insertion?.clientUserMessageId ?? null)) {
+                            await resolvePendingInsertion();
+                            if (event.method === "item/completed" && activePrompt.inputKind.kind === "prompt"
+                                && this.activePrompts.get(params.sessionId) === activePrompt) {
+                                void publishRecordedPromptTitle(event.params.turnId).catch(error => logger.error("Failed to publish session title", error));
+                            }
+                        }
+                        await observeInteraction(event);
+                        if (duringTurn) await promptEventHandler.handleNotification(event);
+                        else await promptEventHandler.handleSessionScopedNotification(event);
+                        // Show the question before asking for a response.
+                        this.handleAsyncQuestion(sessionState, event);
+                    } catch (error) {
+                        const {threadId, turnId} = extractTurnRouting(event);
+                        // A review can use both the parent turn ID and the reviewer's interrupt ID.
+                        const otherTurn = threadId === params.sessionId && turnId !== null && activePrompt.currentTurn !== null
+                            && turnId !== activePrompt.currentTurn.turnId && turnId !== sessionState.interruptTurnId;
+                        if (duringTurn && !otherTurn) notificationFailed = true;
+                        throw error;
+                    } finally {
+                        await this.trackCodexTurnCompletion(sessionState, event, promptEventHandler);
+                    }
+                },
                 this.routeChildApprovals(approvalHandler),
                 this.routeChildElicitations(elicitationHandler),
                 this.subagentProtocol,
@@ -6254,16 +6245,17 @@ export class CodexAcpServer {
                     if (failure) insertion.onFailure?.(failure);
                 }
                 if (error) throw error;
-                const failure = this.terminalFailurePromptResponse(sessionState, promptEventHandler, turn?.id ?? sessionState.currentTurnId);
-                if (!failure && notificationFailed) {
+                const response = this.terminalFailurePromptResponse(sessionState, promptEventHandler, turn?.id ?? sessionState.currentTurnId);
+                if (notificationFailed && turn?.status === "completed"
+                    && (!response || sessionState.sessionFailure?.severity === "warning")) {
                     throw RequestError.internalError(undefined, "Some Codex updates were lost. Check the session history before retrying.");
                 }
-                return failure;
+                return response;
             };
             if (commandResult.handled) {
-                promptNotificationsActive = false;
                 logger.log("Prompt handled by a command");
                 await promptClient.waitForSessionNotifications(params.sessionId);
+                promptNotificationsActive = false;
                 await eventHandler.flushPendingErrors();
                 await eventHandler.flushPendingErrorsAsSessionScoped();
                 const terminalFailure = resolveTurn(commandResult.turnCompleted?.turn);
