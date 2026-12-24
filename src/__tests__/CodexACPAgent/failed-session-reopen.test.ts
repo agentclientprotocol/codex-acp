@@ -2,8 +2,8 @@ import {afterEach, describe, expect, it, vi} from "vitest";
 import {CommandExecutionApprovalRequest} from "../../CodexAppServerClient";
 import {deferred} from "../acp-test-utils";
 import {
-    agentMessageDelta, codexResponse, connectSession, createThread, cwd, itemCompleted, sessionId,
-    turnCompleted, turnId, turnStarted, userMessageItem, type PromptSession,
+    agentMessageDelta, codexResponse, connectSession, createThread, cwd, itemCompleted, runTurn, sessionId, sessionUpdates,
+    turnCompleted, turnFinished, turnId, turnStarted, userMessageItem, type PromptSession,
 } from "./v2-prompt-harness";
 import {expectConformingV2SessionUpdates} from "./v2-session-update-guard";
 
@@ -12,36 +12,33 @@ const paginated = {
     ...codexResponse("thread/resume") as object, thread: {...idle, historyMode: "paginated"}, itemsBackwardsCursor: "item:last",
 };
 
-describe("a failed reopen of an open session", () => {
+describe("a failed session load or resume", () => {
     let h: PromptSession;
-    let version: 1 | 2;
     afterEach(() => {
         h?.connection.close();
         expectConformingV2SessionUpdates();
     });
 
-    const open = async (protocolVersion: 1 | 2 = 2) => {
-        version = protocolVersion;
-        h = await connectSession(version);
+    const reopen = (params: object = {}, signal?: AbortSignal) => {
+        const v2 = h.agent.protocolVersion === 2;
+        return h.request(v2 ? "session/resume" : "session/load", {
+            sessionId, cwd, mcpServers: [], ...(v2 ? {replayFrom: {type: "start"}} : {}), ...params,
+        }, signal);
     };
-    const reopen = (params: object = {}, signal?: AbortSignal) => h.request(version === 1 ? "session/load" : "session/resume", {
-        sessionId, cwd, mcpServers: [], ...(version === 2 ? {replayFrom: {type: "start"}} : {}), ...params,
-    }, signal);
-    /** Answers `method` once released, and reports when the adapter waits for it. */
     function hold(method: string, answer: () => Promise<unknown>) {
-        let release!: () => void;
-        const gate = new Promise<void>(resolve => { release = resolve; });
-        const waiting = vi.fn();
-        h.setCodexResponse(method, async () => { waiting(); await gate; return answer(); });
-        return {release, reached: () => vi.waitFor(() => expect(waiting).toHaveBeenCalled())};
+        const reached = deferred<void>();
+        const gate = deferred<void>();
+        h.setCodexResponse(method, () => { reached.resolve(); return gate.promise.then(answer); });
+        return {reached: reached.promise, release: gate.resolve};
     }
-    const texts = () => h.scopedUpdates.flatMap(({update}) => update.sessionUpdate === "agent_message_chunk"
+    const texts = () => sessionUpdates(h).flatMap(update => update.sessionUpdate === "agent_message_chunk"
         ? [(update.content as {text: string}).text] : []);
+    const readOnly = {configId: "mode", type: "id", value: "read-only"};
 
     it.each([
         [1, "model/list"], [2, "thread/resume"], [2, "model/list"], [2, "thread/items/list"], [2, "cancellation"],
     ] as const)("keeps its work going and sends what it held after the error (v%s, %s)", async (protocolVersion, failure) => {
-        await open(protocolVersion);
+        h = await connectSession(protocolVersion);
         h.emit(turnStarted());
         await h.request("session/list", {});
         const controller = new AbortController();
@@ -50,17 +47,20 @@ describe("a failed reopen of an open session", () => {
             ? hold("thread/read", async () => ({thread: idle}))
             : hold(failure, async () => { throw new Error("Unavailable"); });
         const start = h.wireMessages.length;
-        const failed = reopen({}, controller.signal);
-        void failed.catch(() => {});
-        await reached();
+        const failed = expect(reopen({}, controller.signal)).rejects.toMatchObject({code: failure === "cancellation" ? -32800 : -32603});
+        await reached;
         h.emit(agentMessageDelta("Held"));
-        if (failure === "cancellation") controller.abort();
+        if (failure === "cancellation") {
+            controller.abort();
+            // Wait for the agent to read the cancellation before the Codex response arrives.
+            await h.request("session/list", {});
+        }
         release();
 
-        await expect(failed).rejects.toMatchObject({code: failure === "cancellation" ? -32800 : -32603});
+        await failed;
         await vi.waitFor(() => expect(texts()).toEqual(["Held"]));
-        if (version === 2) {
-            const [first, ...later] = h.wireMessages.slice(start);
+        if (protocolVersion === 2) {
+            const [first, ...later] = h.wireMessages.slice(start).filter(message => !("result" in message));
             expect(first).toHaveProperty("error");
             expect(JSON.stringify(later)).not.toContain("replay_complete");
         }
@@ -71,8 +71,7 @@ describe("a failed reopen of an open session", () => {
     });
 
     it.each(["complete", "cancel"] as const)("holds live traffic as soon as replay queues behind publication (%s)", async outcome => {
-        version = 2;
-        h = await connectSession(version, {onRequestPermission: () => ({outcome: {outcome: "cancelled"}})});
+        h = await connectSession(2, {onRequestPermission: () => ({outcome: {outcome: "cancelled"}})});
         const release = deferred<void>();
         vi.spyOn(h.agent, "captureSessionSetupPublication").mockReturnValueOnce(() => release.promise);
         await reopen({replayFrom: null});
@@ -105,25 +104,108 @@ describe("a failed reopen of an open session", () => {
         else expect(traffic[0]).toMatchObject({params: {update: {sessionUpdate: "replay_complete"}}});
         expect(traffic).toContainEqual(expect.objectContaining({method: "session/request_permission"}));
         expect(texts()).toEqual(["Held"]);
-        expect(h.scopedUpdates.some(({update}) => update.sessionUpdate === "session_info_update" && update.title === "Live rename")).toBe(true);
+        expect(sessionUpdates(h).some(update => update.sessionUpdate === "session_info_update" && update.title === "Live rename")).toBe(true);
         h.emit(turnCompleted());
         await h.promptRunFinished();
     });
 
-    it("lets a queued reopen run once the failed one released the session", async () => {
-        await open();
-        const {release, reached} = hold("thread/resume", async () => { throw new Error("Unavailable"); });
-        const failed = reopen();
+    it.each(["success", "failure"])("leaves a cancelled first resume inactive and allows a retry (unsubscribe %s)", async outcome => {
+        h = await connectSession(2, {openSession: false});
+        const unsubscribe = vi.fn().mockResolvedValue({});
+        if (outcome === "failure") unsubscribe.mockRejectedValue(new Error("Cannot unsubscribe"));
+        h.setCodexResponse("thread/unsubscribe", unsubscribe);
+        h.setCodexResponse("thread/resume", async () => paginated);
+        const {release, reached} = hold("thread/items/list", async () => ({
+            data: [{item: userMessageItem(null), turnId: "old", startedAtMs: 0, completedAtMs: 1}],
+            nextCursor: null, backwardsCursor: null,
+        }));
+        const controller = new AbortController();
+        const failed = reopen({}, controller.signal);
         void failed.catch(() => {});
-        await reached();
+        await reached;
+        await expect(h.request("session/set_config_option", {sessionId, ...readOnly})).rejects.toMatchObject({code: -32002});
+        controller.abort();
+        await h.request("session/list", {});
+        release();
+        await expect(failed).rejects.toMatchObject({code: -32800});
+        expect(unsubscribe).toHaveBeenCalledOnce();
+        await expect(h.sendPrompt([{type: "text", text: "hello"}])).rejects.toMatchObject({code: -32002});
+        await reopen();
+    });
+
+    it("reports changed options and commands after the resume error", async () => {
+        h = await connectSession();
+        h.setCodexResponse("skills/list", async () => ({data: [{cwd, errors: [], skills: [
+            {name: "deploy", path: "/workspace/.agents/skills/deploy", enabled: true, description: "Deploy"},
+        ]}]}));
+        h.setCodexResponse("thread/resume", async () => paginated);
+        h.setCodexResponse("thread/items/list", async () => { throw new Error("Page unavailable"); });
+        const start = h.wireMessages.length;
+        await expect(reopen({configOptions: [readOnly]})).rejects.toMatchObject({code: -32603});
+        await vi.waitFor(() => {
+            const updates = sessionUpdates(h);
+            expect(updates.find(u => u.sessionUpdate === "config_option_update")).toMatchObject({
+                configOptions: expect.arrayContaining([expect.objectContaining({configId: "mode", currentValue: "read-only"})]),
+            });
+            expect(updates.find(u => u.sessionUpdate === "available_commands_update")).toMatchObject({
+                availableCommands: expect.arrayContaining([expect.objectContaining({name: "$deploy"})]),
+            });
+        });
+        expect(h.wireMessages[start]).toHaveProperty("error");
+    });
+
+    it("sends the final updates after an interrupted replay and before the close response", async () => {
+        h = await connectSession();
+        h.emit(turnStarted());
+        await h.request("session/list", {});
+        const {release, reached} = hold("thread/resume", async () => codexResponse("thread/resume"));
+        const failed = expect(reopen()).rejects.toMatchObject({code: -32600});
+        await reached;
+        const start = h.wireMessages.length;
+        h.emit(agentMessageDelta("Held"));
+        const closing = h.request("session/close", {sessionId});
+        await vi.waitFor(() => expect(h.turnInterruptCalls()).toHaveLength(1));
+        h.emit(turnFinished("interrupted"));
+        release();
+        await failed;
+        await closing;
+        await h.waitForNotifications();
+        const frames = h.wireMessages.slice(start);
+        expect(frames[0]).toHaveProperty("error");
+        expect(texts()).toContain("Held");
+        expect(frames.slice(1, -1)).toContainEqual(expect.objectContaining({
+            params: expect.objectContaining({update: expect.objectContaining({state: "idle", stopReason: "cancelled"})}),
+        }));
+        expect(frames.at(-1)).toHaveProperty("result");
+    });
+
+    it("keeps a successful first attachment active when a queued replay fails", async () => {
+        h = await connectSession(2, {openSession: false});
+        const {release, reached} = hold("thread/resume", async () => codexResponse("thread/resume"));
+        const first = reopen();
+        await reached;
+        h.setCodexResponse("thread/resume", async () => { throw new Error("Unavailable"); });
+        const second = reopen();
+        await h.request("session/list", {});
+        release();
+        await first;
+        await expect(second).rejects.toMatchObject({code: -32603});
+        await runTurn(h, turnId);
+    });
+
+    it("lets a queued reopen run once the failed one released the session", async () => {
+        h = await connectSession();
+        const {release, reached} = hold("thread/resume", async () => { throw new Error("Unavailable"); });
+        const failed = expect(reopen()).rejects.toMatchObject({code: -32603});
+        await reached;
         h.setCodexResponse("thread/resume", async () => codexResponse("thread/resume"));
         const queued = reopen();
         await h.request("session/list", {});
         h.emit({method: "thread/name/updated", params: {threadId: sessionId, threadName: "During second replay"}});
         release();
-        await expect(failed).rejects.toMatchObject({code: -32603});
+        await failed;
         await queued;
-        const updates = h.scopedUpdates.map(entry => entry.update);
+        const updates = sessionUpdates(h);
         const marker = updates.findIndex(update => update.sessionUpdate === "replay_complete");
         expect(marker).toBeGreaterThanOrEqual(0);
         expect(updates.findIndex(update => update.sessionUpdate === "session_info_update" && update.title === "During second replay"))
@@ -131,7 +213,7 @@ describe("a failed reopen of an open session", () => {
     });
 
     it("replaces the MCP servers that the failed reopen left in Codex", async () => {
-        await open();
+        h = await connectSession();
         h.setCodexResponse("thread/read", async () => ({thread: {...idle, path: "/workspace/rollout.jsonl"}}));
         const unsubscribe = vi.fn(async () => {
             h.emit({method: "thread/status/changed", params: {threadId: sessionId, status: {type: "notLoaded"}}});

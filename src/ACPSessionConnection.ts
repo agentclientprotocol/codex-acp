@@ -57,11 +57,14 @@ export class AcpV2Connection {
             },
             request: (method: string, params?: unknown, options?: acpV2.SendRequestOptions) => {
                 const sessionId = clientRequestSessionId(method, params);
-                if (sessionId !== null && this.sessionDelivery && !this.sessionDelivery.canRequestSession(sessionId)) {
-                    return Promise.reject(acp.RequestError.requestCancelled(undefined, `Session ${sessionId} is closing or closed`));
-                }
                 const send = async () => {
-                    if (sessionId !== null) await this.replay.wait(sessionId, options?.cancellationSignal);
+                    if (sessionId !== null) {
+                        await this.replay.wait(sessionId, options?.cancellationSignal);
+                        // Closing can release held updates while this request is waiting.
+                        if (this.sessionDelivery && !this.sessionDelivery.canRequestSession(sessionId)) {
+                            throw acp.RequestError.requestCancelled(undefined, `Session ${sessionId} is closing or closed`);
+                        }
+                    }
                     const request = () => client.request(method as `_${string}`, params, options);
                     return this.sessionDelivery?.withElicitationRequest(method, params, request) ?? request();
                 };
