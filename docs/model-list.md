@@ -174,8 +174,29 @@ The sort by `model/list` is stable, so the entries of one known model keep the l
   whose model is not one of the listed ids takes the default model too.
 - A session whose effort its model does not offer, for example after a new revision, takes the default effort of the
   model.
-- A model list without entries offers no model option. So does a model list with `onlyCompatible` and no
-  compatible entry.
+- A model list without entries leaves no model. So does a model list with `onlyCompatible` and no compatible
+  entry, and a listing without a model list that names none of the Codex models.
+- With no model, `session/new`, `session/load`, `session/resume`, `session/fork` and `session/options` fail with the
+  code `-32012` and the `data` `{providerId}`. The Claude agent refuses its session setup with
+  [the same code](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/docs/model-configuration.md).
+  Without the refusal, Codex would run a model that the provider does not list: its own default for a new session,
+  else the model of the thread. The refusal comes before Codex opens a thread, so a refused session or fork leaves no
+  thread.
+- An open session that a provider update left without a model stays open: its prompt, also a slash command,
+  `session/load`, `session/resume` and the actions `set` and `resume` of `_session/goal` fail with the same error and
+  leave the session as it was. A later `providers/set` with a provider that serves a Codex model makes the session
+  usable again.
+- The adapter does not stop a goal that is already active or a turn that already runs in such a session. A running
+  turn still takes new input from `_session/steering`. An ordinary v2 `session/prompt` joins the live turn of a running
+  prompt. A slash command, and a prompt during `/compact`, `/review` or a plan approval, waits for the running prompt
+  to end and then fails with the same error. During a turn that Codex started itself, such as the continuation of a
+  goal, `session/prompt` fails with the same error: it could start a turn when that turn has just ended.
+  `_session/steering` without a running turn fails the same way, unless the client asked for `promptRequired`.
+- A goal can still be stopped: the actions `pause` and `clear` of `_session/goal` and the prompts `/goal pause` and
+  `/goal clear` still work. So does a `/goal` prompt that only answers with its usage.
+- Known limit: when an update in place empties the model list while a plan waits for approval, the approval still
+  starts the implementation turn, with the model that the prompt started with.
+- A listing that answers 4xx narrows nothing, so it refuses nothing.
 
 ### The model catalog of the app-server
 

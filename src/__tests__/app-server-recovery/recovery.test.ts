@@ -606,6 +606,20 @@ describe("app-server recovery", () => {
         expect(requestsOf(fixture.current(), "thread/resume")).toHaveLength(1);
     });
 
+    it("refuses a prompt whose lazy resume finds no model that the gateway lists", async () => {
+        const fixture = createRecoveryFixture();
+        const sessionId = await openSession(fixture);
+        await fixture.agent.setProvider({providerId: "openai", apiType: "openai", baseUrl: "https://gateway.example/v1"});
+        expect(fixture.agent.getSessionState(sessionId).availableModels).toHaveLength(1);
+        await fixture.kill();
+        fixture.answers.set("model/list", () => ({data: [{...MODEL, id: "gpt-other", model: "gpt-other"}], nextCursor: null}));
+
+        await expect(fixture.agent.prompt({sessionId, prompt: [{type: "text", text: "hi"}]})).rejects.toMatchObject({code: -32012});
+
+        expect(requestsOf(fixture.current(), "thread/resume")).toHaveLength(1);
+        expect(requestsOf(fixture.current(), "turn/start")).toEqual([]);
+    });
+
     it("completes a provider update when a session without messages cannot be resumed, and reports the loss on that session", async () => {
         const fixture = createRecoveryFixture();
         const empty = await openSession(fixture);

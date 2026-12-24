@@ -1,6 +1,6 @@
 import {describe, expect, it, vi} from "vitest";
 import * as acp from "@agentclientprotocol/sdk/unstable";
-import {createCodexMockTestFixture, createTestSessionState, stubGatewayModelListing} from "../acp-test-utils";
+import {createCodexMockTestFixture, createTestModel, createTestSessionState, stubGatewayModelListing} from "../acp-test-utils";
 import {CodexAcpClient, CUSTOM_GATEWAY_PROVIDER_ID, OPENAI_PROVIDER_ID} from "../../CodexAcpClient";
 import {readBundledModelCatalog} from "../../ModelCatalog";
 
@@ -194,6 +194,7 @@ describe("Configurable LLM providers (providers/*)", () => {
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
         const threadStartSpy = vi.spyOn(codexAppServerClient, "threadStart")
             .mockRejectedValue(new Error("stop after capturing config"));
+        vi.spyOn(codexAppServerClient, "listModels").mockResolvedValue({data: [createTestModel()], nextCursor: null});
 
         await agent.setProvider({
             providerId: OPENAI_PROVIDER_ID,

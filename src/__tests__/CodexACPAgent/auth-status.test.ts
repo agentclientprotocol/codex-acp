@@ -76,6 +76,7 @@ async function createPromptableSession(fixture: CodexMockTestFixture): Promise<s
     const model = createTestModel();
     vi.spyOn(client, "readAuthRequirement").mockResolvedValue({required: false, account: null});
     vi.spyOn(client, "listSkills").mockResolvedValue({data: []});
+    vi.spyOn(client, "fetchAvailableModels").mockResolvedValue([model]);
     vi.spyOn(client, "newSession").mockResolvedValue({
         sessionId: "turn-session",
         currentModelId: ModelId.create(model.id, model.defaultReasoningEffort).toString(),

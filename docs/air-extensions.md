@@ -754,6 +754,7 @@ A client must not assume support for an action that is not advertised.
 The client sends `_session/goal` with `sessionId` and `action`.
 `set` also requires a non-blank `objective`.
 While a [session rewind](#session-rewind) runs, `set` and `resume` fail with `invalidRequest` (`-32600`): retry after the rewind.
+When the `providers/set` provider serves no Codex model, `set` and `resume` fail with `-32012`, also as `/goal resume` and `/goal <objective>`; see [model list](model-list.md#the-model-picker). `pause` and `clear` still work.
 `/goal` stays the user-facing way to set, pause, resume, or clear a goal.
 The adapter still accepts `_codex/session/goal_control` as a legacy alias. It does not advertise the alias.
 

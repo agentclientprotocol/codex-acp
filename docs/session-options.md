@@ -35,7 +35,7 @@ A session whose reasoning effort its model does not offer takes the default effo
 
 If Codex can identify the thread but its saved settings are missing, unreadable, or unrecognized, the preview uses workspace defaults for the affected settings. A later preview picks up the saved settings when they become available again. If Codex itself cannot read the thread metadata, workspace configuration, or model catalog, the preview returns an error. The client can retry the preview or attempt setup directly. Sending only choices the user changed preserves the other values Codex restores. The setup response contains the actual values.
 
-An invalid path returns `-32602` (Invalid params). An unknown session returns `-32002` (Resource not found). An archived session also returns `-32002` unless the client negotiated the AIR session index. With that capability, an archived session returns `-32600` (Invalid request) with `data.reason` set to `archived`.
+An invalid path returns `-32602` (Invalid params). An unknown session returns `-32002` (Resource not found). An archived session also returns `-32002` unless the client negotiated the AIR session index. With that capability, an archived session returns `-32600` (Invalid request) with `data.reason` set to `archived`. A `providers/set` provider that serves no Codex model returns `-32012`; see [model list](model-list.md).
 
 ## Apply initial values
 
