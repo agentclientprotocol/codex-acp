@@ -1594,7 +1594,8 @@ function extractThreadId(notification: ServerNotification): string | null {
     return null;
 }
 
-function extractTurnRouting(notification: ServerNotification): { threadId: string | null, turnId: string | null } {
+/** Reads the thread and turn IDs, including the nested turn on start and completion. */
+export function extractTurnRouting(notification: ServerNotification): { threadId: string | null, turnId: string | null } {
     const params = notification.params as {
         threadId?: unknown,
         turnId?: unknown,

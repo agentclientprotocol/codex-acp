@@ -1,14 +1,17 @@
 import * as acpV2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
+import {ACPSessionConnection} from "../../ACPSessionConnection";
 import type {ServerNotification} from "../../app-server";
 import type {CodexErrorInfo} from "../../app-server/v2";
 import {
+    agentMessageDelta,
     commandExecutionItem,
     connectSession,
     cwd,
     dump,
     itemCompleted,
     itemStarted,
+    runTurn,
     sessionId,
     settle,
     stateUpdates,
@@ -65,6 +68,19 @@ describe("ACP v1 without sessionFailure", () => {
         client.emit(turnStarted());
     });
     afterEach(() => client.connection.close());
+
+    it.each([turnId, "previous-turn"])("attributes a lost update to its own turn (%s)", async id => {
+        using publish = vi.spyOn(ACPSessionConnection.prototype, "update").mockRejectedValueOnce(new Error("publish failed"));
+        client.emit(agentMessageDelta("lost", id));
+        client.emit(turnCompleted());
+
+        if (id === turnId) {
+            await expect(response).rejects.toMatchObject({code: -32603, message: expect.stringContaining("Some Codex updates were lost")});
+            await runTurn(client, "next-turn");
+        } else {
+            await expect(response).resolves.toMatchObject({stopReason: "end_turn"});
+        }
+    });
 
     it("keeps the active turn's HTTP status and queued plan, not provider diagnostics", async () => {
         client.emit({method: "item/plan/delta", params: {threadId: sessionId, turnId, itemId: "plan", delta: "Next steps"}});
@@ -130,6 +146,19 @@ describe("standard ACP v2 terminal failures", () => {
     afterEach(() => {
         client?.connection.close();
         expectConformingV2SessionUpdates();
+    });
+
+    it.each(["completed", "failed"] as const)("reports a lost update only if the turn otherwise succeeded (%s)", async status => {
+        client = await connectSession();
+        await insert(client);
+        using publish = vi.spyOn(ACPSessionConnection.prototype, "update").mockRejectedValueOnce(new Error("publish failed"));
+        client.emit(agentMessageDelta("lost"));
+        if (status === "failed") client.emit(errorNotification("Server busy"));
+        client.emit(turnFinished(status));
+
+        const message = status === "failed" ? "Server busy" : expect.stringContaining("Some Codex updates were lost");
+        await vi.waitFor(() => expect(lastIdle(client)).toMatchObject({stopReason: "error", error: {code: -32603, message}}));
+        expect(updates(client).filter(update => update.sessionUpdate === "agent_message_chunk")).toHaveLength(1);
     });
 
     it.each([false, true])("reports provider failure independently of AIR support (%s) and does not replay it on resume", async air => {
