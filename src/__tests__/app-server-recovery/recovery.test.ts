@@ -593,6 +593,19 @@ describe("app-server recovery", () => {
         await expect(runTurn(fixture, "other")).resolves.toMatchObject({stopReason: "end_turn"});
     });
 
+    it("releases a wrong thread in the app-server of a provider update that opened it", async () => {
+        const fixture = createRecoveryFixture();
+        const sessionId = await openSession(fixture);
+        fixture.answers.set("thread/resume", () => resumed("unused"));
+
+        await expect(fixture.agent.setProvider({providerId: "openai", apiType: "openai", baseUrl: "https://gateway.example/v1"}))
+            .rejects.toThrow("Failed to resume");
+
+        expect(fixture.servers.map(server => requestsOf(server, "thread/unsubscribe"))).toEqual([[], [{threadId: "unused"}]]);
+        fixture.answers.delete("thread/resume");
+        await expect(runTurn(fixture, sessionId)).resolves.toMatchObject({stopReason: "end_turn"});
+    });
+
     it("drops a lazy resume that finishes after the session closed", async () => {
         const fixture = createRecoveryFixture();
         const sessionId = await openSession(fixture);

@@ -190,9 +190,12 @@ export function sessionNotFoundRequestError(sessionId: string): RequestError {
     return new RequestError(RESOURCE_NOT_FOUND_CODE, `Session not found: ${sessionId}`, {sessionId});
 }
 
-/** The ACP error when Codex answers with a thread other than the one of the session. */
-export function threadMismatchRequestError(sessionId: string): RequestError {
-    return RequestError.invalidRequest(undefined, `Codex opened a different thread instead of session ${sessionId}.`);
+/**
+ * The ACP error when Codex answers with a thread other than the one of the session. It leaves out the session ID:
+ * a client chooses that text, and the classifiers here match on the message.
+ */
+export function threadMismatchRequestError(): RequestError {
+    return RequestError.invalidRequest(undefined, "Codex opened a different thread than the requested session.");
 }
 
 /** The `data.reason` of the error for a request that an archived session does not take. */
