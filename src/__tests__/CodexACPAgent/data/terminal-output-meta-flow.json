@@ -57,7 +57,7 @@
         "toolCallId": "command-terminal-output",
         "_meta": {
           "terminal_output": {
-            "data": "\nyes\n",
+            "data": "\ncontinue\n",
             "terminal_id": "command-terminal-output"
           }
         }
@@ -74,11 +74,16 @@
         "sessionUpdate": "tool_call_update",
         "toolCallId": "command-terminal-output",
         "status": "completed",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "Start\nApplying migrations\n"
+            }
+          }
+        ],
         "_meta": {
-          "terminal_output": {
-            "data": "Applying migrations\n\nyes\nDone\n",
-            "terminal_id": "command-terminal-output"
-          },
           "terminal_exit": {
             "exit_code": 0,
             "signal": null,

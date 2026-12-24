@@ -2,20 +2,15 @@ import type * as acp from "@agentclientprotocol/sdk/unstable";
 import type {UpdateSessionEvent} from "../ACPSessionConnection";
 import {AIR_CONTEXT_COMPACTION_KEY, AIR_SUBAGENT_KEY, withAirMeta} from "../AirExtension";
 import type {ClientCapabilities} from "./ClientCapabilities";
-import type {CommandEnd, PermissionToolFacts, StandardToolCallFields, ToolFacts} from "./ToolFacts";
+import type {PermissionToolFacts, StandardToolCallFields, ToolFacts} from "./ToolFacts";
 
 type ToolCallReport = Extract<UpdateSessionEvent, {sessionUpdate: "tool_call" | "tool_call_update"}>;
 
-/**
- * Turns the facts of a `ToolReporter` into ACP tool call fields.
- *
- * Each fact goes into one field, see `docs/air-extensions.md#tool-call-contract`.
- * The capabilities decide the terminal channel and the display copy of the input.
- * `ToolCallReports` then drops the fields that an earlier report already sent.
- */
+/** Selects fields for this client. `ToolCallReports` then removes unchanged fields and keeps every output chunk. */
 export class AcpToolCallRenderer {
     constructor(readonly capabilities: ClientCapabilities) {}
 
+    /** Builds a report in ACP v1 format. ACP v2 converts its terminal metadata to native updates before delivery. */
     render(facts: ToolFacts): ToolCallReport {
         const rendered: Record<string, unknown> = {
             toolCallId: facts.toolCallId,
@@ -28,17 +23,24 @@ export class AcpToolCallRenderer {
             ...(facts.input === undefined ? {} : {rawInput: facts.input}),
             ...(facts.opaqueResult === undefined ? {} : {rawOutput: facts.opaqueResult}),
         };
-        const meta = this.capabilities.airToolCallContract ? this.airMeta(facts) : this.standardMeta(facts);
-        if (!this.capabilities.airToolCallContract) {
-            applyStandardFields(rendered, facts.standard);
-            const end = facts.standard?.commandEnd;
-            if (end !== undefined) {
-                const rawOutput = this.commandEndRawOutput(end);
-                if (rawOutput !== undefined) rendered["rawOutput"] = rawOutput;
-                else delete rendered["rawOutput"];
-                const content = this.commandEndContent(end);
-                if (content !== undefined) rendered["content"] = content;
+        const {airToolCallContract, terminalOutputFormat} = this.capabilities;
+        if (!airToolCallContract) applyStandardFields(rendered, facts.standard);
+        const meta = this.metadata(facts);
+        const completion = airToolCallContract ? facts.commandEnd : facts.standard?.commandEnd;
+        if (completion) {
+            const {hasTerminal, output, streamedLength, exitCode} = completion;
+            const key = this.capabilities.terminalOutputKey(hasTerminal);
+            if (key === null) {
+                if (!airToolCallContract && output) rendered["content"] = [textContent(output)];
+            } else if (streamedLength < output.length) {
+                // Only ACP v2 can replace a terminal's contents. Appending the full text would repeat earlier chunks.
+                if (streamedLength === 0 || terminalOutputFormat === "acpV2") {
+                    meta[key] = {data: output, terminal_id: facts.toolCallId};
+                } else {
+                    rendered["content"] = [textContent(output)];
+                }
             }
+            if (hasTerminal) meta["terminal_exit"] = {exit_code: exitCode, signal: null, terminal_id: facts.toolCallId};
         }
         // A `tool_call` requires a title.
         if (facts.report === "start" && rendered["title"] === undefined) rendered["title"] = "";
@@ -52,6 +54,7 @@ export class AcpToolCallRenderer {
         return {sessionUpdate: "tool_call_update", ...fields};
     }
 
+    /** Builds the tool call for a permission request. The client merges it with any earlier report. */
     renderPermissionToolCall(facts: PermissionToolFacts): acp.ToolCallUpdate {
         const rendered: Record<string, unknown> = {
             toolCallId: facts.toolCallId,
@@ -83,87 +86,36 @@ export class AcpToolCallRenderer {
         };
     }
 
-    private airMeta(facts: ToolFacts): Record<string, unknown> {
-        const terminalId = facts.toolCallId;
-        let meta: Record<string, unknown> = {
-            ...terminalInfo(facts),
-            ...(facts.terminalInput === undefined ? {} : {terminal_input: {data: facts.terminalInput, terminal_id: terminalId}}),
-            ...(facts.terminalOutput === undefined ? {} : this.outputChunk(terminalId, facts.terminalOutput, true)),
-            ...(facts.terminalExit === undefined ? {} : terminalExit(terminalId, facts.terminalExit.exitCode)),
-            ...mcpMeta(facts),
-        };
+    private metadata(facts: ToolFacts): Record<string, unknown> {
+        const {toolCallId, terminal, standard} = facts;
+        const {airToolCallContract} = this.capabilities;
+        let meta: Record<string, unknown> = {};
+        if (terminal) meta["terminal_info"] = {cwd: terminal.cwd, terminal_id: toolCallId};
+        if (facts.mcp) meta["is_mcp_tool_call"] = true;
+
+        const data = airToolCallContract ? facts.terminalOutput : standard?.commandOutput?.data;
+        if (data !== undefined) {
+            const hasTerminal = airToolCallContract || standard?.commandOutput?.hasTerminal === true;
+            const key = this.capabilities.terminalOutputKey(hasTerminal);
+            if (key) meta[key] = {data, terminal_id: toolCallId};
+        }
+        if (!airToolCallContract) {
+            if (standard?.mcpProgress !== undefined) meta["mcp_output_delta"] = {data: standard.mcpProgress};
+            return meta;
+        }
+        if (facts.terminalInput !== undefined) meta["terminal_input"] = {data: facts.terminalInput, terminal_id: toolCallId};
         if (facts.subagent) meta = withAirMeta(meta, AIR_SUBAGENT_KEY, true);
         if (facts.contextCompaction !== undefined) {
             meta = withAirMeta(meta, AIR_CONTEXT_COMPACTION_KEY, facts.contextCompaction);
         }
         return meta;
     }
-
-    /**
-     * The metadata of a client that is not AIR. It has no AIR keys.
-     * The command output comes from `facts.standard`.
-     */
-    private standardMeta(facts: ToolFacts): Record<string, unknown> {
-        const terminalId = facts.toolCallId;
-        const output = facts.standard?.commandOutput;
-        const end = facts.standard?.commandEnd;
-        return {
-            ...terminalInfo(facts),
-            ...(output === undefined ? {} : this.outputChunk(terminalId, output.data, output.terminal)),
-            ...(end === undefined ? {} : this.commandEndMeta(terminalId, end)),
-            ...(facts.standard?.mcpProgress === undefined ? {} : {mcp_output_delta: {data: facts.standard.mcpProgress}}),
-            ...mcpMeta(facts),
-        };
-    }
-
-    private outputChunk(terminalId: string, data: string, terminal: boolean): Record<string, unknown> {
-        const key = this.capabilities.terminalOutputKey(terminal);
-        return key === null ? {} : {[key]: {data, terminal_id: terminalId}};
-    }
-
-    /**
-     * The `rawOutput` of the end of a command for a client that is not AIR: the exit code of a command without a
-     * terminal. A terminal command sends its exit in `terminal_exit`. The output goes to the chunks or to `content`.
-     */
-    private commandEndRawOutput(end: CommandEnd): unknown {
-        return end.terminal ? undefined : {exit_code: end.exitCode};
-    }
-
-    /** The whole output of a command as `content` text, for a client without a chunk channel for the command. */
-    private commandEndContent(end: CommandEnd): acp.ToolCallContent[] | undefined {
-        if (this.capabilities.terminalOutputKey(end.terminal) !== null || end.output.length === 0) return undefined;
-        return [textContent(end.output)];
-    }
-
-    /**
-     * The end of a command for a client that is not AIR.
-     * The output that did not stream goes to the chunk channel once, also for a replayed command.
-     */
-    private commandEndMeta(terminalId: string, end: CommandEnd): Record<string, unknown> {
-        const sendOutput = end.output.length > 0 && !end.streamed;
-        return {
-            ...(sendOutput ? this.outputChunk(terminalId, end.output, end.terminal) : {}),
-            ...(end.terminal ? terminalExit(terminalId, end.exitCode) : {}),
-        };
-    }
 }
 
-function terminalInfo(facts: ToolFacts): Record<string, unknown> {
-    return facts.terminal === undefined ? {} : {terminal_info: {cwd: facts.terminal.cwd, terminal_id: facts.toolCallId}};
-}
-
-function terminalExit(terminalId: string, exitCode: number | null): Record<string, unknown> {
-    return {terminal_exit: {exit_code: exitCode, signal: null, terminal_id: terminalId}};
-}
-
-function mcpMeta(facts: ToolFacts): Record<string, unknown> {
-    return facts.mcp ? {is_mcp_tool_call: true} : {};
-}
-
-/** Applies the fields of a client that is not AIR. `null` removes a field. */
+/** Applies standard ACP overrides before adding terminal output. */
 function applyStandardFields(
     rendered: Record<string, unknown>,
-    standard: Omit<StandardToolCallFields, "commandOutput" | "commandEnd" | "mcpProgress"> | undefined,
+    standard: StandardToolCallFields | undefined,
 ): void {
     if (standard === undefined) return;
     const locations = standard.locations === undefined || standard.locations === null

@@ -101,7 +101,10 @@ describe('agent-owned terminals over ACP v2', () => {
         return client;
     }
 
-    it('announces the terminal, streams output as base64 chunks and reports the exit', async () => {
+    it.each([
+        ["complete", "PASS a.test.ts\nTests: 1 passed ✓\n"],
+        ["truncated", "PASS a.test.ts\n"],
+    ])('keeps streamed output when Codex returns a %s result', async (_, aggregatedOutput) => {
         const client = await connect();
         const item = commandItem("item-shell");
 
@@ -112,42 +115,30 @@ describe('agent-owned terminals over ACP v2', () => {
             method: "item/commandExecution/terminalInteraction",
             params: {threadId: sessionId, turnId, itemId: "item-shell", processId: "proc-1", stdin: "q"},
         });
-        client.emit(itemCompleted(completed(item, "PASS a.test.ts\nTests: 1 passed ✓\n", 0)));
+        client.emit(itemCompleted(completed(item, aggregatedOutput, 0)));
         await finishTurn(client);
 
         await expect(dumpDecoded(toolAndTerminalUpdates(client)))
             .toMatchFileSnapshot('data/terminal-v2-streamed.json');
     });
 
-    it('sends the whole output as the final snapshot when nothing was streamed', async () => {
+    it.each([
+        {stream: "empty", chunks: []},
+        {stream: "missing the first line", chunks: ["world\r\n"]},
+    ])('sends a final snapshot when the stream is $stream', async ({chunks}) => {
         const client = await connect();
         const item = commandItem("item-shell", {commandActions: []});
 
         client.emit(itemStarted(item));
+        for (const chunk of chunks) client.emit(outputDelta(item.id, chunk));
         client.emit(itemCompleted(completed(item, "hello\nworld\r\n", 0)));
         await finishTurn(client);
 
         const updates = toolAndTerminalUpdates(client);
-        // A generic shell command's first update creates the tool call with its title.
-        expect(updates.find(update => update.sessionUpdate === "tool_call_update"))
-            .toMatchObject({toolCallId: "item-shell", title: "npm test", content: [{type: "terminal", terminalId: "item-shell"}]});
-        // The terminal shows the same text as the title; the raw input keeps the shell wrapper.
-        expect(updates[0]).toMatchObject({sessionUpdate: "terminal_update", command: "npm test"});
-        await expect(dumpDecoded(updates)).toMatchFileSnapshot('data/terminal-v2-snapshot.json');
-    });
-
-    it('sends the whole output as the final snapshot when the chunks missed output', async () => {
-        const client = await connect();
-        const item = commandItem("item-shell");
-
-        // Codex does not stream what a command writes before Codex starts watching its output.
-        client.emit(itemStarted(item));
-        client.emit(outputDelta("item-shell", "late-out\n"));
-        client.emit(itemCompleted(completed(item, "early-err\nearly-out\nlate-out\n", 0)));
-        await finishTurn(client);
-
-        await expect(dumpDecoded(toolAndTerminalUpdates(client)))
-            .toMatchFileSnapshot('data/terminal-v2-missed-by-chunks.json');
+        expect(updates.filter(acpV2.SessionUpdate.isTerminalOutputChunk).map(chunk => chunk.data))
+            .toEqual(chunks.map(chunk => Buffer.from(chunk).toString("base64")));
+        await expect(dumpDecoded(updates.filter(update => update.sessionUpdate !== "terminal_output_chunk")))
+            .toMatchFileSnapshot('data/terminal-v2-snapshot.json');
     });
 
     it('preserves carriage returns across chunks of interleaved terminals', async () => {

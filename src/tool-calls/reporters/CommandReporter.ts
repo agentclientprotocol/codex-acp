@@ -18,105 +18,66 @@ type CommandPermissionParams = CommandExecutionRequestApprovalParams & {
 
 type CommandItem = ThreadItem & {type: "commandExecution"};
 
-/**
- * Reports a Codex command execution. The output of a command goes out once. When its chunks missed some of it, the
- * whole output goes at the end as the final snapshot, which repeats what streamed.
- *
- * A shell command shows a terminal, and its end sends the exit code. A read, search or list command has no terminal.
- * AIR gets the output of a shell command as chunks, and the output of a read, search or list command in `rawOutput`
- * at the end. A client that is not AIR gets chunks when it has a chunk channel for the command, and `content` text
- * at the end otherwise, see `AcpToolCallRenderer`. Output that did not stream goes to the chunk channel at the end.
- */
+type CommandStream = {
+    /** Until the start arrives, only AIR assumes the command has a terminal. */
+    hasTerminal?: boolean;
+    /** Total string length of Codex output chunks, excluding stdin. */
+    streamedLength: number;
+};
+
+/** Tracks live command output without retaining the chunks themselves. */
 export class CommandReporter {
-    /** Read, search and list commands of the live turn. */
-    private readonly nonTerminalCommands = new Set<string>();
-    /** Started commands that show a terminal. */
-    private readonly terminalCommands = new Set<string>();
-    /** Terminal commands that already streamed output. */
-    private readonly streamedCommands = new Set<string>();
-    /** The length of the output chunks of each command. */
-    private readonly streamedOutputLengths = new Map<string, number>();
+    private readonly streams = new Map<string, CommandStream>();
 
-    /** Resume may reannounce a live terminal without replaying its original command start. */
+    private streamFor(itemId: string): CommandStream {
+        let stream = this.streams.get(itemId);
+        if (!stream) {
+            stream = {streamedLength: 0};
+            this.streams.set(itemId, stream);
+        }
+        return stream;
+    }
+
+    /** A resumed session can announce a live terminal without replaying the command start. */
     observeTerminal(itemId: string): void {
-        this.nonTerminalCommands.delete(itemId);
-        this.terminalCommands.add(itemId);
+        this.streamFor(itemId).hasTerminal = true;
     }
 
+    /** Start a fresh output count for this command. Use `restore` when replaying a live command. */
     started(item: CommandItem): ToolFacts {
-        if (commandUsesTerminal(item)) {
-            this.nonTerminalCommands.delete(item.id);
-            this.terminalCommands.add(item.id);
-        } else {
-            this.nonTerminalCommands.add(item.id);
-            this.terminalCommands.delete(item.id);
-        }
-        this.streamedCommands.delete(item.id);
-        this.streamedOutputLengths.delete(item.id);
-        return startFacts(item);
+        const start = startFacts(item);
+        this.streams.set(item.id, {hasTerminal: start.terminal !== undefined, streamedLength: 0});
+        return start;
     }
 
-    /** Replay restores classification without forgetting bytes that already streamed live. */
+    /** Preserve any output already streamed while replay catches up to the live command. */
     restore(item: CommandItem): void {
-        if (item.status === "inProgress") {
-            if (!this.terminalCommands.has(item.id) && !this.nonTerminalCommands.has(item.id)) this.started(item);
-        } else {
-            this.nonTerminalCommands.delete(item.id);
-            this.terminalCommands.delete(item.id);
-            this.streamedCommands.delete(item.id);
-            this.streamedOutputLengths.delete(item.id);
-        }
+        if (item.status === "inProgress") this.streamFor(item.id).hasTerminal ??= commandUsesTerminal(item);
+        else this.streams.delete(item.id);
     }
 
-    /** A chunk of command output. AIR gets the output of a read, search or list command at the end. */
+    /** AIR streams terminal commands only. Other clients can receive chunks for any command. */
     outputDelta(itemId: string, delta: string): ToolFacts {
-        if (delta.length > 0) {
-            this.streamedOutputLengths.set(itemId, (this.streamedOutputLengths.get(itemId) ?? 0) + delta.length);
-        }
-        const standard = {commandOutput: {data: delta, terminal: this.terminalCommands.has(itemId)}};
-        if (this.nonTerminalCommands.has(itemId)) return {toolCallId: itemId, report: "update", standard};
-        if (delta.length > 0) this.streamedCommands.add(itemId);
+        const stream = this.streamFor(itemId);
+        stream.streamedLength += delta.length;
+        const standard = {commandOutput: {data: delta, hasTerminal: stream.hasTerminal ?? false}};
+        if (stream.hasTerminal === false) return {toolCallId: itemId, report: "update", standard};
         return {toolCallId: itemId, report: "update", terminalOutput: delta, standard};
     }
 
-    /**
-     * Text that was written to the stdin of a running command. For AIR, it is not command output.
-     * A client that is not AIR gets it as an output chunk on its own line.
-     */
+    /** AIR displays stdin separately. Other clients see it as a line in the output stream. */
     terminalInput(itemId: string, stdin: string): ToolFacts {
-        // Stdin is not output: a command that got stdin and no output chunk still sends its output at the end.
-        const standard = {commandOutput: {data: `\n${stdin}\n`, terminal: this.terminalCommands.has(itemId)}};
-        if (this.nonTerminalCommands.has(itemId)) return {toolCallId: itemId, report: "update", standard};
+        const hasTerminal = this.streams.get(itemId)?.hasTerminal;
+        const standard = {commandOutput: {data: `\n${stdin}\n`, hasTerminal: hasTerminal ?? false}};
+        if (hasTerminal === false) return {toolCallId: itemId, report: "update", standard};
         return {toolCallId: itemId, report: "update", terminalInput: stdin, standard};
     }
 
-    /**
-     * Pass `withName` when the completion can be the first report of the tool call.
-     *
-     * The chunks can miss output that the completed item has: Codex does not stream what a command writes before
-     * Codex starts watching its output. When the chunks are shorter than the whole output, the output did not stream,
-     * and the whole output goes with the end as the final snapshot.
-     */
-    completed(item: CommandItem, withName = false): ToolFacts {
-        this.nonTerminalCommands.delete(item.id);
-        const output = item.aggregatedOutput ?? "";
-        const streamedLength = this.streamedOutputLengths.get(item.id) ?? 0;
-        this.streamedOutputLengths.delete(item.id);
-        const streamedWhole = streamedLength >= output.length;
-        const streamed = this.streamedCommands.delete(item.id) && streamedWhole;
-        const facts = completionFacts(item, streamed, withName);
-        return {
-            ...facts,
-            standard: {
-                content: null,
-                commandEnd: {
-                    output,
-                    exitCode: item.exitCode,
-                    terminal: this.terminalCommands.delete(item.id),
-                    streamed: streamedWhole,
-                },
-            },
-        };
+    /** A live completion can be the first report of a command, so include its tool name. */
+    completed(item: CommandItem): ToolFacts {
+        const stream = this.streams.get(item.id);
+        this.streams.delete(item.id);
+        return completionFacts(item, stream, commandToolName(item.source));
     }
 
     /**
@@ -165,22 +126,11 @@ export class CommandReporter {
         };
     }
 
-    /** The reports of a command from the thread history. */
+    /** Replayed commands have no live chunks. Their output arrives with the completion. */
     static history(item: CommandItem): ToolFacts[] {
         const start = startFacts(item);
         if (item.status === "inProgress") return [start];
-        return [start, {
-            ...completionFacts(item, false, false),
-            standard: {
-                content: null,
-                commandEnd: {
-                    output: item.aggregatedOutput ?? "",
-                    exitCode: item.exitCode,
-                    terminal: commandUsesTerminal(item),
-                    streamed: false,
-                },
-            },
-        }];
+        return [start, completionFacts(item, {hasTerminal: start.terminal !== undefined, streamedLength: 0})];
     }
 }
 
@@ -219,32 +169,29 @@ function commandActionFacts(actions: CommandAction[], command: string): {kind: T
 }
 
 /**
- * The end of a command for AIR. A shell command sends the output that did not stream to the chunk channel once.
- * A search or list command sends its whole output in `rawOutput`. A read of a file sends no output: AIR shows it as
- * the viewed file, and that view does not show the text.
+ * AIR uses the final action to decide whether to show a terminal, search results, a directory
+ * listing, or just a file path. Other clients use the terminal announced at the start, if any.
  */
-function completionFacts(
-    item: CommandItem,
-    streamed: boolean,
-    withName: boolean,
-): ToolFacts {
-    const name = withName ? commandToolName(item.source) : undefined;
+function completionFacts(item: CommandItem, stream: CommandStream | undefined, name?: string): ToolFacts {
+    const {hasTerminal, streamedLength = 0} = stream ?? {};
     const output = item.aggregatedOutput ?? "";
+    const end = {output, exitCode: item.exitCode};
     const facts: ToolFacts = {
         toolCallId: item.id,
         report: "update",
         ...(name === undefined ? {} : {name}),
         status: toTerminalToolStatus(item.status),
+        standard: {
+            commandEnd: {...end, hasTerminal: hasTerminal ?? false, streamedLength},
+            rawOutput: hasTerminal ? null : {exit_code: item.exitCode},
+        },
     };
     if (!commandUsesTerminal(item)) {
         const viewedFile = singleAction(item.commandActions)?.type === "read";
         return output.length === 0 || viewedFile ? facts : {...facts, opaqueResult: output};
     }
-    return {
-        ...facts,
-        ...(!streamed && output.length > 0 ? {terminalOutput: output} : {}),
-        terminalExit: {exitCode: item.exitCode},
-    };
+    // AIR saw no chunks if Codex initially classified the command as a read, search or list.
+    return {...facts, commandEnd: {...end, hasTerminal: true, streamedLength: hasTerminal === false ? 0 : streamedLength}};
 }
 
 function singleAction(actions: CommandAction[]): CommandAction | undefined {
