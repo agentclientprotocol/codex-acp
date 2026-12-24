@@ -326,6 +326,26 @@ describe('session/cancel and session/close over ACP v2', () => {
         client.connection.close();
     });
 
+    it('answers a prompt that Codex records after session/close with its messageId', async () => {
+        const client = await connectSession();
+        closeClient = null; // closeSession below already tears the session down.
+
+        const prompt = client.sendPrompt([{type: "text", text: "One"}]);
+        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
+        const messageId = client.turnStartParams[0]!["clientUserMessageId"] as string;
+        client.emit(turnStarted());
+
+        const closed = client.request("session/close", {sessionId: "thread-1"});
+        await settle();
+        client.emit(itemCompleted(userMessageItem(messageId)));
+        client.emit(turnFinished("interrupted"));
+
+        await expect(prompt).resolves.toMatchObject({messageId});
+        await closed;
+        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "cancelled"}]);
+        client.connection.close();
+    });
+
     it('fails an adopted-but-not-landed prompt with -32800 when its turn is cancelled', async () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();
