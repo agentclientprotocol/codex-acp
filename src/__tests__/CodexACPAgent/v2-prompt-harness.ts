@@ -93,12 +93,12 @@ function titleGenerationResponse(method: string, params?: {ephemeral?: boolean; 
 }
 
 /** Canned Codex app-server responses, keyed by method. */
-export function codexResponse(method: string, params?: {ephemeral?: boolean}): unknown {
+export function codexResponse(method: string, params?: {ephemeral?: boolean, threadId?: string}): unknown {
     switch (method) {
         case "thread/start":
         case "thread/resume":
             return {
-                thread: {...createThread(), ephemeral: params?.ephemeral === true},
+                thread: {...createThread(), id: params?.threadId ?? sessionId, ephemeral: params?.ephemeral === true},
                 ...(method === "thread/start" && {
                     activePermissionProfile: {id: ":workspace"}, approvalPolicy: "on-request", approvalsReviewer: "auto_review",
                 }),

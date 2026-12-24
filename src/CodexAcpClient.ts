@@ -100,6 +100,7 @@ import {
     sessionArchivedRequestError,
     sessionNotFoundRequestError,
     threadActiveWriterRequestError,
+    threadMismatchRequestError,
 } from "./CodexThreadErrors";
 import {airCustomInstructions, airModelListRevision} from "./AirExtension";
 import {changesSystemPrompt, clientSystemPromptText, type SessionInstructions} from "./ClientSystemPrompt";
@@ -130,6 +131,8 @@ type SessionRestoreOptions = {
     reload?: SessionReloadReason | undefined;
     /** Called if a reload unsubscribes the thread and both attempts to resume it fail. */
     onSubscriptionLost?: () => void;
+    /** Gives back the subscription of a thread that Codex opened instead of the requested one, unless a session uses it. */
+    releaseThread?: (threadId: string) => Promise<void>;
 };
 
 /**
@@ -738,11 +741,20 @@ export class CodexAcpClient {
      *
      * A thread that another Codex client has loaded, or that cannot continue
      * on the current model provider, fails with a clear ACP error instead of
-     * the raw Codex message.
+     * the raw Codex message. An answer for another thread fails too, because
+     * the session would continue another conversation.
      */
-    private async resumeThread(params: ExperimentalThreadResumeParams): Promise<ResumedThread> {
+    private async resumeThread(
+        params: ExperimentalThreadResumeParams,
+        releaseThread?: SessionRestoreOptions["releaseThread"],
+    ): Promise<ResumedThread> {
         try {
             const response = await this.codexClient.threadResume(params);
+            if (response.thread.id !== params.threadId) {
+                logger.log("Codex resumed another thread", {threadId: params.threadId, openedThreadId: response.thread.id});
+                await releaseThread?.(response.thread.id);
+                throw threadMismatchRequestError(params.threadId);
+            }
             return {
                 thread: response.thread,
                 model: response.model,
@@ -768,6 +780,7 @@ export class CodexAcpClient {
             } catch {
                 throw err;
             }
+            if (response.thread.id !== params.threadId) throw threadMismatchRequestError(params.threadId);
             logger.log("Resumed a thread without a rollout from its live app-server state", {
                 threadId: params.threadId,
             });
@@ -811,8 +824,8 @@ export class CodexAcpClient {
             ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
         };
         const response = reload && thread && thread.status.type !== "notLoaded"
-            ? await this.reloadThread(params, reload, thread, options?.onSubscriptionLost)
-            : await this.resumeThread(params);
+            ? await this.reloadThread(params, reload, thread, options)
+            : await this.resumeThread(params, options?.releaseThread);
         onSubscribed?.(response.thread.status);
         const settings = response.rollout?.settings ?? this.liveThreadOptions(response.thread.id, options?.live) ?? {
             collaborationMode: "default",
@@ -1160,7 +1173,7 @@ export class CodexAcpClient {
         params: ExperimentalThreadResumeParams,
         setting: SessionReloadReason,
         thread: Thread,
-        onSubscriptionLost?: () => void,
+        {onSubscriptionLost, releaseThread}: SessionRestoreOptions = {},
     ): Promise<ResumedThread> {
         const {threadId} = params;
         if (thread.status.type !== "idle" || thread.path === null) {
@@ -1190,8 +1203,8 @@ export class CodexAcpClient {
         });
         try {
             await this.codexClient.threadUnsubscribe({threadId});
-            const response = await this.resumeThread(params).catch(async error => {
-                await this.resumeThread({threadId, excludeTurns: true}).catch(restoreError => {
+            const response = await this.resumeThread(params, releaseThread).catch(async error => {
+                await this.resumeThread({threadId, excludeTurns: true}, releaseThread).catch(restoreError => {
                     onSubscriptionLost?.();
                     logger.error(`Failed to restore session ${threadId} after a failed reload`, restoreError);
                 });

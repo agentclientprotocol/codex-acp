@@ -1449,9 +1449,12 @@ export class CodexAcpServer {
         }
     }
 
-    /** A concurrent load or resume can take over the subscription. Retry cleanup when those opens settle. */
+    /**
+     * Keeps the thread of an open session or of its subagents, which share the connection's subscription.
+     * A concurrent load or resume can take over the subscription. Retry cleanup when those opens settle.
+     */
     private async releaseUnclaimedThread(threadId: string): Promise<void> {
-        if (this.sessions.has(threadId)) return;
+        if (this.sessions.has(threadId) || this.codexAcpClient.isSubagentThread(threadId)) return;
         const open = this.sessionOpenGenerations.get(threadId);
         if (open) {
             const pending = this.existingSessionOpens.get(threadId);
@@ -2940,6 +2943,7 @@ export class CodexAcpServer {
             live: this.liveSessionOptions(previous),
             reload: this.existingSessionOpens.get(sessionId)?.reload,
             onSubscriptionLost: () => { if (previous) this.recovery?.markUnloaded(previous); },
+            releaseThread: (threadId: string) => this.releaseUnclaimedThread(threadId),
         };
     }
 
@@ -3303,6 +3307,7 @@ export class CodexAcpServer {
                     const resume = async (onSubscribed?: () => void) => {
                         resumed = await replacement.resumeSession(request, onSubscribed, {
                             instructions: session.instructions, resolvedCwd: session.resolvedCwd,
+                            releaseThread: threadId => this.releaseUnclaimedThread(threadId),
                         });
                         return resumed;
                     };
@@ -3475,7 +3480,10 @@ export class CodexAcpServer {
                     cwd: session.cwd,
                     additionalDirectories: session.additionalDirectories,
                     mcpServers: session.mcpServers,
-                }, onSubscribed, {instructions: session.instructions, resolvedCwd: session.resolvedCwd});
+                }, onSubscribed, {
+                    instructions: session.instructions, resolvedCwd: session.resolvedCwd,
+                    releaseThread: threadId => this.releaseUnclaimedThread(threadId),
+                });
                 // A session the provider restart failed to resume gets the models of the routing here.
                 await this.applySessionModels(session, client, metadata.models);
                 return {collaborationMode: metadata.collaborationMode};

@@ -749,12 +749,12 @@ describe('ACP server test', { timeout: 40_000 }, () => {
         const codexAppServerClient = mockFixture.getCodexAppServerClient();
 
         vi.spyOn(codexAppServerClient, "listSkills").mockResolvedValue({data: []});
-        const threadResumeSpy = vi.spyOn(codexAppServerClient, "threadResume").mockResolvedValue({
-            thread: {id: "thread-id"} as any,
+        const threadResumeSpy = vi.spyOn(codexAppServerClient, "threadResume").mockImplementation(async ({threadId}) => ({
+            thread: {id: threadId},
             model: "gpt-5",
             reasoningEffort: "medium",
             serviceTier: null,
-        } as any);
+        }) as any);
         const threadReadSpy = vi.spyOn(codexAppServerClient, "threadReadWithHistory").mockResolvedValue({
             thread: {id: "thread-id", turns: []} as any,
         });
@@ -786,7 +786,7 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             "/workspace": {trust_level: "trusted"},
             "/workspace/load-extra": {trust_level: "trusted"},
         });
-        expect(threadReadSpy).toHaveBeenCalledWith("thread-id");
+        expect(threadReadSpy).toHaveBeenCalledWith("load-id");
     });
 
     it('forks an ACP session through thread/fork with the requested workspace', async () => {
@@ -1003,13 +1003,13 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             if (saved === null) throw new Error("Thread metadata unavailable");
             return {thread: {id: threadId, modelProvider: saved} as any};
         });
-        const threadResumeSpy = vi.spyOn(codexAppServerClient, "threadResume").mockResolvedValue({
-            thread: {id: "thread-id"} as any,
+        const threadResumeSpy = vi.spyOn(codexAppServerClient, "threadResume").mockImplementation(async ({threadId}) => ({
+            thread: {id: threadId},
             model: "gpt-5",
             modelProvider: "azure",
             reasoningEffort: "medium",
             serviceTier: null,
-        } as any);
+        }) as any);
         vi.spyOn(codexAppServerClient, "threadReadWithHistory").mockResolvedValue({
             thread: {id: "thread-id", turns: []} as any,
         });
