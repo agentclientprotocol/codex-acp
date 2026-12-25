@@ -47,6 +47,7 @@
     {
       "sessionUpdate": "tool_call_update",
       "toolCallId": "cmd",
+      "name": "exec_command",
       "status": "completed",
       "_meta": {
         "terminal_exit": {
@@ -74,6 +75,7 @@
     {
       "sessionUpdate": "tool_call_update",
       "toolCallId": "read",
+      "name": "exec_command",
       "status": "completed",
       "rawOutput": {
         "exit_code": 0

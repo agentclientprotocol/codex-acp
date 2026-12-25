@@ -222,6 +222,7 @@ describe("CodexACPAgent - loadSession", () => {
                 phase: null,
                 moderation: null,
                 memoryCitation: null,
+                fileEnvironment: null,
                 delivery: null,
                 questions: null,
             },
@@ -244,6 +245,7 @@ describe("CodexACPAgent - loadSession", () => {
                 phase: null,
                 moderation: null,
                 memoryCitation: null,
+                fileEnvironment: null,
                 delivery: null,
                 questions: null,
             }],
@@ -371,6 +373,7 @@ describe("CodexACPAgent - loadSession", () => {
             phase: null,
             moderation: null,
             memoryCitation: null,
+            fileEnvironment: null,
             delivery: null,
             questions: null,
         });
@@ -682,6 +685,7 @@ describe("CodexACPAgent - loadSession", () => {
                             phase: null,
                             moderation: null,
                             memoryCitation: null,
+                            fileEnvironment: null,
                             delivery: null,
                             questions: null,
                         },
@@ -845,7 +849,7 @@ describe("CodexACPAgent - loadSession", () => {
             sandbox: {type: "dangerFullAccess"},
             reasoningEffort: model.defaultReasoningEffort,
         });
-        const message = (id: string) => ({turnId: "turn-1", item: {type: "agentMessage", id, text: id, phase: null, memoryCitation: null, delivery: null, questions: null}});
+        const message = (id: string) => ({turnId: "turn-1", item: {type: "agentMessage", id, text: id, phase: null, memoryCitation: null, fileEnvironment: null, delivery: null, questions: null}});
         appServer.threadItemsList = vi.fn()
             .mockResolvedValueOnce({data: [message("last")], nextCursor: null, backwardsCursor: null})
             .mockResolvedValueOnce({data: [message("first")], nextCursor: "page-2", backwardsCursor: null})
@@ -880,7 +884,7 @@ describe("CodexACPAgent - loadSession", () => {
             sandbox: {type: "dangerFullAccess"},
             reasoningEffort: model.defaultReasoningEffort,
         });
-        const message = (id: string) => ({turnId: "turn-1", item: {type: "agentMessage", id, text: id, phase: null, memoryCitation: null, delivery: null, questions: null}});
+        const message = (id: string) => ({turnId: "turn-1", item: {type: "agentMessage", id, text: id, phase: null, memoryCitation: null, fileEnvironment: null, delivery: null, questions: null}});
         let closed: Promise<unknown> = Promise.resolve();
         appServer.threadItemsList = vi.fn()
             .mockResolvedValueOnce({data: [message("last")], nextCursor: null, backwardsCursor: null})

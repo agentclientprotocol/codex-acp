@@ -461,7 +461,7 @@ function decodeAdapterCursor(cursor: string): AdapterCursor {
     throw invalidCursorError(cursor);
 }
 
-function invalidCursorError(cursor: string): RequestError {
+export function invalidCursorError(cursor: string): RequestError {
     return RequestError.invalidParams({cursor}, "invalid cursor");
 }
 

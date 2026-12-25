@@ -8,6 +8,7 @@ import {type AcpClientConnection, AcpV2Connection} from "./ACPSessionConnection"
 import {normalizeMcpServer, type McpOverAcpToHttp} from "./McpServerConfig";
 import packageJson from "../package.json";
 import {AcpResponseDelivery} from "./AcpResponseDelivery";
+import {throwIfRequestCancelled} from "./RequestCancellation";
 import {isAbsoluteProtocolPath} from "./PathUtils";
 import {storedSessionError} from "./CodexThreadErrors";
 import {
@@ -125,9 +126,8 @@ function connectAgent(
         try { return await operation(agent); }
         catch (error) { throw storedSessionError(params.sessionId, error, agent.sessionIndex.enabled); }
     };
-    type SetupState = {tail: Promise<void>; publication: Promise<void>; epoch: number; pending: number};
-    const setups = new Map<string, SetupState>();
-    const setup = <T>(
+    const setups = new Map<string, Promise<void>>();
+    const setup = async <T>(
         params: acp.LoadSessionRequest | acp.ResumeSessionRequest | acpV2.ResumeSessionRequest,
         requestId: acpV2.JsonRpcId,
         operation: (agent: CodexAcpServer) => Promise<T>,
@@ -137,51 +137,35 @@ function connectAgent(
         const agent = getAgent({sessionId});
         validateInitialConfigOptions(params.configOptions, agent.protocolVersion);
         if (!agent.usesStandardSubagents()) {
-            return forStoredSession(params, operation).then(result => {
-                const publish = agent.captureSessionSetupPublication(sessionId);
-                responses.afterWrite(requestId, successful => { if (successful) void publish(); });
-                return result;
-            });
+            const result = await forStoredSession(params, operation);
+            const publish = agent.captureSessionSetupPublication(sessionId);
+            responses.afterWrite(requestId, successful => { if (successful) void publish(); });
+            return result;
         }
-        const assertCurrent = agent.captureSessionSetup(sessionId);
-        const state = setups.get(sessionId) ?? {tail: Promise.resolve(), publication: Promise.resolve(), epoch: 0, pending: 0};
-        setups.set(sessionId, state);
-        state.pending++;
-        // A newer queued setup already invalidates the previous attempt's child controls.
-        const epoch = ++state.epoch;
-        const finish = () => {
-            if (--state.pending === 0 && setups.get(sessionId) === state) setups.delete(sessionId);
-        };
-        let resolve!: (response: T) => void;
-        let reject!: (error: unknown) => void;
-        const response = new Promise<T>((done, failed) => { resolve = done; reject = failed; });
-        state.tail = state.tail.catch(() => {}).then(async () => {
-            let registered = false;
-            let publish: (() => Promise<void>) | null = null;
-            try {
-                for (;;) {
-                    const publication = state.publication;
-                    await publication;
-                    if (publication === state.publication) break;
-                }
-                if (signal.aborted) throw new acp.RequestError(-32800, "Session setup was cancelled");
-                assertCurrent();
-                responses.afterWrite(requestId, successful => {
-                    if (successful && epoch === state.epoch && publish) state.publication = publish();
-                    void state.publication.then(finish, finish);
-                });
-                registered = true;
-                const result = await forStoredSession(params, operation);
-                if (signal.aborted) throw new acp.RequestError(-32800, "Session setup was cancelled");
-                publish = agent.captureSessionSetupPublication(sessionId);
-                resolve(result);
-            } catch (error) {
-                reject(error);
-                if (!registered) finish();
-            }
+        const sessionSetup = agent.captureSessionSetup(sessionId, "replayFrom" in params && params.replayFrom != null);
+        const previous = setups.get(sessionId);
+        // The next setup waits for the SDK to write this response and for the agent
+        // to send any updates it held, including after an error.
+        let onSuccess: (() => Promise<void>) | undefined;
+        const delivered = new Promise<void>(resolve => {
+            responses.afterWrite(requestId, success => resolve(success ? onSuccess?.() : sessionSetup.afterErrorResponse()));
         });
-        // The next setup waits for delivery, not the request handler that produces the response.
-        return response;
+        setups.set(sessionId, delivered);
+        void delivered.then(() => {
+            if (setups.get(sessionId) === delivered) setups.delete(sessionId);
+        });
+
+        if (previous) await previous;
+        sessionSetup.begin(signal);
+        try {
+            const result = await forStoredSession(params, operation);
+            throwIfRequestCancelled(signal);
+            onSuccess = agent.captureSessionSetupPublication(sessionId);
+            return result;
+        } catch (error) {
+            await sessionSetup.beforeErrorResponse();
+            throw error;
+        }
     };
     const createdSetup = async <T extends {sessionId: string}>(
         requestId: acpV2.JsonRpcId, operation: () => Promise<T>,
@@ -222,13 +206,12 @@ function connectAgent(
         .onRequest(acp.methods.agent.session.delete, (ctx) => getAgent(ctx.params).deleteSession(ctx.params))
         .onRequest(acp.methods.agent.session.resume, ctx => setup(ctx.params, ctx.requestId, agent => agent.resumeSession(ctx.params), ctx.signal))
         .onRequest(acp.methods.agent.session.close, (ctx) => getAgent(ctx.params).closeSession(ctx.params))
-        .onRequest(acp.methods.agent.session.rewind, (ctx) => getAgent(ctx.params).rewindSession(ctx.params))
         .onRequest(acp.methods.agent.session.setMode, (ctx) => getAgent(ctx.params).setSessionMode(ctx.params))
         .onRequest(acp.methods.agent.session.setConfigOption, (ctx) => getAgent(ctx.params).setSessionConfigOption(ctx.params))
         .onRequest(acp.methods.agent.session.setTitle, (ctx) => getAgent(ctx.params).sessionIndex.setTitle(ctx.params))
         .onRequest(acp.methods.agent.authenticate, (ctx) => getAgent().authenticate(ctx.params, ctx.requestId, ctx.signal))
         .onRequest(acp.methods.agent.logout, (ctx) => getAgent().logout(ctx.params))
-        .onRequest(acp.methods.agent.auth.status, () => getAgent().authStatus())
+        .onRequest(acp.methods.agent.auth.status, ctx => getAgent().authStatus(undefined, cb => responses.afterWrite(ctx.requestId, cb)))
         .onRequest(acp.methods.agent.quota.status, ctx => getAgent().quotaStatus(cb => responses.afterWrite(ctx.requestId, cb)))
         .onRequest(acp.methods.agent.providers.list, (ctx) => getAgent().listProviders(ctx.params))
         .onRequest(acp.methods.agent.providers.set, (ctx) => getAgent().setProvider(ctx.params))
@@ -291,7 +274,7 @@ function connectAgent(
         // The v1-only `authentication/status|logout` extensions are not registered on v2.
         .onRequest(acpV2.methods.agent.auth.login, (ctx) => getAgent().authenticateV2(ctx.params, ctx.requestId, ctx.signal))
         .onRequest(acpV2.methods.agent.auth.logout, (ctx) => getAgent().logoutV2(ctx.params))
-        .onRequest(acpV2.methods.agent.auth.status, () => getAgent().authStatus())
+        .onRequest(acpV2.methods.agent.auth.status, ctx => getAgent().authStatus(undefined, cb => responses.afterWrite(ctx.requestId, cb)))
         .onRequest(acpV2.methods.agent.quota.status, ctx => getAgent().quotaStatus(cb => responses.afterWrite(ctx.requestId, cb)))
         .onRequest(acpV2.methods.agent.session.prompt, (ctx) => getAgent(ctx.params).promptV2(ctx.params, ctx.signal))
         .onNotification(acpV2.methods.agent.session.cancel, (ctx) => getAgent().cancel(ctx.params))

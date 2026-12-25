@@ -3,7 +3,7 @@ import {RequestError} from "@agentclientprotocol/sdk/unstable";
 import type {SubagentUpdate} from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type {ServerNotification} from "../../app-server";
 import {
-    commandExecutionItem, connectSession, createThread, createTurn, cwd, itemStarted, sessionId, turnCompleted, turnStarted, type PromptSession,
+    agentMessageDelta, commandExecutionItem, connectSession, createThread, createTurn, cwd, itemStarted, sessionId, turnCompleted, turnStarted, type PromptSession,
 } from "./v2-prompt-harness";
 import {expectConformingV2SessionUpdates} from "./v2-session-update-guard";
 
@@ -290,7 +290,13 @@ describe.each([1, 2] as const)("ACP v%s direct child cancellation", version => {
         await flush(h);
         // V2 includes the tentative snapshot before the response, but its control never becomes effective.
         expect(grants()).toBe(beforeGrants + (version === 2 ? 1 : 0));
+        expect(cancellable()).toBe(false);
         expect(h.turnInterruptCalls()).toEqual([]);
+        // The child's work still reaches the client.
+        h.emit(on("worker", agentMessageDelta("Still working", "worker-turn")));
+        await vi.waitFor(() => expect(h.scopedUpdates).toContainEqual({
+            sessionId: id("worker"), update: expect.objectContaining({sessionUpdate: "agent_message_chunk"}),
+        }));
     });
 
     it("suspends old grants even when setup fails before touching the provider", async () => {

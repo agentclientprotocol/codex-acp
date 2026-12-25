@@ -103,6 +103,7 @@ const reviewReplayTurns: Thread["turns"] = [
                 phase: null,
                 moderation: null,
                 memoryCitation: null,
+                fileEnvironment: null,
                 delivery: null,
                 questions: null,
             },
@@ -132,6 +133,7 @@ const reviewReplayTurns: Thread["turns"] = [
                 phase: null,
                 moderation: null,
                 memoryCitation: null,
+                fileEnvironment: null,
                 delivery: null,
                 questions: null,
             },
@@ -157,6 +159,7 @@ const reviewReplayTurns: Thread["turns"] = [
                 phase: null,
                 moderation: null,
                 memoryCitation: null,
+                fileEnvironment: null,
                 delivery: null,
                 questions: null,
             },
@@ -173,10 +176,10 @@ const reviewReplayTurns: Thread["turns"] = [
         itemsView: "full",
         items: [
             {type: "agentMessage", id: "later-reply", text: "Earlier finding.",
-                phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null},
+                phase: null, moderation: null, memoryCitation: null, fileEnvironment: null, delivery: null, questions: null},
             {type: "exitedReviewMode", id: "interrupted-exit", review: "Reviewer failed to output a response."},
             {type: "agentMessage", id: "interrupted-reply", text: "Review was interrupted. Please re-run /review and wait for it to complete.",
-                phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null},
+                phase: null, moderation: null, memoryCitation: null, fileEnvironment: null, delivery: null, questions: null},
             {type: "exitedReviewMode", id: "last-exit", review: "Final finding."},
         ],
     },
@@ -513,6 +516,7 @@ describe('resume replay of Codex file citations and heartbeat blocks', () => {
             phase: null,
             moderation: null,
             memoryCitation: null,
+            fileEnvironment: null,
             delivery: null,
             questions: null,
         }, ...[
@@ -520,7 +524,7 @@ describe('resume replay of Codex file citations and heartbeat blocks', () => {
             ["heartbeat-only-reply", "<heartbeat><automation_id>monitor</automation_id><decision>DONT_NOTIFY</decision></heartbeat>"],
         ].map(([id, text]) => ({
             type: "agentMessage" as const, id: id!, text: text!,
-            phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null,
+            phase: null, moderation: null, memoryCitation: null, fileEnvironment: null, delivery: null, questions: null,
         }))],
     }];
 

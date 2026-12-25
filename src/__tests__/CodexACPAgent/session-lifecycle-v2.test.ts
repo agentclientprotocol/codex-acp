@@ -646,6 +646,7 @@ describe('Session lifecycle over ACP v2', () => {
                 phase: null,
                 moderation: null,
                 memoryCitation: null,
+                fileEnvironment: null,
                 delivery: null,
                 questions: null,
             },

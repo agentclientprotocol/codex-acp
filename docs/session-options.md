@@ -1,12 +1,14 @@
 # Session options
 
-Use `session/options` to populate a settings picker before opening a session. Check the capability in the initialize response before calling the method or sending initial values. The adapter omits the capability for JetBrains 2026.1 clients, which have session config options disabled.
+Use `session/options` to populate a settings picker before opening a session. Check the capability in the initialize response before calling the method or sending initial values. For JetBrains 2026.1 clients, the adapter disables session config options, omits the capability and returns `-32601` (Method not found) for `session/options`.
 
 | | ACP v1 | ACP v2 |
 | --- | --- | --- |
 | Agent capability | `agentCapabilities.sessionCapabilities.options: {}` | `capabilities.session.options: {}` |
 | Preview result | `configOptions`, `modes` | `configOptions`, advisory `availableCommands` |
 | Setup methods accepting initial values | `session/new`, `session/load`, `session/resume`, `session/fork` | `session/new`, `session/resume`, `session/fork` |
+
+The setup options and `session/options` are part of the stable schema in both versions. `session/fork` remains experimental.
 
 ## Preview a session
 

@@ -1,12 +1,7 @@
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import type {ContextCompactionMetadata} from "../ContextCompactionMeta";
 
-/**
- * What a `ToolReporter` knows about one report of a tool call, before the client shape is chosen.
- *
- * Each fact has one field. `AcpToolCallRenderer` puts each fact into exactly one ACP field,
- * see `docs/air-extensions.md#tool-call-contract`. An absent field means "no news" for this report.
- */
+/** A tool call or an update to one. Omitted fields leave the client's previous values unchanged. */
 export type ToolFacts = {
     toolCallId: string;
     /** `start` renders a `tool_call`, `update` renders a `tool_call_update`. */
@@ -32,28 +27,24 @@ export type ToolFacts = {
     result?: acp.ToolCallContent[];
     /** A result that has no display form. */
     opaqueResult?: unknown;
-    /** The tool call shows a terminal. The terminal id is the tool call id. Only a `start` report sets it. */
+    /** Set on start to open a terminal whose ID matches the tool call ID. */
     terminal?: {cwd: string};
-    /** Command output to append to the terminal. */
+    /** Output to append to an AIR terminal. */
     terminalOutput?: string;
-    /** Text that was written to the stdin of the command. */
+    /** Input for AIR to display separately from command output. */
     terminalInput?: string;
-    /** The command ended. */
-    terminalExit?: {exitCode: number | null};
+    /** The final result of a command with an AIR terminal. */
+    commandEnd?: CommandEnd;
     mcp?: boolean;
     subagent?: boolean;
     contextCompaction?: ContextCompactionMetadata;
-    /** The fields of a client that is not AIR, where they differ from the fields above. */
+    /** Overrides for ACP v2 and for ACP v1 clients other than AIR. */
     standard?: StandardToolCallFields;
 };
 
 /**
- * The report fields of a client without `_meta.jetbrains.air`, where they differ from the contract fields.
- *
- * Only AIR gets the fields of `docs/air-extensions.md#tool-call-contract`.
- * Every other client keeps the fields that the adapter sent before that contract, so Zed and other ACP clients
- * see no change. A present field replaces the rendered field, and `null` removes it.
- * `AcpToolCallRenderer` applies these fields and never renders an AIR metadata key for such a client.
+ * Overrides for a standard ACP tool call. A value replaces the corresponding field
+ * in this update. Setting a field to `null` omits it from the update.
  */
 export type StandardToolCallFields = {
     title?: string;
@@ -63,25 +54,22 @@ export type StandardToolCallFields = {
     content?: acp.ToolCallContent[] | null;
     rawInput?: unknown;
     rawOutput?: unknown;
-    /**
-     * A chunk of command output, or the text written to the command stdin.
-     * It goes to the output channel that the client declares, see `ClientCapabilities.terminalOutputKey`.
-     */
-    commandOutput?: {data: string; terminal: boolean};
-    /** The end of a command: the output in `rawOutput.formatted_output`, the terminal output, and the exit. */
+    /** Output to append, including stdin echoed on its own line. */
+    commandOutput?: {data: string; hasTerminal: boolean};
+    /** The final result, including commands that ran without a terminal. */
     commandEnd?: CommandEnd;
     /** MCP progress text to append in `_meta.mcp_output_delta`. AIR gets no MCP progress. */
     mcpProgress?: string;
 };
 
-export type CommandEnd = {
-    /** The whole output of the command. */
+/** Codex can miss early output when streaming or truncate the final result of a long command. */
+type CommandEnd = {
+    /** The text Codex returned at completion. */
     output: string;
     exitCode: number | null;
-    /** The command shows a terminal. */
-    terminal: boolean;
-    /** Output or stdin chunks of the command came before the end. */
-    streamed: boolean;
+    hasTerminal: boolean;
+    /** Total length of the streamed text, excluding stdin and any line ending changes for ACP v2. */
+    streamedLength: number;
 };
 
 /**
@@ -89,6 +77,6 @@ export type CommandEnd = {
  * A reporter repeats the tool identity and input needed for approval, plus any new presentation facts.
  */
 export type PermissionToolFacts = Omit<ToolFacts, "report" | "terminal" | "terminalOutput" | "terminalInput"
-    | "terminalExit" | "standard"> & {
+    | "commandEnd" | "standard"> & {
     standard?: Omit<StandardToolCallFields, "commandOutput" | "commandEnd" | "mcpProgress">;
 };

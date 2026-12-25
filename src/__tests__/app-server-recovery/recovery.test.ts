@@ -4,6 +4,7 @@ import {describe, expect, it, vi} from "vitest";
 import {ConnectionError, ConnectionErrors, ResponseError} from "vscode-jsonrpc/node";
 import {createRecoveryFixture, defaultAnswer, initialize, MODEL, type RecoveryFixture, requestsOf} from "./recovery-fixture";
 import {AppServerRecovery} from "../../app-server-recovery/AppServerRecovery";
+import {type AcpV2ClientConnection, AcpV2Connection} from "../../ACPSessionConnection";
 import type {CodexAcpClient} from "../../CodexAcpClient";
 import {createSymlinkedMacWorkspace, stubGatewayModelListing} from "../acp-test-utils";
 
@@ -46,6 +47,12 @@ function completeTurn(fixture: RecoveryFixture, sessionId: string, turnId = "tur
         method: "turn/completed",
         params: {threadId: sessionId, turn: {id: turnId, items: [], status: "completed", error: null, startedAt: null, completedAt: null, durationMs: null}},
     });
+}
+
+async function runTurn(fixture: RecoveryFixture, sessionId: string) {
+    const {prompt} = await startTurn(fixture, sessionId);
+    completeTurn(fixture, sessionId);
+    return prompt;
 }
 
 stubGatewayModelListing(["gpt-test"]);
@@ -486,9 +493,7 @@ describe("app-server recovery", () => {
         await fixture.agent.setSessionConfigOption({sessionId, configId: "mode", value: "read-only"});
         await fixture.agent.setSessionConfigOption({sessionId, configId: "collaboration_mode", value: "plan"});
         expect(fixture.servers).toHaveLength(1);
-        const {prompt} = await startTurn(fixture, sessionId);
-        completeTurn(fixture, sessionId);
-        await prompt;
+        await runTurn(fixture, sessionId);
 
         expect(requestsOf(fixture.current(), "thread/settings/update")).toEqual([expect.objectContaining({
             threadId: sessionId,
@@ -537,6 +542,23 @@ describe("app-server recovery", () => {
         expect(requestsOf(fixture.current(), "thread/resume")).toEqual([]);
     });
 
+    it.each(["succeeds", "fails"])("retries only lost subscriptions after a failed reload (restore %s)", async restore => {
+        const fixture = createRecoveryFixture();
+        const sessionId = await openSession(fixture);
+        fixture.answers.set("thread/read", () => ({thread: {...resumed(sessionId).thread, path: "/work/rollout.jsonl"}}));
+        let attempts = 0;
+        fixture.answers.set("thread/resume", () => ++attempts === 1 || restore === "fails" ? new Error("Resume failed") : resumed(sessionId));
+        await expect(fixture.agent.resumeSession({
+            sessionId, cwd: "/work", mcpServers: [],
+            systemPrompt: {mode: "append", content: [{type: "text", text: "New instructions"}]},
+        })).rejects.toMatchObject({message: expect.stringContaining("Resume failed")});
+        expect(attempts).toBe(2);
+        fixture.answers.delete("thread/resume");
+
+        await runTurn(fixture, sessionId);
+        expect(requestsOf(fixture.current(), "thread/resume")).toHaveLength(restore === "fails" ? 3 : 2);
+    });
+
     it("resumes a session once for concurrent uses after a crash", async () => {
         const fixture = createRecoveryFixture();
         const sessionId = await openSession(fixture);
@@ -545,9 +567,7 @@ describe("app-server recovery", () => {
         const state = fixture.agent.getSessionState(sessionId);
 
         await Promise.all([agent.ensureSessionReady(state), agent.ensureSessionReady(state), fixture.agent.listSessions({})]);
-        const {prompt} = await startTurn(fixture, sessionId);
-        completeTurn(fixture, sessionId);
-        await prompt;
+        await runTurn(fixture, sessionId);
 
         expect(fixture.servers).toHaveLength(2);
         expect(requestsOf(fixture.current(), "thread/resume")).toHaveLength(1);
@@ -582,9 +602,7 @@ describe("app-server recovery", () => {
         expect(fixture.servers).toHaveLength(2);
         expect(requestsOf(fixture.current(), "initialize")).toHaveLength(1);
         expect(requestsOf(fixture.current(), "thread/resume")).toEqual([expect.objectContaining({threadId: sessionId})]);
-        const {prompt} = await startTurn(fixture, sessionId);
-        completeTurn(fixture, sessionId);
-        await prompt;
+        await runTurn(fixture, sessionId);
         expect(requestsOf(fixture.current(), "thread/resume")).toHaveLength(1);
     });
 
@@ -608,9 +626,7 @@ describe("app-server recovery", () => {
             code: 1001,
             message: `Session ${empty} had no messages yet and was lost when the Codex app-server restarted. Start a new session.`,
         });
-        const {prompt} = await startTurn(fixture, "persisted");
-        completeTurn(fixture, "persisted");
-        await expect(prompt).resolves.toMatchObject({stopReason: "end_turn"});
+        await expect(runTurn(fixture, "persisted")).resolves.toMatchObject({stopReason: "end_turn"});
     });
 
     it("keeps a session without messages when providers/set repeats the applied routing", async () => {
@@ -624,9 +640,7 @@ describe("app-server recovery", () => {
 
         // The first providers/set started the app-server with the gateway; the repeat started none.
         expect(fixture.servers).toHaveLength(2);
-        const {prompt} = await startTurn(fixture, sessionId);
-        completeTurn(fixture, sessionId);
-        await expect(prompt).resolves.toMatchObject({stopReason: "end_turn"});
+        await expect(runTurn(fixture, sessionId)).resolves.toMatchObject({stopReason: "end_turn"});
         await fixture.agent.setProvider({...provider, headers: {"X-Key": "rotated"}});
         expect(fixture.servers).toHaveLength(3);
         expect(fixture.launches.at(-1)!.env).toEqual({CODEX_ACP_PROVIDER_HEADER_0: "codex", CODEX_ACP_PROVIDER_HEADER_1: "rotated"});
@@ -1178,12 +1192,39 @@ describe("app-server recovery", () => {
         });
     });
 
-    it.each(["new", "load"] as const)("cleans up session/%s when the app-server dies applying initial config", async method => {
+    it("can resume with replay as the first request after Codex exits", async () => {
+        const fixture = createRecoveryFixture();
+        const connection = new AcpV2Connection(fixture.acp as unknown as AcpV2ClientConnection);
+        await fixture.agent.initializeV2({protocolVersion: 2, info: {name: "test-client", version: "1.0"}}, connection);
+        await fixture.kill();
+
+        await fixture.agent.resumeSessionV2({sessionId: "stored", cwd: "/work", replayFrom: {type: "start"}});
+        expect(fixture.updates()).toContainEqual({sessionId: "stored", update: {sessionUpdate: "replay_complete"}});
+    });
+
+    it("keeps an active session when Codex exits during the MCP startup wait", async () => {
+        const fixture = createRecoveryFixture();
+        const sessionId = await openSession(fixture);
+        fixture.answers.set("thread/read", () => ({thread: {...resumed(sessionId).thread, status: {type: "notLoaded"}}}));
+        const client = (fixture.agent as unknown as {codexAcpClient: CodexAcpClient}).codexAcpClient;
+        const startup = vi.spyOn(client, "awaitMcpServerStartup");
+        const failed = expect(fixture.agent.resumeSession({
+            sessionId, cwd: "/work", mcpServers: [{name: "docs", command: "/bin/docs", args: [], env: []}],
+            _meta: {mcpStartupAwaitTimeoutMs: 5000},
+        })).rejects.toMatchObject({code: 1001, message: expect.stringContaining("SIGKILL")});
+        await vi.waitFor(() => expect(startup).toHaveBeenCalled());
+        await fixture.kill();
+        await failed;
+        await runTurn(fixture, sessionId);
+    });
+
+    it.each(["new", "load", "reopen"] as const)("handles a crash applying initial config during %s", async method => {
         const fixture = createRecoveryFixture();
         await initialize(fixture);
         const client = (fixture.agent as unknown as {codexAcpClient: CodexAcpClient}).codexAcpClient;
         const discard = vi.spyOn(client, "discardSessionSubscription");
         const sessionId = method === "new" ? "thread-new" : "stored";
+        if (method === "reopen") await fixture.agent.resumeSession({sessionId, cwd: "/work", mcpServers: []});
         const params = {cwd: "/work", mcpServers: [], configOptions: [{configId: "collaboration_mode", value: "plan"}]};
         fixture.answers.set("thread/settings/update", () => undefined);
         const setup = method === "new" ? fixture.agent.newSession(params) : fixture.agent.loadSession({...params, sessionId});
@@ -1196,9 +1237,14 @@ describe("app-server recovery", () => {
         await failed;
         await client.waitForSessionNotifications(sessionId);
 
-        expect(discard).toHaveBeenCalledWith(sessionId);
-        expect(() => fixture.agent.getSessionState(sessionId)).toThrow(`Session ${sessionId} not found`);
         expect(fixture.servers).toHaveLength(1);
+        if (method === "reopen") {
+            fixture.answers.delete("thread/settings/update");
+            await runTurn(fixture, sessionId);
+        } else {
+            expect(discard).toHaveBeenCalledWith(sessionId);
+            expect(() => fixture.agent.getSessionState(sessionId)).toThrow(`Session ${sessionId} not found`);
+        }
     });
 
     it("fails the background tasks of every session at the crash, before any of them publishes", async () => {
