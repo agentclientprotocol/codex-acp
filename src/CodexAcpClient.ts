@@ -824,6 +824,7 @@ export class CodexAcpClient {
             sessionId: request.sessionId,
             ...settings,
             threadStatus: response.thread.status,
+            ...((response.thread.forkedFromId || thread?.forkedFromId) && {resumedFork: true}),
             ...sessionHistoryMetadata(response.thread),
             modelProvider: response.modelProvider,
             ...sessionMetadata,
@@ -1333,11 +1334,46 @@ export class CodexAcpClient {
             if (mode === currentMode) break;
             mode = currentMode;
         }
-        return await this.codexClient.runGoalSet({
-            threadId,
-            status: "active",
+        delete session.pendingGoalStart;
+        const params = {
+            threadId, status: "active" as const,
             ...(options.objective !== undefined && {objective: options.objective}),
-        }, options.onTurnStarted, options.onAccepted);
+        };
+        if (options.objective !== undefined || !session.pendingForkGoal) {
+            const completed = await this.codexClient.runGoalSet(params, options.onTurnStarted, options.onAccepted);
+            if (options.objective !== undefined) delete session.pendingForkGoal;
+            return completed;
+        }
+
+        // Keep the start cancellable while waiting to see whether Codex continues the goal itself.
+        const start = Symbol("forkGoalResume");
+        session.pendingGoalStart = start;
+        try {
+            return await this.codexClient.runGoalSet(params, options.onTurnStarted, options.onAccepted, async expected => {
+                const superseded = () => options.signal?.aborted || session.pendingGoalStart !== start
+                    || !session.pendingForkGoal || this.codexClient.runningTurnId(threadId) !== undefined;
+                if (superseded()) return null;
+                const revision = session.goalRevision;
+                const {thread} = await this.codexClient.threadRead({threadId});
+                if (superseded() || thread.status.type !== "idle" || expected.createdAt > thread.createdAt) return null;
+                if (session.pendingForkGoal === "restored") {
+                    // A turn started on the fork has already consumed the deferral. Treat ambiguous
+                    // timestamps conservatively since Codex only exposes whole seconds here.
+                    const {data: [last]} = await this.codexClient.threadTurnsList({
+                        threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded",
+                    });
+                    if (last && (last.startedAt == null || last.startedAt >= thread.createdAt)) return null;
+                }
+                const goal = await this.getGoal(threadId);
+                if (superseded() || session.goalRevision !== revision || !isDeepStrictEqual(goal, expected)) return null;
+                return await this.codexClient.runTurn({
+                    threadId,
+                    input: [{type: "text", text: "Resume pursuing the current goal.", text_elements: []}],
+                }, options.onTurnStarted);
+            });
+        } finally {
+            if (session.pendingGoalStart === start) delete session.pendingGoalStart;
+        }
     }
 
     async pauseGoal(session: SessionState): Promise<void> {
@@ -1348,6 +1384,7 @@ export class CodexAcpClient {
     async clearGoal(session: SessionState): Promise<void> {
         delete session.pendingGoalStart;
         await this.codexClient.runGoalClear({threadId: session.sessionId});
+        delete session.pendingForkGoal;
     }
 
     async awaitMcpServerStartup(
