@@ -124,6 +124,24 @@ describe("ACP v1 root cancellation", () => {
         expect(h.turnInterruptCalls()).toEqual([{threadId: sessionId, turnId}, {threadId: worker, turnId: "late"}]);
     });
 
+    it.each([air, {subagents: {}}])("retries registration of a late child after root cancellation (%#)", async capabilities => {
+        const {prompt} = await delegate(capabilities);
+        await h.agent.cancel({sessionId});
+        h.emit(turnFinished("interrupted"));
+        await expect(prompt).resolves.toMatchObject({stopReason: "cancelled"});
+        let attempts = 0;
+        h.setCodexResponse("turn/interrupt", async () => {
+            if (++attempts === 1) throw new Error("no active turn to interrupt");
+            return {};
+        });
+        h.emit({method: "turn/started", params: {threadId: worker, turn: {...createTurn("inProgress", "late"), rootTurnId: turnId}}});
+        await flush(h);
+        await vi.waitFor(() => expect(h.turnInterruptCalls().slice(1)).toEqual([
+            {threadId: worker, turnId: "late"},
+            {threadId: worker, turnId: "late"},
+        ]));
+    });
+
     it.each(["session/cancel", "request abort"])("cancels the AIR wait after the parent finishes (%s)", async method => {
         const controller = new AbortController();
         const {prompt} = await delegate(air, controller.signal);
