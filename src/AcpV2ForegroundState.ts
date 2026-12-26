@@ -21,7 +21,7 @@ export class AcpV2ForegroundState {
 
     get isIdle(): boolean { return this.activity === "idle"; }
 
-    /** Current state, without replaying a prior stop reason or turn usage. */
+    /** Current state, without replaying a prior stop reason. */
     current(): acpV2.StateUpdate {
         return this.withBackground(this.snapshotState());
     }
@@ -53,7 +53,7 @@ export class AcpV2ForegroundState {
         if (this.activity === "idle" || this.actions.size === 0) await this.update({state: "running"});
     }
 
-    /** Snapshots never repeat completion usage or failure metadata. */
+    /** Snapshots never repeat completion metadata. */
     snapshot(skipIdle = false): Promise<void> {
         if (skipIdle && this.isIdle && !this.background?.()?.length) return this.sending;
         return this.publish(this.snapshotState());

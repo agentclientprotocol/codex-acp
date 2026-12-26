@@ -7,6 +7,8 @@ import {connectAirSession} from "./v2-prompt-harness";
 import {deferred} from "../acp-test-utils";
 import type {Thread, ThreadItem} from "../../app-server/v2";
 
+vi.mock("node:zlib", () => ({createZstdDecompress: undefined}));
+
 const cleanup: (() => void)[] = [];
 afterEach(() => {
     vi.useRealTimers();
@@ -37,13 +39,24 @@ async function transcriptConnection(version: 1 | 2, historyMode: Thread["history
         if (method === "thread/items/list") return {data: [entry(answer)], nextCursor: null, backwardsCursor: null};
         throw new Error(`Unexpected request: ${method}`);
     });
-    const read = (options?: {cancellationSignal?: AbortSignal}) => wire.request(SESSION_BATCH_GET_METHOD, {
-        sessionIds: [thread.id], _meta: {jetbrains: {air: {include: "transcriptTextSnapshot", cwd: directory}}},
+    const read = (options?: {cancellationSignal?: AbortSignal; include?: "transcriptRevision" | "transcriptTextSnapshot"}) => wire.request(SESSION_BATCH_GET_METHOD, {
+        sessionIds: [thread.id], _meta: {jetbrains: {air: {include: options?.include ?? "transcriptTextSnapshot", cwd: directory}}},
     }, options?.cancellationSignal);
     return {...wire, directory, thread, answer, entry, read};
 }
 
 describe.each([1, 2] as const)("_session/batch_get over ACP v%i", version => {
+    it("reads a compressed legacy revision but explains why the snapshot needs zstd", async () => {
+        const {thread, read} = await transcriptConnection(version, "legacy");
+        fs.renameSync(thread.path!, thread.path + ".zst");
+        const revision = await read({include: "transcriptRevision"});
+        expect(revision.sessions[0]._meta.jetbrains.air.transcriptTextSnapshot).toEqual({revision: expect.any(String)});
+
+        await expect(read()).rejects.toMatchObject({
+            code: -32603, message: expect.stringMatching(/zstd.*Node\.js 22\.15.*23\.8/),
+        });
+    });
+
     it.each([
         {historyMode: "paginated", change: "path"},
         {historyMode: "legacy", change: "path"},

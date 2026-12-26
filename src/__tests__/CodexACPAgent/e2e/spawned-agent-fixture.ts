@@ -40,11 +40,23 @@ export interface SpawnedAgentFixture {
         toolCallKind: acp.ToolKind,
     ): acp.RequestPermissionRequest[];
     readSessionUpdates(sessionId: string): acp.SessionUpdate[];
-    readToolCalls(sessionId: string, toolCallKind: acp.ToolKind): acp.ToolCall[];
     dispose(): Promise<void>;
 }
 
 type ConnectionInitializer = (connection: acp.ClientContext) => Promise<void>;
+
+export function initializeClient(connection: acp.ClientContext, meta?: acp.ClientCapabilities["_meta"]) {
+    return connection.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {
+            fs: {readTextFile: true, writeTextFile: true},
+            terminal: true,
+            auth: {_meta: {gateway: true}},
+            ...(meta && {_meta: meta}),
+        },
+        clientInfo: {name: "vitest", version: "1.0.0"},
+    });
+}
 
 export async function createSpawnedAgentFixture(
     initializeConnection: ConnectionInitializer,
@@ -111,7 +123,6 @@ class RecordingClient {
     private readonly availableCommandsBySessionId = new Map<string, acp.AvailableCommand[]>();
     private readonly permissionRequestsBySessionId = new Map<string, acp.RequestPermissionRequest[]>();
     private readonly updatesBySessionId = new Map<string, acp.SessionUpdate[]>();
-    private readonly toolCallsBySessionId = new Map<string, acp.ToolCall[]>();
     private permissionResponder: PermissionResponder = () => ({
         outcome: {outcome: "cancelled"},
     });
@@ -143,13 +154,6 @@ class RecordingClient {
             return;
         }
 
-        if (params.update.sessionUpdate === "tool_call") {
-            const toolCalls = this.toolCallsBySessionId.get(params.sessionId) ?? [];
-            toolCalls.push(params.update);
-            this.toolCallsBySessionId.set(params.sessionId, toolCalls);
-            return;
-        }
-
         if (params.update.sessionUpdate !== "agent_message_chunk" || params.update.content.type !== "text") {
             return;
         }
@@ -176,11 +180,6 @@ class RecordingClient {
     ): acp.RequestPermissionRequest[] {
         const requests = this.permissionRequestsBySessionId.get(sessionId) ?? [];
         return requests.filter((request) => request.toolCall.kind === toolCallKind);
-    }
-
-    readToolCalls(sessionId: string, toolCallKind: acp.ToolKind): acp.ToolCall[] {
-        const toolCalls = this.toolCallsBySessionId.get(sessionId) ?? [];
-        return toolCalls.filter((toolCall) => toolCall.kind === toolCallKind);
     }
 }
 
@@ -296,10 +295,6 @@ class SpawnedAgentFixtureImpl implements SpawnedAgentFixture {
 
     readSessionUpdates(sessionId: string): acp.SessionUpdate[] {
         return this.client.readSessionUpdates(sessionId);
-    }
-
-    readToolCalls(sessionId: string, toolCallKind: acp.ToolKind): acp.ToolCall[] {
-        return this.client.readToolCalls(sessionId, toolCallKind);
     }
 
     async dispose(): Promise<void> {

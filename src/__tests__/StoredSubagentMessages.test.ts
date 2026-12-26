@@ -77,11 +77,11 @@ it("reads the current turn live and scans the prefix only once when replay needs
         await transcript.refresh("turn");
         expect(transcript.before("answer").map(message => message.id)).toEqual(["current"]);
         expect(transcript.sent.get("call")?.text).toBe("current reply");
-        expect(read.mock.calls.map(call => call[2]?.start)).toEqual([Buffer.byteLength(prefix)]);
+        expect(read.mock.calls.map(call => call[1]?.start)).toEqual([Buffer.byteLength(prefix)]);
         await Promise.all([transcript.refresh(), transcript.refresh()]);
         expect(transcript.before("old-answer").map(message => message.id)).toEqual(["previous"]);
         await transcript.refresh("old");
-        expect(read.mock.calls.map(call => call[2]?.start)).toEqual([Buffer.byteLength(prefix), 0]);
+        expect(read.mock.calls.map(call => call[1]?.start)).toEqual([Buffer.byteLength(prefix), 0]);
 
         const olderTurn = new StoredSubagentMessages("worker", path);
         await olderTurn.refresh("turn");

@@ -63,16 +63,19 @@ Only these differences are allowed:
 - Bug fixes: a unique MCP startup tool call id, the result of a dynamic tool in `content`,
   no output after a tool call ended, a terminal status for a replayed image generation,
   the command as the title of a command approval, `<server>: <tool>` as the title of an MCP tool call,
-  and edited file paths in the tool call's standard `locations`.
+  edited file paths in the tool call's standard `locations`,
+  and the command that Codex runs in the `rawInput` of a command and of its approval.
 - Feature changes for every client: the `/mcp` command has a new description and an input hint.
   The adapter advertises [`auth.status`](auth-status.md) and sends `auth/status_update` alongside the legacy `_auth/status_update`.
-  Session `configOptions` list model, reasoning effort, Fast mode, Ultrafast mode, permissions mode, and collaboration mode
+  Session `configOptions` list model, reasoning effort, speed (Standard, Fast, Ultrafast), permissions mode, and collaboration mode
   in that order, omitting unavailable options.
-  The first recorded text prompt starts automatic naming during the turn. Its text supplies the fallback title if generation or saving fails.
+  The adapter advertises [ephemeral sessions](ephemeral-sessions.md) to every client.
+  V1 clients that opt in to [per-call token usage](token-usage.md) receive `token_usage` updates in place of the deprecated `PromptResponse.usage` field.
+  The first recorded text prompt starts automatic naming in a persistent session. Its text supplies the fallback title if generation or saving fails, and the display title in an ephemeral session.
 - The client gets no AIR-only key.
   That is no `_meta.jetbrains.air` key and none of the earlier keys in [Removed keys](#removed-keys).
-- The output of a command arrives once, in the chunks or in `content`, as [Zed conventions](#zed-conventions) describe.
-  The adapter no longer repeats it in `rawOutput.formatted_output`.
+- The adapter [recovers missing command output at exit](#output-at-exit).
+  It never repeats the output in `rawOutput.formatted_output`.
 
 The keys of Zed, of upstream ACP, and of other JetBrains teams stay as they were.
 See [JetBrains shared keys](#jetbrains-shared-keys) and [Zed conventions](#zed-conventions).
@@ -259,13 +262,13 @@ The adapter keeps them where they are.
 
 | Key | Where | Meaning |
 | --- | --- | --- |
-| `terminal_output_delta` | client `initialize` `clientCapabilities._meta.terminal_output_delta: true`; tool call `_meta.terminal_output_delta = {terminal_id, data}` | The client appends each chunk of command output. AIR gets it only when it declares it. A client that is not AIR also gets it when it declares no other channel, see [Zed conventions](#zed-conventions). |
-| `terminal_input` | tool call `_meta.terminal_input = {terminal_id, data}` | Text that was written to the stdin of a running command. It is not output. Only AIR gets it. |
+| `terminal_output_delta` | `clientCapabilities._meta.terminal_output_delta: true` in `initialize`, then `_meta.terminal_output_delta = {terminal_id, data}` on tool call updates | Append each chunk of command output. See [Zed conventions](#zed-conventions) for defaults. |
+| `terminal_input` | Tool call update `_meta.terminal_input = {terminal_id, data}` | Text written to a running command's standard input. Only AIR on ACP v1 receives this field. |
 | `mcp_output_delta` | tool call `_meta.mcp_output_delta = {data}` | MCP progress text to append, trimmed. AIR does not get it. |
 | `is_mcp_tool_call` | tool call `_meta.is_mcp_tool_call: true` | Identifies an MCP tool call even when the first report is its completion. |
 | `is_mcp_tool_approval` | `session/request_permission` request `_meta.is_mcp_tool_approval: true` | The permission request approves an MCP tool call. |
 | `steering` | `initialize` response `_meta.steering = {supported: true}` | The agent accepts `_session/steering` for a running turn; see [session steering](steering.md). |
-| `quota` | `PromptResponse._meta.quota` | Token usage of the whole turn, the same counts as `PromptResponse.usage`: `token_count` and one `model_usage` entry for the current model, or `null` and `[]` when Codex reported no usage for the prompt, as for a prompt that started no turn. |
+| `quota` | `PromptResponse._meta.quota` | [Prompt totals](token-usage.md#prompt-totals) in `token_count` and one `model_usage` entry for the current model. When Codex reports no usage these are `null` and `[]`. |
 | `authStatus` | `initialize` response `agentCapabilities._meta.authStatus` | The agent pushes `_auth/status_update`. The object carries no payload. |
 
 ## Auth source display
@@ -282,54 +285,64 @@ The configured friendly `name`, URL, host and route are not checked. An unused p
 
 ## Zed conventions
 
-The adapter keeps these Zed conventions for every client:
+On ACP v1, a shell command starts with `content: [{type: "terminal", terminalId}]` and
+`_meta.terminal_info = {cwd, terminal_id}`. The terminal ID matches the tool call ID.
+The final update carries `_meta.terminal_exit = {exit_code, signal: null, terminal_id}`.
 
-- A command tool call has `content: [{type: "terminal", terminalId}]` and `_meta.terminal_info = {cwd, terminal_id}`.
-- The end of a command sends `_meta.terminal_exit = {exit_code, signal: null, terminal_id}`.
+Set a flag in `clientCapabilities._meta` during `initialize` to choose where to receive output.
+Both keys carry `{terminal_id, data}`. Append each `data` string in arrival order.
 
-The terminal id is the tool call id.
+- `terminal_output_delta: true` selects `_meta.terminal_output_delta` and takes precedence if both flags are set.
+- `terminal_output: true` selects `_meta.terminal_output` for commands with a terminal. Zed uses this flag.
+- With neither flag, AIR receives no terminal output. Other clients default to `_meta.terminal_output_delta`.
 
-The output of a command goes to the client once. The chunk channel follows the declaration of the client:
+AIR receives standard input separately in `_meta.terminal_input`. Other clients see it as a chunk
+on its own line (`\n<stdin>\n`) when streaming is enabled.
 
-- A client that declares `terminal_output_delta` gets the output chunks of every command in `_meta.terminal_output_delta`.
-- Otherwise, a client that declares `terminal_output` gets output chunks in `_meta.terminal_output = {terminal_id, data}`
-  for a command that shows a terminal. Zed declares `terminal_output: true` and `terminal-auth: true`.
-  Zed shows `terminal_output` only in a terminal, so a read, search, or list command has no chunk channel.
-- A client that is not AIR and declares neither gets every output chunk in `_meta.terminal_output_delta`.
-  This is the behavior of the adapter before the tool call contract.
-- AIR that declares neither gets no output chunks.
+Zed also declares `terminal-auth`. This adapter offers no such authentication method.
 
-A client that is not AIR gets the output of a command in one of two ways:
+On ACP v2, all clients receive native terminal updates regardless of the v1 flags.
+Decode `terminal_output_chunk.data` and `terminal_update.output.data` from base64.
+The final `terminal_update` includes `exitStatus`.
 
-- With a chunk channel, the output goes only to the chunks. Output that did not stream goes in one chunk at the end,
-  also for a replayed command. The text that was written to the stdin of a command goes to the chunks as `\n<stdin>\n`.
-- Without a chunk channel, the whole output goes once to `content` as text at the end.
-- The end of a command without a terminal carries `rawOutput = {exit_code}`. A terminal command sends its exit in `terminal_exit`.
-  No client gets `rawOutput.formatted_output`: Zed shows `rawOutput` only when `content` is empty, and the chunks or `content` hold the output already.
+### Output at exit
 
-AIR gets the output of a command that shows a terminal in `_meta.terminal_output_delta`, and stdin in `_meta.terminal_input`.
-It gets the output of a read, search, or list command once, as `rawOutput` text at the end.
-AIR stores `rawOutput` text as an output stream and moves a large one to a file.
+A command can print its first lines before Codex starts streaming. The adapter compares the length
+of the final text with the total length of the output chunks, excluding standard input.
+For commands that support streaming, the final update depends on how much text arrived.
 
-This adapter offers no `terminal-auth` authentication method.
+| Output received before exit | ACP v1 | ACP v2 |
+| --- | --- | --- |
+| None, including during replay | Append the final text as one chunk if present. | Display `terminal_update.output` if present. |
+| Some text, shorter than the final result | Replace the tool call's `content` with the final text. | Replace the terminal contents with `terminal_update.output`. |
+| At least as long as the final text | Keep the streamed output. | Keep the streamed output. |
+
+Appending the full text to a partial stream would repeat lines. Keeping a longer stream also preserves
+output when Codex truncates the final result.
+
+### Commands without a terminal
+
+A single file read, search, or directory listing has no terminal.
+
+- AIR on ACP v1 receives the file path without the file contents. For searches and directory listings,
+  the adapter sends nonempty results in `rawOutput` at completion.
+- Other clients receive `rawOutput = {exit_code}`. Clients using `_meta.terminal_output_delta` receive
+  chunks. All others, including ACP v2 clients, receive any nonempty output in `content` at completion.
 
 ## Tool call contract
 
-AIR gets this contract. Each fact goes in exactly one field.
-A client that is not AIR keeps the fields of the adapter before this contract,
-see [Codex items and ACP fields](#codex-items-and-acp-fields).
+This contract applies to AIR on ACP v1. For a comparison with other clients, see
+[Codex items and ACP fields](#codex-items-and-acp-fields).
 
-| Fact | The only field that carries it |
+| Fact | Where to find it |
 | --- | --- |
 | Tool parameters | `rawInput`, once they are complete, and again only when they change |
 | File text of an edit | the diff in `content`, a patch when `diffPatch` is negotiated, never also in `rawInput` |
 | Result to show (review verdict, tool text) | `content` |
 | Result without a display form (MCP result and error, elicitation action) | `rawOutput` |
-| Command output | the chunk channel of a command with a terminal. Read, search, and list output as `rawOutput` text at the end |
+| Command output | Terminal chunks with [recovery at exit](#output-at-exit). [Commands without a terminal](#commands-without-a-terminal) omit file contents and return search and directory results in `rawOutput`. |
 | MCP progress | none, AIR does not show it |
 | Status, title, kind, locations | the field itself, only when it changes |
-
-Rules:
 
 - An update carries only the fields that changed since the last report of that tool call.
 - Input is never copied into `title` or `_meta`, with one exception.
@@ -339,7 +352,7 @@ Rules:
   AIR with `rawInputRendering` gets no copy of it in `content`.
   AIR without `rawInputRendering` gets one display copy of that input in `content`.
 - Output is never copied into `rawOutput` when it is in `content`.
-  Output is never copied into `content` when it is in the terminal channel.
+  A complete terminal stream needs no copy in `content`.
 - `title` is a short label. It is not the output.
 - Streamed message text is not sent again in full when the complete message arrives. This applies to subagents too.
 
@@ -348,8 +361,7 @@ Rules:
 - A `ToolReporter` per Codex item type reads the event once and produces `ToolFacts`.
 - One `AcpToolCallRenderer` turns the facts into ACP fields.
   It reads the client choices from one `ClientCapabilities` object.
-- `ToolFacts.standard` holds the fields of a client that is not AIR, where they differ from the contract fields.
-  The renderer applies them for such a client and sends it no AIR key.
+- `ToolFacts.standard` supplies overrides for all ACP v2 clients and for ACP v1 clients other than AIR.
 - A changed-field filter drops the fields that an earlier report of the same tool call already sent.
   It applies to the top-level fields for every client.
   It drops an unchanged `_meta` key only for AIR, because ACP defines no merge for `_meta` keys.
@@ -358,14 +370,12 @@ Rules:
 
 ## Codex items and ACP fields
 
-The table shows the fields that differ between AIR and the other clients.
-A field that the table does not name is the same for every client.
-The other clients get the same fields as before the AIR extensions.
+This table compares AIR with other ACP v1 clients. Fields omitted from the table are the same for both.
 
 | Codex item | AIR | Other clients |
 | --- | --- | --- |
-| `commandExecution` with one `read`, `search`, or `listFiles` action | `kind` `read` or `search`, a title that names the path or the query, `locations`. No terminal. The whole output is `rawOutput` text at completion, from `aggregatedOutput`. No chunks. | The same start. The output follows [Zed conventions](#zed-conventions): chunks, or `content` text at completion. |
-| Any other `commandExecution` | `kind: execute`, `title` is the command, `rawInput = {command, cwd}`, a terminal. Output streams to `_meta.terminal_output_delta`. Stdin goes to `_meta.terminal_input`. The end sends `_meta.terminal_exit`. With `asyncTasks`, a command that keeps running gets `_meta.jetbrains.air.asyncTasks.backgrounded`. | The same start. Output and stdin follow [Zed conventions](#zed-conventions). The output goes only to the chunks. |
+| `commandExecution` with one `read`, `search`, or `listFiles` action | `kind` is `read` or `search`. The title names the path or query. File reads include `locations` and omit file contents. Searches and directory listings return nonempty results in `rawOutput`. | The same start. See [commands without a terminal](#commands-without-a-terminal) for output and exit codes. |
+| Any other `commandExecution` | `kind: execute` with a terminal. The title omits the shell wrapper. `rawInput = {command, cwd}` preserves the command Codex runs. See [Zed conventions](#zed-conventions) for input, output, and exit status. With `asyncTasks`, a command that keeps running gets `_meta.jetbrains.air.asyncTasks.backgrounded`. | The same start. Output and stdin follow [Zed conventions](#zed-conventions). |
 | `fileChange` | `kind: edit`, `title: "Editing files"`. With `diffPatch`, one `diff` block per changed file carries a Git patch. Without a patch, see [Fallback](#fallback): one block per hunk of an update, the whole text of an added or a deleted file. The block has `_meta.kind` `add`, `update`, or `delete`. | The same, without a patch. |
 | `mcpToolCall` | `kind: execute`, `title: "<server>: <tool>"`, `rawInput = {server, tool, arguments}`, `_meta.is_mcp_tool_call`. No `content`. `rawOutput = {result, error}` with the whole Codex result and error. AIR shows the text of `result` and `error.message`. No progress. | The same. The progress text goes to `_meta.mcp_output_delta`, trimmed. |
 | `dynamicToolCall` | `name`, `kind: execute`, `title` is the tool, `rawInput = {arguments}`. The content items go to `content`. | The same. |
@@ -374,6 +384,7 @@ The other clients get the same fields as before the AIR extensions.
 | Guardian approval review | `toolCallId: guardian_assessment:<reviewId>`, `kind: think`, `title: "Guardian Review"`, `rawInput = {action}`. The verdict goes to `content`. Without `rawInputRendering`, one `Action: ...` text in `content`. | One text in `content` with the status, the action, the risk, the authorization, and the rationale. The start has the whole Codex event in `rawInput`, a later report in `rawOutput`. |
 | MCP elicitation shown as a permission | A standalone tool call with `rawInput = {serverName, description, schema}` or `{serverName, description, url}`. Without `rawInputRendering`, one copy of the question in `content`. | The same, with the question in `content`. |
 | `webSearch` | `kind: search`, a title that names the query or the page, `rawInput = {query, action}`. | A live report has `rawInput = {type, id, query, action}`. |
+| `sleep` | `kind: other`, a title such as `Sleep 60s` or `Sleep 500ms`, and `rawInput = {durationMs}`. A live call goes from `in_progress` to `completed`. Replay sends one completed call. | The same. |
 | `imageGeneration` | `kind: other`, `title: "Image generation"`. The revised prompt and the image go to `content`. A saved image without data goes to `content` as a resource link. | The start has `rawInput = {id}`. The end has `rawOutput = {status, revisedPrompt, result, savedPath}`, and no resource link. |
 | `plan` item (the Markdown plan of plan mode) | With `planContentDelta`, appended text in `plan_update`. | `plan_update` snapshots when the client shows plans. Otherwise the whole plan in one `agent_message_chunk` when the plan item completes. |
 | Turn plan (`turn/plan/updated`) | `plan_update` with an `items` plan when the client shows plans, otherwise standard `plan` with entries. See [Plans](plans.md). | The same. |
@@ -555,6 +566,10 @@ The `toolCall` is an ACP `ToolCallUpdate`. The client merges it into the stored 
 
 - The request always carries `toolCallId`. Except for approvals of started MCP tool calls, it also carries `title` and `rawInput`.
 - `rawInput` holds the structured command, working directory, URL, or permission profile.
+  The command is the one that Codex sends for this approval, unchanged, with its shell wrapper. Only the title drops the wrapper.
+  For a command approval it is the tool call's `rawInput.command`.
+  A subcommand or stdin approval can name another command under the same `toolCallId`.
+  A read, search, or list tool call has no `rawInput`, and the request omits a `cwd` that Codex does not send.
 - `locations` holds the affected paths when Codex supplies them.
 - `content` holds details that do not fit a location, such as a network host, a filesystem glob, or a special Codex scope.
 - When the client already has the command or file-change tool call, the request omits `status` and `kind`.
@@ -960,9 +975,17 @@ They are not assistant text and not temporary banners.
 ### Activation
 
 The extension is active when the client declares `sessionFailure`, on ACP v1 or v2.
-Without it, the adapter keeps the legacy behavior:
-JSON-RPC errors, `Warning:` and `Config warning:` text chunks, and `session_info_update._meta.codex.error`.
 With it, a failed prompt is reported as described in [Prompt failures](#prompt-failures).
+
+Without it, ACP v1 rejects `session/prompt` when the active turn fails, even if only `turn/completed`
+reports the failure. A terminal error notification still appears as readable agent text. Retries and
+errors from other turns do not fail the prompt. Authentication and quota failures keep their own codes;
+other turn failures return `-32603` with `error.data.message: "Codex turn failed."` and, when recognized,
+`error.data.codexErrorInfo` (a code or a transport error with only its `httpStatusCode`). The rejection
+does not copy provider messages or diagnostic details. ACP v2 uses its standard error outcome.
+
+Without typed failures, warnings still use `Warning:` and `Config warning:` text chunks, and retries
+and unrelated errors use `session_info_update._meta.codex.error`.
 
 A client can also declare the ACP `clientCapabilities.session.notices`.
 Then a `warning`, `configWarning`, or `deprecationNotice` notification goes out as an ACP `notice` session update.
@@ -1372,6 +1395,8 @@ Ordinary list and batch requests contain no transcript text.
 
 The adapter reads paginated items through the app-server. Legacy history uses a bounded full-history read.
 Archived and old sessions remain eligible, including compressed rollouts.
+For a zstd-compressed legacy rollout, `transcriptTextSnapshot` requires Node.js 22.15+ on 22.x or 23.8+.
+Without zstd support, the request returns `-32603` with the required Node.js versions. `transcriptRevision` still works.
 The projection excludes tools, reasoning, and non-text input.
 Assistant text is converted as in the chat: file citations become Markdown links resolved in the thread's directory,
 and the `<heartbeat>` block that a Codex App automation adds at the end of its answer is omitted.
@@ -1537,7 +1562,10 @@ It adds this object to the `session/fork` request:
 ## Session rewind
 
 AIR edits a user message by removing that message and everything after it from the Codex thread, in the same session: same session id, no fork.
-`_session/rewind` asks the agent for that, at a [session cursor](session-cursors.md):
+`_session/rewind` asks the agent for that, at a [session cursor](session-cursors.md).
+ACP v2 has a standard [`session/rewind`](session-rewind.md) method. The AIR extension returns `rewound: false` when work is running and sends no `session_rewound` update.
+
+The request:
 
 ```json
 { "sessionId": "0f7c…", "cursorId": "before:<turn id>" }
@@ -1548,7 +1576,7 @@ The client keeps its own history then.
 
 - ACP v1 only. The agent lists `sessionRewind` in its `initialize` capabilities only for an AIR client that declares it. Every other client, and every ACP v2 client, gets the method not found (`-32601`).
 - `cursorId` is a cursor that the session announced with the `rewind` capability: the cursor before a turn that starts with a visible user message.
-  The agent adds `rewind` to a cursor only for a declared v1 client, and only when the thread has paginated history and is not ephemeral: Codex cannot revert another thread. Other cursors keep `{ "fork": {} }`, and a request that names one fails with `-32602`.
+  The agent adds `rewind` to a cursor on v1 only for an AIR client that declares `sessionRewind` and only when the thread has paginated, persistent history. Other cursors keep `{ "fork": {} }`, and a request that names one fails with `-32602`. Ephemeral sessions have no cursors.
   The first turn has no cursor, so a client offers no edit for it.
 - The cut removes the cursor's turn and every later turn. The session no longer announces those cursors, and a request that names one fails with `-32602` as an unknown cursor.
 - A live v1 prompt is not reported to the client that sent it, so its cursor is anchored `after` the last entity that the client holds.
@@ -1560,7 +1588,7 @@ The client keeps its own history then.
 
 | `reason`          | When                                                                                                                                                                                                      |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `busy`            | A prompt runs, is queued or starts, Codex runs a turn that no prompt started (such as a goal continuation), or a steering request or a system prompt update is in flight. AIR stops the turn before it sends the request. |
+| `busy`            | A prompt runs, is queued or starts, Codex runs a turn that no prompt started (such as a goal continuation), or a steering request, system prompt update or MCP server reload is in flight. AIR stops the turn before it sends the request. |
 | `backgroundWork`  | A background terminal command or a native subagent runs. The reload of the thread would kill it.                                                                                                         |
 | `providerRefused` | `thread/revert` failed and the turn is still in the thread. The conversation is as it was.                                                                                                               |
 

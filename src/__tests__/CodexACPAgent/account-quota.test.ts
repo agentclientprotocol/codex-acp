@@ -22,8 +22,8 @@ function updates(h: PromptSession) {
 }
 
 const primary = {usedPercent: 100, windowDurationMins: 300, resetsAt: 300};
-const secondary = {usedPercent: 100, windowDurationMins: 10080, resetsAt: 900};
-const blocked = bucket({primary, secondary, rateLimitReachedType: "rate_limit_reached"});
+const weekly = {usedPercent: 100, windowDurationMins: 10080, resetsAt: 900};
+const blocked = bucket({primary, secondary: weekly, rateLimitReachedType: "rate_limit_reached"});
 const creditCap = {unit: "usd" as const, used: "5.25", limit: "5", remainingPercent: 0, resetsAt: 600};
 const quotaError = {message: "Allowance exhausted", codexErrorInfo: "usageLimitExceeded", additionalDetails: null, misalignment: null};
 
@@ -50,11 +50,26 @@ describe.each([1, 2] as const)("ACP v%s account quota", version => {
     let h: PromptSession;
     afterEach(() => h?.connection.close());
 
+    it("labels each quota window by its duration even when the weekly limit is primary", async () => {
+        h = await connectSession(version);
+        h.setCodexResponse("account/rateLimits/read", async () => read(bucket({primary: weekly})));
+        const status = await h.request(methods.agent.quota.status, {});
+        expect(status.pools[0].meters).toMatchObject([
+            {meterId: "primary", window: "P7D", label: "Weekly limit"},
+        ]);
+
+        h.emit({method: "account/rateLimits/updated", params: {rateLimits: blocked}});
+        await vi.waitFor(() => expect(updates(h).at(-1)?.pools[0]?.meters).toMatchObject([
+            {meterId: "primary", window: "PT5H", label: "5h limit"},
+            {meterId: "secondary", window: "P7D", label: "Weekly limit"},
+        ]));
+    });
+
     it("merges a newer push with an overlapping read, drops removed pools, and suppresses duplicate updates", async () => {
         h = await connectSession(version, {openSession: false});
         expect((version === 1 ? h.initialize.agentCapabilities : h.initialize.capabilities).quota).toEqual({});
         const base = bucket({primary: {...primary, usedPercent: 10}, credits: {hasCredits: true, unlimited: false, balance: "4.75"}});
-        const fast = bucket({limitId: "fast", limitName: "Fast", secondary});
+        const fast = bucket({limitId: "fast", limitName: "Fast", secondary: weekly});
         const reading = deferred<GetAccountRateLimitsResponse>();
         const fetch = vi.fn(() => reading.promise);
         h.setCodexResponse("account/rateLimits/read", fetch);

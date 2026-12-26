@@ -3,7 +3,7 @@ import {RequestError} from "@agentclientprotocol/sdk/unstable";
 import type {SubagentUpdate} from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type {ServerNotification} from "../../app-server";
 import {
-    connectSession, createThread, createTurn, cwd, itemStarted, sessionId, turnCompleted, turnStarted, type PromptSession,
+    agentMessageDelta, commandExecutionItem, connectSession, createThread, createTurn, cwd, itemStarted, sessionId, turnCompleted, turnStarted, type PromptSession,
 } from "./v2-prompt-harness";
 import {expectConformingV2SessionUpdates} from "./v2-session-update-guard";
 
@@ -35,6 +35,9 @@ describe.each([1, 2] as const)("ACP v%s direct child cancellation", version => {
         h.emit(on(thread, turnStarted(turn)));
         await vi.waitFor(() => expect(cancellable(thread)).toBe(true));
     }
+    function rejectNextInterrupt(message: string) {
+        h.setCodexResponse("turn/interrupt", vi.fn().mockRejectedValueOnce(new Error(message)).mockResolvedValue({}));
+    }
     const load = () => h.request(version === 1 ? "session/load" : "session/resume", {
         sessionId, cwd, mcpServers: [], ...(version === 2 ? {replayFrom: {type: "start"}} : {}),
     });
@@ -48,11 +51,20 @@ describe.each([1, 2] as const)("ACP v%s direct child cancellation", version => {
         await connect();
         await start();
         await start("sibling");
+        const terminate = vi.fn(async () => ({terminated: true}));
+        h.setCodexResponse("thread/backgroundTerminals/terminate", terminate);
+        h.setCodexResponse("thread/backgroundTerminals/list", async () => ({
+            data: [{itemId: "command", processId: "42", command: "sleep 12"}], nextCursor: null,
+        }));
+        for (const thread of ["worker", "sibling"]) {
+            h.emit(on(thread, itemStarted({...commandExecutionItem("command"), processId: "42"}, `${thread}-turn`)));
+        }
         await expect(h.request("session/close", {sessionId: id("worker")})).rejects.toMatchObject({code: -32602});
         await expect(h.request("session/prompt", {sessionId: id("worker"), prompt: [{type: "text", text: "No"}]}))
             .rejects.toMatchObject({code: -32602});
         await h.cancel(id("worker"));
         await vi.waitFor(() => expect(h.turnInterruptCalls()).toEqual([{threadId: "worker", turnId: "worker-turn"}]));
+        await vi.waitFor(() => expect(terminate).toHaveBeenCalledExactlyOnceWith({threadId: "worker", processId: "42"}));
         expect(roster().some(update => update.state != null && (update.state as {state: string}).state === "idle")).toBe(false);
         h.emit({method: "turn/completed", params: {threadId: "worker", turn: createTurn("interrupted", "worker-turn")}});
         await vi.waitFor(() => expect(capabilities()?.cancel).toBeNull());
@@ -102,6 +114,37 @@ describe.each([1, 2] as const)("ACP v%s direct child cancellation", version => {
                 await expect(approval).resolves.toEqual({decision: "accept"});
             }
         } finally { answer?.(); }
+    });
+
+    it.each([
+        {target: "child", error: "expected active turn id worker-turn but found older-turn"},
+        {target: "parent", error: "no active turn to interrupt"},
+    ])("retries the interrupt for the same turn when cancelling the $target", async ({target, error}) => {
+        await connect();
+        h.emit(turnStarted());
+        await start();
+        rejectNextInterrupt(error);
+
+        await h.agent.cancel({sessionId: target === "parent" ? sessionId : id("worker")});
+        const workerTurn = {threadId: "worker", turnId: "worker-turn"};
+        expect(h.turnInterruptCalls().filter(call => call.threadId === "worker")).toEqual([workerTurn, workerTurn]);
+    });
+
+    it("drops a pending retry when the child starts another turn", async () => {
+        await connect();
+        await start();
+        rejectNextInterrupt("no active turn to interrupt");
+
+        vi.useFakeTimers();
+        try {
+            const cancellation = h.agent.cancel({sessionId: id("worker")});
+            await vi.advanceTimersByTimeAsync(0);
+            h.emit(on("worker", turnCompleted("worker-turn")));
+            h.emit(on("worker", turnStarted("next-turn")));
+            await vi.advanceTimersToNextTimerAsync();
+            await cancellation;
+            expect(h.turnInterruptCalls()).toEqual([{threadId: "worker", turnId: "worker-turn"}]);
+        } finally { vi.useRealTimers(); }
     });
 
     it("withdraws only selected requests and rejects an accepted late reply", async () => {
@@ -185,17 +228,15 @@ describe.each([1, 2] as const)("ACP v%s direct child cancellation", version => {
         } finally { release(); }
     });
 
-    it("allows retry after an interrupt failure without fabricating cancellation", async () => {
+    it("waits for another cancellation request after a non-retryable error", async () => {
         await connect();
         await start();
-        let attempted = false;
-        h.setCodexResponse("turn/interrupt", async () => { attempted = true; throw new Error("Provider stop failed"); });
-        await h.cancel(id("worker"));
-        await vi.waitFor(() => expect(attempted).toBe(true));
+        rejectNextInterrupt("Provider stop failed");
+        await h.agent.cancel({sessionId: id("worker")});
+        expect(h.turnInterruptCalls()).toHaveLength(1);
+        await h.agent.cancel({sessionId: id("worker")});
         await flush(h);
-        h.setCodexResponse("turn/interrupt", async () => ({}));
-        await h.cancel(id("worker"));
-        await vi.waitFor(() => expect(h.turnInterruptCalls()).toHaveLength(2));
+        expect(h.turnInterruptCalls()).toHaveLength(2);
         expect(roster().some(update => update.state != null
             && (update.state as {stopReason?: string}).stopReason === "cancelled")).toBe(false);
     });
@@ -281,7 +322,13 @@ describe.each([1, 2] as const)("ACP v%s direct child cancellation", version => {
         await flush(h);
         // V2 includes the tentative snapshot before the response, but its control never becomes effective.
         expect(grants()).toBe(beforeGrants + (version === 2 ? 1 : 0));
+        expect(cancellable()).toBe(false);
         expect(h.turnInterruptCalls()).toEqual([]);
+        // The child's work still reaches the client.
+        h.emit(on("worker", agentMessageDelta("Still working", "worker-turn")));
+        await vi.waitFor(() => expect(h.scopedUpdates).toContainEqual({
+            sessionId: id("worker"), update: expect.objectContaining({sessionUpdate: "agent_message_chunk"}),
+        }));
     });
 
     it("suspends old grants even when setup fails before touching the provider", async () => {

@@ -37,6 +37,10 @@ export type CursorEntity =
 /** The side of its {@link CursorEntity} that a cursor lies on. */
 export type CursorAnchor = CursorEntity & {position: "before" | "after"};
 
+export function afterEntity(entity: CursorEntity): CursorAnchor {
+    return {...entity, position: "after"};
+}
+
 export function cursorIdForTurn(turnId: string): string {
     return `${BEFORE_TURN}${turnId}`;
 }
@@ -52,11 +56,6 @@ export function turnIdOfCursor(cursorId: string): string | null {
 export function clientSupportsCursors(capabilities?: ClientCapabilities | null): boolean {
     const cursors = capabilities?.session?.cursors;
     return typeof cursors === "object" && cursors !== null && !Array.isArray(cursors);
-}
-
-/** `update` with the `rewind` capability added: the cursor is also a position that `_session/rewind` accepts. */
-export function withRewindCapability(update: CursorUpdate): CursorUpdate {
-    return {...update, capabilities: {...update.capabilities, rewind: {}} as NonNullable<CursorUpdate["capabilities"]>};
 }
 
 /** The cursor before the turn `turnId`, placed by `anchor`. */
@@ -121,6 +120,7 @@ export class LastReportedEntity {
             case "config_option_update":
             case "session_info_update":
             case "usage_update":
+            case "token_usage":
             case "cursor_update":
             case "tool_call_update":
             case "subagent_spawned":
@@ -138,12 +138,6 @@ export class LastReportedEntity {
             case "session_message":
                 break;
         }
-    }
-
-    /** The position after the last entity of the session, or `null` if the client holds none. */
-    after(sessionId: string): CursorAnchor | null {
-        const entity = this.bySession.get(sessionId);
-        return entity ? {...entity, position: "after"} : null;
     }
 
     /** The last entity of the session that the client holds, if any. */
@@ -170,7 +164,7 @@ export class LastReportedEntity {
         else this.bySession.delete(sessionId);
         if (!records?.has(cursorId)) return;
         let cut = false;
-        for (const id of [...records.keys()]) {
+        for (const id of records.keys()) {
             cut ||= id === cursorId;
             if (cut) records.delete(id);
         }

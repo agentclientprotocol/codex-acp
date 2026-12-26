@@ -6,6 +6,7 @@ import {
     connectSession,
     createTurn,
     createThread,
+    createThreadGoal,
     userMessageItem,
     itemStarted,
     itemCompleted,
@@ -21,26 +22,12 @@ import {
     type TranscriptEntry,
 } from './v2-prompt-harness';
 import type {ServerNotification} from '../../app-server';
-import type {CodexErrorInfo, ErrorNotification, ThreadGoal, TurnCompletedNotification} from '../../app-server/v2';
+import type {CodexErrorInfo, ErrorNotification, TurnCompletedNotification} from '../../app-server/v2';
 import {expectConformingV2SessionUpdates} from './v2-session-update-guard';
 import {CodexAcpServer} from '../../CodexAcpServer';
 import {deferred} from '../acp-test-utils';
 
 const typedFailureCapabilities = {_meta: {jetbrains: {air: {version: 1, capabilities: ["sessionFailure"]}}}};
-
-function createThreadGoal(overrides?: Partial<ThreadGoal>): ThreadGoal {
-    return {
-        threadId: sessionId,
-        objective: "Ship it",
-        status: "active",
-        tokenBudget: null,
-        tokensUsed: 0,
-        timeUsedSeconds: 0,
-        createdAt: 0,
-        updatedAt: 0,
-        ...overrides,
-    };
-}
 
 /** Sends a prompt and lets Codex record its user message; resolves once the prompt is answered. */
 async function insertPrompt(client: PromptSession, index: number, id = turnId) {
@@ -306,11 +293,20 @@ describe('session/prompt over ACP v2', () => {
         await client.promptRunFinished(1);
     });
 
-    it('sends usage with both counts and preserves turn totals when the context window is unknown', async () => {
-        const client = await connectSession();
+    it.each([
+        {version: 2, session: {}, sendsCalls: true},
+        {version: 1, session: {tokenUsage: {}}, sendsCalls: true},
+        {version: 1, session: {tokenUsage: null}, sendsCalls: false},
+        {version: 1, session: {}, sendsCalls: false},
+    ] as const)('reports token usage once with v$version session capabilities $session', async ({version, session, sendsCalls}) => {
+        const client = await connectSession(version, {v1ClientCapabilities: {session}});
         closeClient = () => client.connection.close();
 
-        await insertPrompt(client, 0);
+        const response = client.sendPrompt([{type: "text", text: "Hello"}]);
+        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
+        client.emit(turnStarted());
+        const clientId = client.turnStartParams[0]!["clientUserMessageId"] as string | undefined;
+        client.emit(itemCompleted(userMessageItem(clientId ?? null)));
         const breakdown = {
             totalTokens: 1200,
             inputTokens: 1000,
@@ -319,23 +315,38 @@ describe('session/prompt over ACP v2', () => {
             outputTokens: 200,
             reasoningOutputTokens: 50,
         };
-        for (const modelContextWindow of [200000, 0, 100000, null]) {
+        // The call finishes before the window is known. Later context snapshots repeat its total.
+        for (const modelContextWindow of [null, 200000, 0, 100000]) {
             client.emit({
                 method: "thread/tokenUsage/updated",
                 params: {threadId: sessionId, turnId, tokenUsage: {total: breakdown, last: breakdown, modelContextWindow}},
             });
         }
         client.emit(turnCompleted());
+        const result = await response;
         await client.promptRunFinished();
         await settle();
 
-        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
-        expect(sessionUpdates(client.transcript).filter(update => update.sessionUpdate === "usage_update")).toEqual([
+        const updates = sessionUpdates(client.transcript);
+        const calls = updates.filter(update => update.sessionUpdate === "token_usage");
+        const usage = {totalTokens: 1200, inputTokens: 1000, cachedReadTokens: 400, cachedWriteTokens: 0, outputTokens: 200, thoughtTokens: 50};
+        if (sendsCalls) {
+            expect(result).not.toHaveProperty("usage");
+            expect(calls).toEqual([{sessionUpdate: "token_usage", usage}]);
+            const call = indexOf(client.transcript, entry => "sessionUpdate" in entry && entry.sessionUpdate.sessionUpdate === "token_usage");
+            const done = indexOf(client.transcript, version === 1 ? entry => "promptResponse" in entry : isState("idle"));
+            expect(call).toBeLessThan(done);
+        } else {
+            expect(calls).toEqual([]);
+            expect(result).toHaveProperty("usage", {...usage, inputTokens: 600});
+        }
+        expect(updates.filter(update => update.sessionUpdate === "usage_update")).toEqual([
             {sessionUpdate: "usage_update", used: 1200, size: 200000},
             {sessionUpdate: "usage_update", used: 1200, size: 100000},
         ]);
-        const idle = sessionUpdates(client.transcript).at(-1);
-        await expect(dump(idle)).toMatchFileSnapshot('data/prompt-v2-idle-usage-and-quota.json');
+        if (version === 1) return;
+        expect(stateUpdates(client.transcript)).toEqual([{state: "running"}, {state: "idle", stopReason: "end_turn"}]);
+        await expect(dump(updates.at(-1))).toMatchFileSnapshot('data/prompt-v2-idle-usage-and-quota.json');
     });
 
     it('ends observed foreground work if the runtime dies before acknowledging turn/start', async () => {
