@@ -204,6 +204,7 @@ describeIntegration("integration: live standard subagents", () => {
                 const cancelled = since.findIndex(entry => state(entry)?.state === "idle" && state(entry)?.stopReason === "cancelled");
                 expect(cancelled, stderr).toBeGreaterThanOrEqual(0);
                 expect(since.findIndex(entry => entry.update.sessionUpdate === "session_rewound")).toBeGreaterThan(cancelled);
+                const idles = rootIdles();
                 // The cut removed the turn that delegated.
                 await request("session/prompt", {sessionId, prompt: [{type: "text", text: "After the rewind"}]});
                 const sent = () => mock.requests.map(modelRequest => JSON.stringify(modelRequest))
@@ -211,6 +212,14 @@ describeIntegration("integration: live standard subagents", () => {
                 await vi.waitFor(() => expect(sent(), stderr).toBeDefined(), {timeout: 15_000});
                 expect(sent()).toContain("First turn");
                 expect(sent()).not.toContain("Delegate once");
+                // Nor does a replay bring back the child that the turn started.
+                await vi.waitFor(() => expect(rootIdles(), stderr).toBeGreaterThan(idles), {timeout: 15_000});
+                const replayStart = updates.length;
+                await request("session/resume", {sessionId, cwd, mcpServers: [], replayFrom: {type: "start"}});
+                await request("session/list", {});
+                const replay = JSON.stringify(updates.slice(replayStart));
+                expect(replay).toContain("After the rewind");
+                expect(replay).not.toContain(childId);
                 return;
             }
             const load = (id: string) => request(version === 1 ? "session/load" : "session/resume", {

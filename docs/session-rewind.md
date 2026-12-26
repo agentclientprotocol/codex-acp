@@ -22,7 +22,7 @@ A successful response is `{}`. A replay or a fork sees the rewound history. Befo
 1. It cancels the foreground work, as `session/cancel` does. A running prompt ends with the `cancelled` stop reason, and queued prompts fail with `-32800`. This also stops turns that Codex started on its own, such as a goal continuation.
 2. It stops the background work of the session, also work that the remaining history started. Codex cannot keep it running across the cut. It interrupts the turn of every [subagent session](subagent-sessions.md) that still runs and waits for those turns to end, so each child is `idle` with the `cancelled` stop reason. Then it stops the background terminals of the session and of its subagents and reports their end.
 3. It removes the cursor's turn and every later turn from the Codex thread.
-4. It sends `session_rewound` with the `cursorId`. The client removes every entity after the cursor's position.
+4. It sends `session_rewound` with the `cursorId`. The client removes every entity after the cursor's position, and every [subagent session](subagent-sessions.md) first announced after it, with that subagent's own children.
 
 ## During a rewind
 
@@ -37,6 +37,11 @@ A successful response is `{}`. A replay or a fork sees the rewound history. Befo
 
 - The cursor of the rewind and every cursor that the session announced after it are gone. A request that names one fails with `-32602`.
 - The client drops the cursors anchored to removed entities when it applies `session_rewound`.
+
+## Subagents after a rewind
+
+- The agent forgets the subagent sessions that the client removes. A later resume or replay does not announce them, and a request that names one fails with `-32602`.
+- A subagent announced before the cursor stays, also when a removed turn gave it more work.
 
 ## Errors
 

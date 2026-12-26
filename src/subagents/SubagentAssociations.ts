@@ -10,7 +10,8 @@ export type SubagentAssociation = {
 /** Connection-owned identities and restrictions survive handler replacement and idle work. */
 export class SubagentAssociations {
     private readonly associations = new Map<string, SubagentAssociation>();
-    private readonly childThreads = new Set<string>();
+    /** The session and thread IDs of every child, including forgotten ones. */
+    private readonly restricted = new Set<string>();
     private readonly interactionSequences = new Map<string, number>();
 
     sessionId(rootSessionId: string, threadId: string): string {
@@ -35,12 +36,15 @@ export class SubagentAssociations {
         }
         const association = {rootSessionId, parentSessionId, threadId, sessionId};
         this.associations.set(sessionId, association);
-        this.childThreads.add(threadId);
+        this.restricted.add(sessionId).add(threadId);
         return association;
     }
 
+    /** The client no longer holds the child. It stays restricted. */
+    forget(sessionId: string): void { this.associations.delete(sessionId); }
+
     isRestricted(sessionId: string): boolean {
-        return this.associations.has(sessionId) || this.childThreads.has(sessionId);
+        return this.restricted.has(sessionId);
     }
 
     nextToolCallId(sessionId: string, serverName: string): string {

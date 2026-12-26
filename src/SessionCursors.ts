@@ -94,8 +94,11 @@ export function beforeUserMessageCursorUpdate(turnId: string, messageId: string)
  */
 export class LastReportedEntity {
     private readonly bySession = new Map<string, CursorEntity>();
-    /** Per session, in announcement order: the entity that the client held right before each announced cursor. */
-    private readonly beforeCursor = new Map<string, Map<string, CursorEntity | undefined>>();
+    /**
+     * Per session, in announcement order: each cursor, with the entity that the client held right before it,
+     * and each child session.
+     */
+    private readonly announced = new Map<string, Map<string, CursorEntity | "child" | undefined>>();
 
     sending(sessionId: string, update: UpdateSessionEvent): void {
         switch (update.sessionUpdate) {
@@ -114,6 +117,10 @@ export class LastReportedEntity {
             case "compaction_update":
                 this.bySession.set(sessionId, {type: "compaction", compactionId: update.compactionId});
                 break;
+            case "subagent_update":
+                // Later updates keep the place of the first one: `set` does not move a key that exists.
+                this.announcedIn(sessionId).set(update.sessionId, "child");
+                break;
             case "plan":
             case "available_commands_update":
             case "current_mode_update":
@@ -125,7 +132,6 @@ export class LastReportedEntity {
             case "tool_call_update":
             case "subagent_spawned":
             case "subagent_state_update":
-            case "subagent_update":
             case "async_task_progress":
             case "async_task_spawned":
             case "async_task_state_update":
@@ -147,32 +153,40 @@ export class LastReportedEntity {
 
     /** The adapter announces `cursorId`; `before` is the entity that the client holds right before it. */
     recordCursor(sessionId: string, cursorId: string, before: CursorEntity | undefined): void {
-        let records = this.beforeCursor.get(sessionId);
-        if (!records) this.beforeCursor.set(sessionId, records = new Map());
-        records.set(cursorId, before);
+        this.announcedIn(sessionId).set(cursorId, before);
+    }
+
+    private announcedIn(sessionId: string): Map<string, CursorEntity | "child" | undefined> {
+        let announced = this.announced.get(sessionId);
+        if (!announced) this.announced.set(sessionId, announced = new Map());
+        return announced;
     }
 
     /**
      * The session is rewound to `cursorId`: the client drops the entities from there on, so the entity
      * recorded for the cursor is its last one (none for a cursor without a record: the next prompt then
-     * gets no cursor). The records of the cursors at and after the cut go too.
+     * gets no cursor). The records at and after the cut go too. Returns the child sessions among them.
      */
-    rewind(sessionId: string, cursorId: string): void {
-        const records = this.beforeCursor.get(sessionId);
-        const before = records?.get(cursorId);
-        if (before) this.bySession.set(sessionId, before);
+    rewind(sessionId: string, cursorId: string): string[] {
+        const announced = this.announcedIn(sessionId);
+        const before = announced.get(cursorId);
+        if (before && before !== "child") this.bySession.set(sessionId, before);
         else this.bySession.delete(sessionId);
-        if (!records?.has(cursorId)) return;
-        let cut = false;
-        for (const id of records.keys()) {
+        const children: string[] = [];
+        // The client got a cursor without a record before it resumed the session, so every record follows it.
+        let cut = !announced.has(cursorId);
+        for (const [id, record] of announced) {
             cut ||= id === cursorId;
-            if (cut) records.delete(id);
+            if (!cut) continue;
+            announced.delete(id);
+            if (record === "child") children.push(id);
         }
+        return children;
     }
 
     /** The client no longer holds the session's entities: it closed, or a replay rebuilds them. */
     forget(sessionId: string): void {
-        for (const map of [this.bySession, this.beforeCursor]) {
+        for (const map of [this.bySession, this.announced]) {
             for (const id of map.keys()) {
                 if (id === sessionId || id.startsWith(`${sessionId}:`)) map.delete(id);
             }

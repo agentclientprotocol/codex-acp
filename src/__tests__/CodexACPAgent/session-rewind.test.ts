@@ -841,6 +841,38 @@ describe("session/rewind, ACP v2", () => {
             expect(revertedBefore).toEqual(["turn-2"]);
         });
 
+        it("forgets the children announced after the cursor, with their own children", async () => {
+            const paths = {kept: "/root/kept", removed: "/root/removed", nested: "/root/removed/nested"};
+            const childId = (threadId: string) => `${sessionId}:subagent:${threadId}`;
+            const spawn = (threadId: keyof typeof paths) => client.emit(itemCompleted({type: "subAgentActivity", id: `spawn-${threadId}`,
+                kind: "started", agentThreadId: threadId, agentPath: paths[threadId], model: null, reasoningEffort: null}));
+            const named = (from: number) => Object.keys(paths).filter(threadId => dump(client.scopedUpdates.slice(from)).includes(childId(threadId)));
+            await connect();
+            await runTurn(client, "turn-1");
+            spawn("kept");
+            await runTurn(client, "turn-2");
+            spawn("removed");
+            spawn("nested");
+            await settle();
+            expect(named(0)).toEqual(["kept", "removed", "nested"]);
+            // The parent keeps listing a child whose thread closes during its turn.
+            const closed = (threadId: string) => client.emit({method: "thread/closed", params: {threadId}} as ServerNotification);
+            client.emit({method: "turn/started", params: {threadId: "removed", turn: createTurn("inProgress", "removed-turn")}} as ServerNotification);
+            closed("removed");
+            await settle();
+
+            await rewind("before:turn-2");
+            const boundary = client.scopedUpdates.length;
+            // Codex can still report on a child that the client dropped.
+            closed("nested");
+            await settle();
+            await client.request("session/resume", {sessionId, cwd: "/workspace"});
+            await settle();
+
+            expect(named(boundary)).toEqual(["kept"]);
+            await expect(client.request("session/prompt", {sessionId: childId("removed"), prompt: []})).rejects.toMatchObject({code: -32602});
+        });
+
         it("fails with an internal error and does not cut when the turn does not end", async () => {
             await connectWithChild();
             vi.useFakeTimers({toFake: ["setTimeout", "clearTimeout", "Date"]});
