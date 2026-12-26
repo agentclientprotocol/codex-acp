@@ -404,6 +404,16 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
      * whatever is still open here for a turn the dead app-server process never finished.
      */
     openToolCalls: CodexSessionToolCalls;
+    /** Set by the latest prompt. A resume keeps them, because that prompt can still be running. */
+    interactions?: SessionInteractions | undefined;
+}
+
+/** Handles the requests that Codex sends while it works on a prompt. */
+interface SessionInteractions {
+    approvals: ApprovalHandler;
+    elicitations: ElicitationHandler;
+    /** Remembers the items that later requests refer to, and reports when Codex records the prompt. */
+    observe(event: ServerNotification): Promise<void>;
 }
 
 export type SessionFailureCategory =
@@ -495,20 +505,20 @@ function stopReasonForUnownedTurn(status: TurnStatus): acp.StopReason {
 }
 
 /**
- * Approval/elicitation handlers for the baseline Codex turn tracker installed before any prompt
- * has run. They answer exactly as app-server already defaults to for a thread with no
- * handler registered, since nothing here can meaningfully act on a request until a real prompt
- * is issued.
+ * Denies every request, as Codex does for a thread without handlers. Used before the first prompt
+ * of a session and for retired subagents.
  */
-const DENY_ALL_APPROVALS: ApprovalHandler = {
-    handleCommandExecution: async () => ({decision: "cancel"}),
-    handleFileChange: async () => ({decision: "cancel"}),
-    handlePermissionsRequest: async () => ({permissions: {}, scope: "turn", strictAutoReview: false}),
-};
-
-const DENY_ALL_ELICITATIONS: ElicitationHandler = {
-    handleElicitation: async () => ({action: "cancel", content: null, _meta: null}),
-    handleUserInput: async () => ({answers: {}}),
+const DENY_ALL_INTERACTIONS: SessionInteractions = {
+    approvals: {
+        handleCommandExecution: async () => ({decision: "cancel"}),
+        handleFileChange: async () => ({decision: "cancel"}),
+        handlePermissionsRequest: async () => ({permissions: {}, scope: "turn", strictAutoReview: false}),
+    },
+    elicitations: {
+        handleElicitation: async () => ({action: "cancel", content: null, _meta: null}),
+        handleUserInput: async () => ({answers: {}}),
+    },
+    observe: async () => {},
 };
 
 function clientSupportsTypedSessionFailures(capabilities: acp.ClientCapabilities | null): boolean {
@@ -826,7 +836,7 @@ export class CodexAcpServer {
         const router = this.sessions.get(association.rootSessionId)?.subagents;
         return router instanceof StandardSubagentEventRouter && !router.isRetired()
             ? this.getSubagentInteractionHandlers(router, association.rootSessionId)
-            : {approvals: DENY_ALL_APPROVALS, elicitations: DENY_ALL_ELICITATIONS};
+            : DENY_ALL_INTERACTIONS;
     }
 
     private routeChildApprovals(fallback: ApprovalHandler): ApprovalHandler {
@@ -1876,6 +1886,13 @@ export class CodexAcpServer {
         if (previous) {
             this.peer.mcpStartup.close(sessionState.sessionId);
             delete previous.pendingGoalStart;
+            sessionState.interactions = previous.interactions;
+            if (threadStatus?.type === "active") {
+                // Codex does not report the start of this turn again. Cancel and close need its id.
+                const turnId = this.codexAcpClient.appServerClient.runningTurnId(sessionState.sessionId) ?? null;
+                sessionState.currentTurnId = turnId;
+                sessionState.codexReportedRunningTurnId = turnId;
+            }
         }
         if (previous?.asyncTasks !== sessionState.asyncTasks) previous?.asyncTasks.clear();
         // The new state holds no suggestion, so the old one must drop its result in flight and clear what it published.
@@ -1915,10 +1932,9 @@ export class CodexAcpServer {
      * `subscribeToSessionEvents` call permanently replaces this dispatch
      * (`CodexSubagentSubscriptions.subscribe` keeps a single `current` subscription per session)
      * the first time a prompt runs, and that subscription's own leftover-rendering path takes over
-     * from then on; this baseline handler only ever dispatches for a session no prompt has
-     * subscribed to yet, so it cannot double-render. It answers approval/elicitation requests
-     * exactly like app-server's own default for a thread with no handler registered, so no real
-     * prompt has yet run to answer.
+     * from then on. A resume or load of an active session installs this baseline again, even while
+     * a prompt runs. It then uses the `interactions` of the latest prompt, so Codex can still ask
+     * the client. Before the first prompt, it denies every request.
      *
      * `ready` lets a resume/load caller register this *before* `thread/resume`/`thread/load` is
      * even sent, so a goal turn Codex auto-starts on the resumed thread within a few ms of the
@@ -1930,6 +1946,7 @@ export class CodexAcpServer {
      */
     private startCodexTurnTracker(sessionId: string, ready: Promise<SessionState | null>): void {
         let baselineEventHandler: CodexEventHandler | null = null;
+        const {approvals, elicitations, observe} = this.sessions.get(sessionId)?.interactions ?? DENY_ALL_INTERACTIONS;
         void this.codexAcpClient.subscribeToSessionEvents(
             sessionId,
             async (event) => {
@@ -1951,16 +1968,17 @@ export class CodexAcpServer {
                 await this.trackCodexForegroundWork(sessionState, event);
                 await this.trackSteerLanding(sessionState, event);
                 this.handleSkillsChanged(sessionState, event);
+                await observe(event);
                 // Codex-started turns carry no `userMessage` item; `handleSessionScopedNotification`
                 // already drops that item type, so nothing is synthesized here.
                 await baselineEventHandler.handleSessionScopedNotification(event);
                 this.handleAsyncQuestion(sessionState, event);
                 await this.trackCodexTurnCompletion(sessionState, event, baselineEventHandler);
             },
-            this.routeChildApprovals(DENY_ALL_APPROVALS),
-            this.routeChildElicitations(DENY_ALL_ELICITATIONS),
+            this.routeChildApprovals(approvals),
+            this.routeChildElicitations(elicitations),
             this.subagentProtocol,
-            () => {},
+            observe,
             async childThreadId => {
                 const state = await ready;
                 return state?.subagents instanceof StandardSubagentEventRouter ? state.subagents.waitForMaterializedSession(childThreadId) : null;
@@ -6125,20 +6143,6 @@ export class CodexAcpServer {
                 toolCallRenderer,
             );
             const protocol = this.subagentProtocol;
-            const observeInteraction = async (event: ServerNotification): Promise<void> => {
-                const threadId = (event.params as {threadId?: unknown}).threadId;
-                if (typeof threadId === "string" && threadId !== sessionState.sessionId) {
-                    if (protocol === "standard") return;
-                    // Track commands even when the child is hidden or AIR is still waiting for its activity path.
-                    if (!sessionState.subagents.isNativeSubagentThread(threadId)) {
-                        await sessionState.asyncTasks.handleNotification(event, null);
-                    }
-                    if (protocol === "hidden") {
-                        event = {...event, params: {...event.params, threadId: sessionState.sessionId}} as ServerNotification;
-                    }
-                }
-                permissionContext.handleNotification(event);
-            };
             const resolvePendingInsertion = async (): Promise<void> => {
                 const pendingInsertion = activePrompt.pendingInsertion;
                 activePrompt.pendingInsertion = undefined;
@@ -6147,8 +6151,32 @@ export class CodexAcpServer {
             const publishRecordedPromptTitle = async (turnId: string): Promise<void> => {
                 // V1 has no client message id, and the item can arrive before the turn/start response.
                 if (insertion === undefined && (await pendingTurnStart?.promise) !== turnId) return;
-                await this.publishTitleForUserMessage(sessionState, params.prompt);
+                await this.publishTitleForUserMessage(this.getSessionState(params.sessionId), params.prompt);
             };
+            const observe = async (event: ServerNotification): Promise<void> => {
+                if (isInsertedUserMessage(event, params.sessionId, insertion?.clientUserMessageId ?? null)) {
+                    await resolvePendingInsertion();
+                    if (event.method === "item/completed" && activePrompt.inputKind.kind === "prompt"
+                        && this.activePrompts.get(params.sessionId) === activePrompt) {
+                        void publishRecordedPromptTitle(event.params.turnId).catch(error => logger.error("Failed to publish session title", error));
+                    }
+                }
+                const threadId = (event.params as {threadId?: unknown}).threadId;
+                if (typeof threadId === "string" && threadId !== params.sessionId) {
+                    if (protocol === "standard") return;
+                    // A resume during the prompt replaces the session state.
+                    const {subagents, asyncTasks} = this.getSessionState(params.sessionId);
+                    // Track commands even when the child is hidden or AIR is still waiting for its activity path.
+                    if (!subagents.isNativeSubagentThread(threadId)) {
+                        await asyncTasks.handleNotification(event, null);
+                    }
+                    if (protocol === "hidden") {
+                        event = {...event, params: {...event.params, threadId: params.sessionId}} as ServerNotification;
+                    }
+                }
+                permissionContext.handleNotification(event);
+            };
+            sessionState.interactions = {approvals: approvalHandler, elicitations: elicitationHandler, observe};
             let notificationFailed = false;
             await promptClient.subscribeToSessionEvents(params.sessionId,
                 async (event) => {
@@ -6163,14 +6191,7 @@ export class CodexAcpServer {
                         await this.trackCodexForegroundWork(sessionState, event);
                         await this.trackSteerLanding(sessionState, event);
                         this.handleSkillsChanged(sessionState, event);
-                        if (isInsertedUserMessage(event, params.sessionId, insertion?.clientUserMessageId ?? null)) {
-                            await resolvePendingInsertion();
-                            if (event.method === "item/completed" && activePrompt.inputKind.kind === "prompt"
-                                && this.activePrompts.get(params.sessionId) === activePrompt) {
-                                void publishRecordedPromptTitle(event.params.turnId).catch(error => logger.error("Failed to publish session title", error));
-                            }
-                        }
-                        await observeInteraction(event);
+                        await observe(event);
                         if (duringTurn) await promptEventHandler.handleNotification(event);
                         else await promptEventHandler.handleSessionScopedNotification(event);
                         // Show the question before asking for a response.
@@ -6189,7 +6210,7 @@ export class CodexAcpServer {
                 this.routeChildApprovals(approvalHandler),
                 this.routeChildElicitations(elicitationHandler),
                 protocol,
-                observeInteraction,
+                observe,
                 childThreadId => promptEventHandler.waitForNativeSubagentSession(childThreadId),
                 (childId, itemId, request, turnId) => sessionState.subagents.withUserAction?.(childId, itemId, request, turnId) ?? request(),
                 event => this.observeSubagentWork(params.sessionId, event, activePrompt));

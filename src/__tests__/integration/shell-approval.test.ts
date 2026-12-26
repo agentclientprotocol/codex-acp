@@ -3,9 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import {afterEach, expect, it, vi} from "vitest";
 import {ApprovalOptionId} from "../../permissions/option-ids";
+import {createPermissionResponder} from "../CodexACPAgent/e2e/permission-responders";
 import type {SpawnedAgentFixture} from "../CodexACPAgent/e2e/spawned-agent-fixture";
 import {
-    answerPermissions,
     connectAndLogin,
     describeIntegration,
     expectNoUnscriptedModelRequests,
@@ -30,7 +30,7 @@ describeIntegration("integration: shell approval", () => {
         await stopAll(agent, mock);
     });
 
-    async function runCommand(modeId: typeof modes[number], choice: ApprovalOptionId) {
+    async function runCommand(modeId: typeof modes[number], choice: ApprovalOptionId, resume = false) {
         vi.stubEnv("CODEX_ACP_EXTERNAL_SANDBOX", "true");
         mock = await startMockResponsesServer();
         agent = await spawnAgent();
@@ -47,7 +47,12 @@ describeIntegration("integration: shell approval", () => {
             ...(modeId === "read-only" && {sandbox_permissions: "require_escalated", justification: "integration test"}),
         }));
         if (choice === ApprovalOptionId.AllowOnce) mock.enqueue(textResponse("done"));
-        answerPermissions(agent, "execute", choice);
+        const answer = createPermissionResponder("execute", choice);
+        agent.setPermissionResponder(async request => {
+            // Codex sends the open approval request again after a resume.
+            if (resume) await agent.connection.request(acp.methods.agent.session.resume, {sessionId, cwd: agent.workspaceDir, mcpServers: []});
+            return answer(request);
+        });
         const response = await sendPrompt(agent, sessionId, "run shell");
 
         const requests = agent.readPermissionRequests(sessionId, "execute");
@@ -57,8 +62,10 @@ describeIntegration("integration: shell approval", () => {
         return {response, request: requests[0]!, updates, marker};
     }
 
-    it.each(modes)("runs the command when the user allows it (%s)", async mode => {
-        const {response, request, updates, marker} = await runCommand(mode, ApprovalOptionId.AllowOnce);
+    it.each([
+        ["read-only", false], ["external-sandbox", false], ["read-only", true],
+    ] as const)("runs the command when the user allows it (%s, resumed before the answer: %s)", async (mode, resume) => {
+        const {response, request, updates, marker} = await runCommand(mode, ApprovalOptionId.AllowOnce, resume);
         expect(response.stopReason).toBe("end_turn");
         expect(request.options.map(o => o.optionId)).toEqual([
             ApprovalOptionId.AllowOnce, ApprovalOptionId.AcceptWithExecpolicyAmendment, ApprovalOptionId.Cancel,
