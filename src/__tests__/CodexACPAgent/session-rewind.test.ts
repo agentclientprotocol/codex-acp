@@ -841,6 +841,33 @@ describe("session/rewind, ACP v2", () => {
             expect(revertedBefore).toEqual(["turn-2"]);
         });
 
+        it("forgets the children announced after the cursor until they get new work", async () => {
+            const paths = {kept: "/root/kept", removed: "/root/removed", nested: "/root/removed/nested"};
+            const spawn = (threadId: keyof typeof paths) => client.emit(itemCompleted({type: "subAgentActivity", id: `spawn-${threadId}`,
+                kind: "started", agentThreadId: threadId, agentPath: paths[threadId], model: null, reasoningEffort: null}));
+            const named = (from: number) => Object.keys(paths).filter(threadId =>
+                dump(client.scopedUpdates.slice(from)).includes(`${sessionId}:subagent:${threadId}`));
+            await connect();
+            await runTurn(client, "turn-1");
+            spawn("kept");
+            await runTurn(client, "turn-2");
+            spawn("removed");
+            spawn("nested");
+            await settle();
+            expect(named(0)).toEqual(["kept", "removed", "nested"]);
+
+            await rewind("before:turn-2");
+            const boundary = client.scopedUpdates.length;
+            client.emit({method: "thread/closed", params: {threadId: "nested"}} as ServerNotification);
+            // Each state update of the session lists its background subagents.
+            await runTurn(client, "turn-3");
+            expect(named(boundary)).toEqual(["kept"]);
+
+            spawn("removed");
+            await settle();
+            expect(sessionUpdates(client).slice(boundary)).toContainEqual(expect.objectContaining({sessionUpdate: "subagent_update", title: "Removed"}));
+        });
+
         it("fails with an internal error and does not cut when the turn does not end", async () => {
             await connectWithChild();
             vi.useFakeTimers({toFake: ["setTimeout", "clearTimeout", "Date"]});

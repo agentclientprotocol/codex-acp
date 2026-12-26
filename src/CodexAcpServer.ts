@@ -2725,7 +2725,8 @@ export class CodexAcpServer {
                 // A same-id `session/load` during the revert replaced the session: its records are not ours to rewrite.
                 if (this.sessions.get(sessionId) !== sessionState) return;
                 // The client drops the entities after the cut, and the prediction was for the dropped turns.
-                this.clientDelivery.entities.rewind(sessionId, cursorId);
+                const removedIds = this.clientDelivery.entities.rewind(sessionId, cursorId);
+                if (sessionState.subagents instanceof StandardSubagentEventRouter) await sessionState.subagents.forget(removedIds);
                 // The turn that ended last is cut. The end cursor that the client keeps lies at the cut.
                 sessionState.lastEndedTurnId = null;
                 // Codex rolls back its total without reporting the new baseline. Keep the last
@@ -5877,6 +5878,7 @@ export class CodexAcpServer {
             }
             const onInserted = async () => {
                 inserted = true;
+                const before = this.clientDelivery.entities.last(sessionId);
                 let messageSent = true;
                 try {
                     for (const block of request.prompt) {
@@ -5888,7 +5890,9 @@ export class CodexAcpServer {
                 }
                 // The cursor anchors before a message that the client does not hold.
                 if (messageSent && startedTurn?.cursor) {
-                    await this.publishCursor(session, this.cursorForClient(beforeUserMessageCursorUpdate(startedTurn.turnId, messageId), sessionState));
+                    const cursor = beforeUserMessageCursorUpdate(startedTurn.turnId, messageId);
+                    this.clientDelivery.entities.recordCursor(sessionId, cursor.cursorId, before);
+                    await this.publishCursor(session, this.cursorForClient(cursor, sessionState));
                 }
                 resolve({messageId});
                 if (startedTurn?.adopted) {

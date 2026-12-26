@@ -645,6 +645,23 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         }
     }
 
+    /**
+     * Forgets the children in `ids`, which a rewind removed from the client, and their descendants. A late event
+     * of such a child then waits in `pending`. New work from its parent announces the child again.
+     */
+    async forget(ids: readonly string[]): Promise<void> {
+        const removed = new Set(ids);
+        // Parents are registered before their children.
+        for (const {sessionId, parentSessionId, threadId} of this.associations.forRoot(this.rootSessionId)) {
+            if (!removed.has(sessionId) && !removed.has(parentSessionId)) continue;
+            removed.add(sessionId);
+            this.associations.forget(sessionId);
+            this.children.delete(threadId);
+            this.announced.delete(threadId);
+            await this.session.forSession(parentSessionId).setBackgroundItem({type: "subagent", sessionId}, false);
+        }
+    }
+
     private async observeWait(item: Extract<ThreadItem, {type: "collabAgentToolCall"}>, turnId: string, started: boolean): Promise<void> {
         const waits = this.waits.get(item.senderThreadId) ?? new Map<string, {turnId: string; receivers: string[]}>();
         if (started) waits.set(item.id, {turnId, receivers: item.receiverThreadIds});
