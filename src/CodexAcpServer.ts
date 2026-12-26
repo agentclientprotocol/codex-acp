@@ -447,6 +447,8 @@ const NO_ACTIVE_TURN_RETRY_DELAYS_MS = [25, 50, 100, 200, 400];
 /** How long `session/rewind` waits for the interrupted turns of the session's subagents to end. */
 const SUBAGENT_STOP_TIMEOUT_MS = 10_000;
 const SUBAGENT_STOP_POLL_MS = 25;
+/** How long `session/close` waits for a prompt to end when Codex has not recorded its user message yet. */
+const CLOSE_INSERTION_TIMEOUT_MS = 5_000;
 const AUTH_STATUS_QUERY_TIMEOUT_MS = 100;
 
 function foregroundFromThreadStatus(status?: Thread["status"]): boolean | "unknown" {
@@ -554,6 +556,8 @@ interface ActivePrompt {
     /** Set by plain `session/cancel` so the plan-review branch can detect cancellation without `signal` being aborted. */
     cancelRequested: boolean;
     currentTurn: TurnInterruptParams | null;
+    /** On v2, reports that Codex recorded the prompt's user message. Cleared once it did. */
+    pendingInsertion: UserMessageInsertion | undefined;
     requestCancel: () => void;
     requestClose: () => void;
     complete: () => void;
@@ -2799,6 +2803,12 @@ export class CodexAcpServer {
     }
 
     async closeSession(params: acp.CloseSessionRequest): Promise<acp.CloseSessionResponse> {
+        const activePrompt = this.activePrompts.get(params.sessionId);
+        if (activePrompt?.pendingInsertion) {
+            // Codex can still record the user message, but a close stops listening to the turn.
+            // Cancel the prompt and let it end first, so that its response matches what Codex kept.
+            await settledWithin(this.cancel(params).then(() => activePrompt.completion), CLOSE_INSERTION_TIMEOUT_MS);
+        }
         return this.closeSessionOnce(params);
     }
 
@@ -5481,6 +5491,7 @@ export class CodexAcpServer {
             interactionSignal: interactionAbortController.signal,
             cancelRequested: false,
             currentTurn: null,
+            pendingInsertion: undefined,
             requestCancel: () => {
                 interactionAbortController.abort();
                 abortController.abort();
@@ -6072,7 +6083,7 @@ export class CodexAcpServer {
             ? this.connection
             : lossAwareConnection(this.connection, appServerLost.signal);
         const subagentWaitSignal = AbortSignal.any([activePrompt.interactionSignal, appServerLost.signal]);
-        let pendingInsertion = insertion;
+        activePrompt.pendingInsertion = insertion;
         const clearRecoveredSessionFailure = async (handler: CodexEventHandler): Promise<void> => {
             await handler.completeSuccessfulTurn(sessionState.currentTurnId);
             const current = sessionState.sessionFailure;
@@ -6159,12 +6170,9 @@ export class CodexAcpServer {
                 permissionContext.handleNotification(event);
             };
             const resolvePendingInsertion = async (): Promise<void> => {
-                if (pendingInsertion === undefined) {
-                    return;
-                }
-                const {onInserted} = pendingInsertion;
-                pendingInsertion = undefined;
-                await onInserted();
+                const pendingInsertion = activePrompt.pendingInsertion;
+                activePrompt.pendingInsertion = undefined;
+                await pendingInsertion?.onInserted();
             };
             const publishRecordedPromptTitle = async (turnId: string): Promise<void> => {
                 // V1 has no client message id, and the item can arrive before the turn/start response.
