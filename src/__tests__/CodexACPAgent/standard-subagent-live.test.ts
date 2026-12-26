@@ -111,35 +111,22 @@ describe("ACP v1 root cancellation", () => {
     it.each([
         {client: "AIR", capabilities: air},
         {client: "standard", capabilities: {subagents: {}}},
-    ])("interrupts a late child start only for the cancelled turn ($client)", async ({capabilities}) => {
+    ])("retries a late child interrupt only for the cancelled turn ($client)", async ({capabilities}) => {
         const {prompt} = await delegate(capabilities);
         await h.agent.cancel({sessionId});
         h.emit(turnFinished("interrupted"));
         await expect(prompt).resolves.toMatchObject({stopReason: "cancelled"});
 
+        h.setCodexResponse("turn/interrupt", vi.fn()
+            .mockRejectedValueOnce(new Error("no active turn to interrupt"))
+            .mockResolvedValue({}));
         h.emit({method: "turn/started", params: {threadId: worker, turn: {...createTurn("inProgress", "late"), rootTurnId: turnId}}});
+        await vi.waitFor(() => expect(h.turnInterruptCalls()).toHaveLength(3));
         h.emit(onWorker(turnFinished("interrupted", "late")));
         h.emit({method: "turn/started", params: {threadId: worker, turn: {...createTurn("inProgress", "next"), rootTurnId: "other"}}});
         await flush(h);
-        expect(h.turnInterruptCalls()).toEqual([{threadId: sessionId, turnId}, {threadId: worker, turnId: "late"}]);
-    });
-
-    it.each([air, {subagents: {}}])("retries registration of a late child after root cancellation (%#)", async capabilities => {
-        const {prompt} = await delegate(capabilities);
-        await h.agent.cancel({sessionId});
-        h.emit(turnFinished("interrupted"));
-        await expect(prompt).resolves.toMatchObject({stopReason: "cancelled"});
-        let attempts = 0;
-        h.setCodexResponse("turn/interrupt", async () => {
-            if (++attempts === 1) throw new Error("no active turn to interrupt");
-            return {};
-        });
-        h.emit({method: "turn/started", params: {threadId: worker, turn: {...createTurn("inProgress", "late"), rootTurnId: turnId}}});
-        await flush(h);
-        await vi.waitFor(() => expect(h.turnInterruptCalls().slice(1)).toEqual([
-            {threadId: worker, turnId: "late"},
-            {threadId: worker, turnId: "late"},
-        ]));
+        const lateTurn = {threadId: worker, turnId: "late"};
+        expect(h.turnInterruptCalls()).toEqual([{threadId: sessionId, turnId}, lateTurn, lateTurn]);
     });
 
     it.each(["session/cancel", "request abort"])("cancels the AIR wait after the parent finishes (%s)", async method => {
@@ -168,8 +155,8 @@ describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
     async function connect(options: Parameters<typeof connectSession>[1] = {}) {
         h = await connectSession(version, {v1ClientCapabilities: {subagents: {}}, ...options});
     }
-    const load = () => h.request(version === 1 ? "session/load" : "session/resume", {
-        sessionId, cwd, mcpServers: [], ...(version === 2 ? {replayFrom: {type: "start"}} : {}),
+    const load = (targetSessionId = sessionId) => h.request(version === 1 ? "session/load" : "session/resume", {
+        sessionId: targetSessionId, cwd, mcpServers: [], ...(version === 2 ? {replayFrom: {type: "start"}} : {}),
     });
     const childUpdates = () => h.scopedUpdates.filter(entry =>
         entry.sessionId.includes(":subagent:") || entry.update.sessionUpdate === "subagent_update");
@@ -531,6 +518,19 @@ describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
         } finally { release(); }
         await blocked;
         await flush(h);
+    });
+
+    it("leaves a thread opened as a separate session running when the parent is cancelled", async () => {
+        await connect();
+        history(h, [], null);
+        await load(worker);
+        h.emit(onWorker(turnStarted("independent")));
+        h.emit(turnStarted());
+        h.emit(itemStarted(activityItem()));
+        await flush(h);
+
+        await h.agent.cancel({sessionId});
+        expect(h.turnInterruptCalls()).not.toContainEqual({threadId: worker, turnId: "independent"});
     });
 
     it("applies parent cancellation to the protocol scope without inventing a child ending", async () => {
