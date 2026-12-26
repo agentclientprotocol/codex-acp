@@ -1383,7 +1383,7 @@ export class CodexAcpClient {
             apiType: activeProvider.apiType,
             baseUrl: activeProvider.baseUrl,
         });
-        const overrides = expandConfigTables(this.config, "mcp_servers", "features", "skills", "sandbox_workspace_write");
+        const overrides = expandConfigTables(this.config, "mcp_servers", "features", "skills");
         const mergedConfig = disableUnsupportedSkills(forceGitRootTurnDiffPaths(mergeGatewayConfig(overrides, this.gatewayConfig)));
         const {effectiveConfig, projects, permissionProfileMetadata} = await this.readWorkspaceConfig(projectPath, additionalDirectories);
         const config = projects ? {...mergedConfig, projects} : mergedConfig;

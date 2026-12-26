@@ -4,7 +4,7 @@ import {createMockConnections} from './test-utils';
 import {CodexAcpClient, type JsonObject} from '../../CodexAcpClient';
 import {CodexAppServerClient} from '../../CodexAppServerClient';
 
-async function startSessionConfig(codexConfig: JsonObject, additionalDirectories: string[]) {
+async function startSessionConfig(codexConfig: JsonObject) {
     const codexAppServerClient = new CodexAppServerClient(createMockConnections().mockCodexConnection);
     const codexAcpClient = new CodexAcpClient(codexAppServerClient, codexConfig);
     await codexAcpClient.initialize({});
@@ -21,17 +21,12 @@ async function startSessionConfig(codexConfig: JsonObject, additionalDirectories
         nextCursor: null,
     });
 
-    await codexAcpClient.newSession({cwd: "/workspace", additionalDirectories, mcpServers: []});
+    await codexAcpClient.newSession({cwd: "/workspace", mcpServers: []});
     return threadStartSpy.mock.calls[0]![0].config!;
 }
 
 describe('CODEX_CONFIG dotted keys in the session config', () => {
     it.each([
-        {
-            table: "sandbox_workspace_write",
-            codexConfig: {"sandbox_workspace_write.writable_roots": ["/configured"]},
-            expected: {writable_roots: ["/configured", "/workspace/extra"]},
-        },
         {
             table: "features",
             codexConfig: {"features.unified_exec": true},
@@ -43,7 +38,7 @@ describe('CODEX_CONFIG dotted keys in the session config', () => {
             expected: {config: [{name: "local:review", enabled: false}, {name: "visualize:visualize", enabled: false}]},
         },
     ])('folds a dotted $table key into the table that the adapter edits', async ({table, codexConfig, expected}) => {
-        const config = await startSessionConfig(codexConfig, ["/workspace/extra"]);
+        const config = await startSessionConfig(codexConfig);
 
         expect(Object.keys(config).filter(key => key.startsWith(`${table}.`))).toEqual([]);
         expect(config[table]).toEqual(expected);
