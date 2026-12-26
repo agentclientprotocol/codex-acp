@@ -567,15 +567,16 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         const previous = this.configurations.get(threadId);
         const cwd = observed.cwd !== undefined && isAbsoluteProtocolPath(observed.cwd) ? observed.cwd : null;
         if (this.retired || (!previous && !observed.model && observed.effort === null && cwd === null && source !== "settings")) return;
-        this.configurationRequests.delete(threadId);
+        // Activity omits the working directory, so keep the pending thread read.
+        if (source !== "activity") this.configurationRequests.delete(threadId);
         const next: Configuration = {...previous};
         if (observed.model) next.model = preferredModel(previous?.model, {model: observed.model, source});
         if (cwd !== null && (!previous?.cwd || MODEL_SOURCE_RANK[source] >= MODEL_SOURCE_RANK[previous.cwd.source])) {
             next.cwd = {value: cwd, source};
         }
-        const changedModel = next.model?.model !== previous?.model?.model;
-        // A new model cannot retain the old model's effort; null removes an unset or unavailable effort.
-        if (changedModel || !previous?.effort || MODEL_SOURCE_RANK[source] >= MODEL_SOURCE_RANK[previous.effort.source]) {
+        // A model switch resets the effort. The first model report can follow an effort-only update.
+        const modelChanged = previous?.model !== undefined && next.model?.model !== previous.model.model;
+        if (modelChanged || !previous?.effort || MODEL_SOURCE_RANK[source] >= MODEL_SOURCE_RANK[previous.effort.source]) {
             next.effort = {value: observed.effort, source};
         }
         this.configurations.set(threadId, next);
