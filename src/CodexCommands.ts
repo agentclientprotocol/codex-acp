@@ -3,9 +3,9 @@ import type {AvailableCommand} from "@agentclientprotocol/sdk/unstable";
 import {ACPSessionConnection, type AcpClientConnection} from "./ACPSessionConnection";
 import {AIR_COMMAND_ACTION_KEY, AIR_SKILL_PATH_KEY, airOnlyMeta} from "./AirExtension";
 import type {CodexAcpClient} from "./CodexAcpClient";
-import type {RateLimitSnapshot, ReviewTarget, SkillsListEntry, SkillsListParams, SpendControlUnit, TurnCompletedNotification} from "./app-server/v2";
+import type {RateLimitSnapshot, ReviewTarget, SkillsListEntry, SpendControlUnit, TurnCompletedNotification} from "./app-server/v2";
 import type {SessionState} from "./CodexAcpServer";
-import type {RateLimitsMap} from "./RateLimitsMap";
+import {formatRateLimitWindow, type RateLimitsMap} from "./RateLimitsMap";
 import type {TokenCount} from "./TokenCount";
 import {logger} from "./Logger";
 import {MCP_COMMAND_INPUT_HINT, McpCommand} from "./mcp/McpCommand";
@@ -138,10 +138,16 @@ export class CodexCommands {
         return commands;
     }
 
+    /** Send any changed commands that the client would have received in a successful resume response. */
+    async publishAfterFailedResume(previous: SessionState, current: SessionState): Promise<void> {
+        const snapshot = this.snapshots.get(current);
+        if (snapshot) await this.sendCommands(current, snapshot.commands, this.published.get(previous));
+    }
+
     private async loadCommands(sessionState: SessionState): Promise<{revision: number; commands: AvailableCommand[]}> {
         const revision = (this.publishRevisions.get(sessionState) ?? 0) + 1;
         this.publishRevisions.set(sessionState, revision);
-        const skillsResponse = await this.runWithProcessCheck(() => this.codexAcpClient.listSkills(this.createSkillsListParams(sessionState)));
+        const skillsResponse = await this.runWithProcessCheck(() => this.codexAcpClient.listSessionSkills(sessionState));
         const commands = this.buildAvailableCommands(
             skillsResponse?.data ?? [],
             sessionState.clientCapabilities.airClient,
@@ -171,17 +177,7 @@ export class CodexCommands {
             if (availableCommands.length === 0 || !shouldPublish()) {
                 return;
             }
-            const key = JSON.stringify(availableCommands);
-            if (onlyChanges && this.published.get(sessionState) === key) {
-                return;
-            }
-            this.published.set(sessionState, key);
-
-            const session = new ACPSessionConnection(this.connection, sessionState.sessionId);
-            await session.update({
-                sessionUpdate: "available_commands_update",
-                availableCommands
-            });
+            await this.sendCommands(sessionState, availableCommands, onlyChanges ? this.published.get(sessionState) : undefined);
         } catch (err) {
             if (shouldPublish()) {
                 logger.error(`Failed to publish available commands for session ${sessionState.sessionId}`, err);
@@ -189,10 +185,13 @@ export class CodexCommands {
         }
     }
 
-    private createSkillsListParams(sessionState: SessionState): SkillsListParams {
-        return {
-            cwds: [sessionState.cwd, ...sessionState.additionalDirectories],
-        };
+    private async sendCommands(state: SessionState, availableCommands: AvailableCommand[], previous?: string): Promise<void> {
+        const key = JSON.stringify(availableCommands);
+        this.published.set(state, key);
+        if (previous === key) return;
+        await new ACPSessionConnection(this.connection, state.sessionId).update({
+            sessionUpdate: "available_commands_update", availableCommands,
+        });
     }
 
     private buildAvailableCommands(skillsEntries: SkillsListEntry[], airClient: boolean): AvailableCommand[] {
@@ -444,7 +443,7 @@ export class CodexCommands {
                 return { handled: true };
             }
             case "skills": {
-                const response = await this.runWithProcessCheck(() => this.codexAcpClient.listSkills(this.createSkillsListParams(sessionState)));
+                const response = await this.runWithProcessCheck(() => this.codexAcpClient.listSessionSkills(sessionState));
                 const skills = (response?.data ?? []).flatMap(entry => entry.skills);
                 const lines = skills.map(skill => {
                     const description = skill.shortDescription ?? skill.description ?? "";
@@ -495,22 +494,13 @@ export class CodexCommands {
             return { handled: true };
         }
 
-        switch (argument.toLowerCase()) {
+        const action = argument.toLowerCase();
+        switch (action) {
             case "pause":
-                await this.runWithProcessCheck(() => this.codexAcpClient.setGoalStatus(sessionId, "paused"));
+                await this.runWithProcessCheck(() => this.codexAcpClient.pauseGoal(sessionState));
                 return { handled: true };
-            case "resume":
-                options.onTurnStartPending?.();
-                return this.createGoalCommandResult(await this.runWithProcessCheck(() => this.codexAcpClient.resumeGoal(
-                    sessionId,
-                    (turnId) => {
-                        this.handleCommandTurnStarted(sessionState, options, turnId, sessionId);
-                    },
-                    undefined,
-                    options.onCommandAccepted,
-                )));
             case "clear":
-                await this.runWithProcessCheck(() => this.codexAcpClient.clearGoal(sessionId));
+                await this.runWithProcessCheck(() => this.codexAcpClient.clearGoal(sessionState));
                 return { handled: true };
         }
 
@@ -521,15 +511,14 @@ export class CodexCommands {
         }
 
         options.onTurnStartPending?.();
-        return this.createGoalCommandResult(await this.runWithProcessCheck(() => this.codexAcpClient.setGoal(
-            sessionId,
-            argument,
-            (turnId) => {
-                this.handleCommandTurnStarted(sessionState, options, turnId, sessionId);
-            },
-            undefined,
-            options.onCommandAccepted,
-        )));
+        const turnCompleted = await this.runWithProcessCheck(() => this.codexAcpClient.activateGoal(sessionState, {
+            objective: action === "resume" ? undefined : argument,
+            signal: options.signal,
+            onTurnStarted: turnId => this.handleCommandTurnStarted(sessionState, options, turnId, sessionId),
+            onAccepted: options.onCommandAccepted,
+        }));
+        // Codex continues active goals itself, even if it hasn't started a turn yet.
+        return turnCompleted ? {handled: true, turnCompleted} : {handled: true};
     }
 
     private handleCommandTurnStarted(
@@ -543,19 +532,6 @@ export class CodexCommands {
         } else {
             sessionState.currentTurnId = turnId;
         }
-    }
-
-    private createGoalCommandResult(turnCompleted: TurnCompletedNotification | null): CommandHandleResult {
-        // No matching turn observed within `runGoalSet`'s 1 s grace window. Codex auto-continues
-        // active goals itself; don't start a synthetic continuation turn here (that also skipped
-        // the goal-status check, so it fired even when the goal had stopped, e.g. budgetLimited).
-        if (turnCompleted === null) {
-            return { handled: true };
-        }
-        return {
-            handled: true,
-            turnCompleted,
-        };
     }
 
     private buildReviewTarget(instructions: string): ReviewTarget {
@@ -588,7 +564,7 @@ export class CodexCommands {
         const lines = [
             `**Model:** ${sessionState.currentModelId}`,
             `**Directory:** ${sessionState.cwd}`,
-            `**Approval:** ${agentMode.approvalPolicy}`,
+            `**Approval:** ${sessionState.restoredPermissions?.approvalPolicy ?? agentMode.approvalPolicy}`,
             permissionLine,
             `**Account:** ${accountText}`,
             `**Session:** \`${sessionState.sessionId}\``,
@@ -669,17 +645,11 @@ export class CodexCommands {
         const lines: string[] = [];
         const prefix = limitName ? `${limitName} ` : "";
 
-        if (rateLimits.primary) {
-            const percentLeft = Math.round(100 - rateLimits.primary.usedPercent);
-            const resetText = this.formatResetTime(rateLimits.primary.resetsAt);
-            const label = this.formatWindowLabel(rateLimits.primary.windowDurationMins);
-            lines.push(`**${prefix}${label}:** ${percentLeft}% left${resetText}`);
-        }
-
-        if (rateLimits.secondary) {
-            const percentLeft = Math.round(100 - rateLimits.secondary.usedPercent);
-            const resetText = this.formatResetTime(rateLimits.secondary.resetsAt);
-            const label = this.formatWindowLabel(rateLimits.secondary.windowDurationMins);
+        for (const window of [rateLimits.primary, rateLimits.secondary]) {
+            if (!window) continue;
+            const percentLeft = Math.round(100 - window.usedPercent);
+            const resetText = this.formatResetTime(window.resetsAt);
+            const label = formatRateLimitWindow(window.windowDurationMins)?.label ?? "Limit";
             lines.push(`**${prefix}${label}:** ${percentLeft}% left${resetText}`);
         }
 
@@ -723,24 +693,6 @@ export class CodexCommands {
             return value.toLocaleString("en-US", {style: "currency", currency: "USD"});
         }
         return Math.round(value).toLocaleString("en-US");
-    }
-
-    private formatWindowLabel(windowDurationMins: number | null): string {
-        if (windowDurationMins === null) {
-            return "Limit";
-        }
-        if (windowDurationMins < 60) {
-            return `${windowDurationMins}m limit`;
-        }
-        if (windowDurationMins < 1440) {
-            const hours = Math.round(windowDurationMins / 60);
-            return `${hours}h limit`;
-        }
-        if (windowDurationMins < 10080) {
-            const days = Math.round(windowDurationMins / 1440);
-            return `${days}d limit`;
-        }
-        return "Weekly limit";
     }
 
     private formatResetTime(resetsAt: number | null): string {

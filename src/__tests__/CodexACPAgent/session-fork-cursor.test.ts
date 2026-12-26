@@ -8,7 +8,7 @@ function turn(id: string, status: TurnStatus, items: ThreadItem[]): Turn {
     return {...createTurn(status, id), itemsView: "summary", items};
 }
 
-const agentItem: ThreadItem = {type: "agentMessage", id: "agent-1", text: "Steered", phase: null, memoryCitation: null, moderation: null, delivery: null, questions: null};
+const agentItem: ThreadItem = {type: "agentMessage", id: "agent-1", text: "Steered", phase: null, memoryCitation: null, fileEnvironment: null, moderation: null, delivery: null, questions: null};
 
 const turns: Turn[] = [
     turn("turn-1", "completed", [userMessageItem("c1", "First")]),

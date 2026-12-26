@@ -55,7 +55,20 @@ export function startCodexConnection(
     const reader = createJSONRPCReader(codex.stdout);
     const writer = createJSONRPCWriter(codex.stdin);
 
-    let connection = rpc.createMessageConnection(reader, writer);
+    // After `thread/resume`, Codex sends the unanswered requests of the thread again with the same ids.
+    // Skip the copies, because the first request is still being handled.
+    const seenRequestIds = new Set<rpc.RequestMessage["id"]>();
+    let connection = rpc.createMessageConnection(reader, writer, undefined, {
+        messageStrategy: {
+            handleMessage: (message, next) => {
+                if (rpc.Message.isRequest(message)) {
+                    if (seenRequestIds.has(message.id)) return;
+                    seenRequestIds.add(message.id);
+                }
+                return next(message);
+            },
+        },
+    });
 
     connection.listen();
 

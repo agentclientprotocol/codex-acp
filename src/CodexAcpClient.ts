@@ -10,10 +10,12 @@ import {
 import type {EmbeddedResourceResource} from "@agentclientprotocol/sdk/unstable";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
+import {ResponseError} from "vscode-jsonrpc";
 import type {
     ApprovalHandler,
     CodexAppServerClient,
     ElicitationHandler,
+    ExperimentalThreadResumeParams,
     ExperimentalTurnStartParams,
 } from "./CodexAppServerClient";
 import type {McpServerStartupWaitOptions, McpStartupResult} from "./mcp/McpStartupTracker";
@@ -27,17 +29,16 @@ import type {
 import type {SpeedTier} from "./FastModeConfig";
 import type {JsonValue} from "./app-server/serde_json/JsonValue";
 import {ModelId} from "./ModelId";
-import {AgentMode, type ModeRequirements} from "./AgentMode";
+import {AgentMode, type ModeConfig} from "./AgentMode";
+import os from "node:os";
 import path from "node:path";
 import {isDeepStrictEqual} from "node:util";
 import {logger} from "./Logger";
 import {isAccountReadAuthFailureError, isAccountReadUnavailableError} from "./CodexThreadErrors";
 import {listedSessionTitle, normalizeSessionTitle} from "./SessionTitle";
-import {type AcpMcpServer, type McpOverAcpToHttp, type WithAcpMcpServers, normalizeMcpServers, prepareMcpServer} from "./McpServerConfig";
+import {type McpOverAcpToHttp, type WithAcpMcpServers, normalizeMcpServers, prepareMcpServer} from "./McpServerConfig";
 import type {
     AccountUpdatedNotification,
-    ApprovalsReviewer,
-    AskForApproval,
     ConfigReadResponse,
     GetAccountRateLimitsResponse,
     GetAccountResponse,
@@ -51,12 +52,9 @@ import type {
     ReviewTarget,
     SkillsListParams,
     SkillsListResponse,
-    SandboxPolicy,
+    SandboxWorkspaceWrite,
     Thread,
     ThreadGoal,
-    ThreadGoalStatus,
-    ThreadResumeParams,
-    ThreadSourceKind,
     ThreadItem,
     ThreadItemEntry,
     ThreadItemsListResponse,
@@ -67,22 +65,29 @@ import type {
 } from "./app-server/v2";
 import packageJson from "../package.json";
 import type {AuthenticationStatusResponse} from "./AcpExtensions";
+import type {SessionState} from "./CodexAcpServer";
 import {
     agentConfiguredProviderStatus, type AuthStatus, configuredProviderAuthState, type ConfiguredAuthState, gatewayStatus,
 } from "./AuthStatusMeta";
 import {createCodexCollaborationMode} from "./CollaborationModeConfig";
 import type {ModeKind} from "./app-server/ModeKind";
-import {arePathBasenamesEqual, arePathsEqual, isAbsolutePathLike, isAbsoluteProtocolPath} from "./PathUtils";
+import {arePathsEqual, isAbsoluteProtocolPath} from "./PathUtils";
 import {CodexSubagentSubscriptions} from "./subagents/CodexSubagentSubscriptions";
 import type {SubagentProtocol} from "./subagents/AcpSubagents";
-import {isRewindableThread} from "./SessionRewind";
 import {forkSession as runForkSession, type SessionForkDependencies} from "./SessionFork";
-import type {SessionMetadata, SessionMetadataWithThread, SessionOptionMetadata} from "./SessionMetadata";
+import {
+    sessionHistoryMetadata, type SessionMetadata, type SessionMetadataWithThread, type SessionOptionMetadata,
+} from "./SessionMetadata";
 import {StoredSessionSettings} from "./StoredSessionSettings";
+import {
+    LOCAL_ENVIRONMENT_ID, onlySkillsInRoots, selectedCapabilityRoots, skillRootDirectory, skillRootsOf, ThreadSkillRoots,
+} from "./SkillRoots";
+import {invalidCursorError} from "./SessionIndex";
 import {isArchivedRolloutPath} from "./SessionIndexMutations";
+import {canonicalCwds} from "./SessionIndexWorktrees";
 import {runAccountLogin} from "./CodexAccountLogin";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
-import {isKeyedPromptId} from "./AcpV2Prompt";
+import {storedPromptKeyPrefix} from "./AcpV2Prompt";
 import {
     isMissingRolloutError,
     isNonSteerableTurnError,
@@ -113,7 +118,19 @@ export type {SessionMetadata, SessionMetadataWithThread} from "./SessionMetadata
 /** A null turn marks unavailable outcome metadata, not a failed turn. */
 export type RecordedSubagentEntry = {item: ThreadItem; completed: boolean; turnId?: string} | {turn: Turn | null};
 
-type LiveSessionOptions = Required<Pick<SessionOptionMetadata, "collaborationMode" | "currentServiceTier" | "activePermissionProfileId">>;
+type LiveSessionOptions = Required<Pick<SessionOptionMetadata, "collaborationMode" | "currentServiceTier" | "activePermissionProfileId">>
+    & Pick<SessionOptionMetadata, "restoredPermissions">;
+
+export type SessionReloadReason = "mcpServers" | "systemPrompt";
+
+type SessionRestoreOptions = {
+    resolvedCwd?: string | undefined;
+    instructions?: SessionInstructions | undefined;
+    live?: LiveSessionOptions | undefined;
+    reload?: SessionReloadReason | undefined;
+    /** Called if a reload unsubscribes the thread and both attempts to resume it fail. */
+    onSubscriptionLost?: () => void;
+};
 
 /**
  * The slice of `thread/resume` the session layer consumes, plus whether Codex
@@ -192,7 +209,7 @@ export class CodexAcpClient {
     private readonly sessionNotificationQueues = new Map<string, Promise<void>>();
     private readonly subagents: CodexSubagentSubscriptions;
     private readonly storedSessionSettings = new StoredSessionSettings();
-    private skillExtraRoots: string[] = [];
+    private readonly threadSkillRoots = new ThreadSkillRoots();
     private configPath: string | null = null;
     private initializing: Promise<void> | null = null;
     private verifiedMcpBridge?: McpOverAcpToHttp;
@@ -204,7 +221,7 @@ export class CodexAcpClient {
         private readonly mcpOverAcpToHttp?: McpOverAcpToHttp,
     ) {
         this.codexClient = codexClient;
-        this.config = codexConfig ?? {};
+        this.config = expandConfigTables(codexConfig ?? {}, "sandbox_workspace_write");
         this.modelProvider = modelProvider ?? null;
         this.gatewayConfig = null;
         this.gatewayConfigSource = null;
@@ -715,22 +732,15 @@ export class CodexAcpClient {
     }
 
     /**
-     * `thread/resume`, with a fallback for a thread Codex has not materialized
-     * on disk yet.
-     *
-     * Codex writes a thread's rollout file on its first user message, so
-     * `thread/resume` fails with "no rollout found" for a session that was
-     * created but never prompted. Such a thread is still live in the
-     * app-server -- and still subscribed, since `thread/start` subscribed it --
-     * so `thread/read` answers for it and gives back the same state resume
-     * would have. A thread id Codex has genuinely never seen fails both calls,
-     * and the original resume error is what the caller sees.
+     * `thread/resume` needs a rollout. Ephemeral threads never have one and
+     * persistent threads get one on their first user message. While Codex
+     * still holds the thread, `thread/read` can recover its live state.
      *
      * A thread that another Codex client has loaded, or that cannot continue
      * on the current model provider, fails with a clear ACP error instead of
      * the raw Codex message.
      */
-    private async resumeThread(params: ThreadResumeParams): Promise<ResumedThread> {
+    private async resumeThread(params: ExperimentalThreadResumeParams): Promise<ResumedThread> {
         try {
             const response = await this.codexClient.threadResume(params);
             return {
@@ -742,7 +752,7 @@ export class CodexAcpClient {
                     settings: {
                         collaborationMode: response.collaborationMode?.mode ?? this.getCollaborationMode(response.thread.id),
                         currentServiceTier: response.serviceTier ?? null,
-                        activePermissionProfileId: response.activePermissionProfile?.id ?? null,
+                        ...AgentMode.threadPermissions(response),
                     },
                     itemsBackwardsCursor: response.itemsBackwardsCursor ?? null,
                 },
@@ -758,7 +768,7 @@ export class CodexAcpClient {
             } catch {
                 throw err;
             }
-            logger.log("Thread has no rollout yet; resumed it from its live app-server state", {
+            logger.log("Resumed a thread without a rollout from its live app-server state", {
                 threadId: params.threadId,
             });
             return {
@@ -771,46 +781,71 @@ export class CodexAcpClient {
         }
     }
 
-    async resumeSession(
+    private async restoreSession(
         request: WithAcpMcpServers<acp.ResumeSessionRequest>,
         onSubscribed?: (status: Thread["status"]) => void,
-        previousInstructions?: SessionInstructions,
-        live?: LiveSessionOptions,
-    ): Promise<SessionMetadata> {
-        const instructions = await this.resolveSessionInstructions(request, previousInstructions);
-        const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
-        await this.refreshSkills(request.cwd, additionalDirectories);
-
-        const {config, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata} =
-            await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
-        const response = await this.resumeThreadWithInstructions({
+        options?: SessionRestoreOptions,
+    ) {
+        const instructions = await this.resolveSessionInstructions(request, options?.instructions);
+        const reload = options?.reload;
+        // Reloading requires the thread's status. Otherwise a cold resume only needs a provider hint.
+        let metadata = null;
+        if (reload) metadata = this.readSessionThread(request.sessionId);
+        else if (!options?.live) metadata = this.readSessionThread(request.sessionId).catch(() => null);
+        const [sessionConfig, modelProvider, thread] = await Promise.all([
+            this.createSessionConfig(request, options?.resolvedCwd),
+            this.getResumeModelProvider(),
+            metadata,
+        ]);
+        const {config, runtimeWorkspaceRoots, defaultPermissionProfileId, ...sessionMetadata} = sessionConfig;
+        // Either form of provider override tells Codex to reset the model and effort.
+        const restoreModel = this.canRestoreModel(thread, modelProvider);
+        if (restoreModel) delete config["model_provider"];
+        const params: ExperimentalThreadResumeParams = {
             excludeTurns: true,
             config,
             cwd: request.cwd,
-            modelProvider: await this.getResumeModelProvider(),
+            runtimeWorkspaceRoots,
+            ...(!restoreModel && {modelProvider}),
             threadId: request.sessionId,
             ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
-        }, request, previousInstructions);
+        };
+        const response = reload && thread && thread.status.type !== "notLoaded"
+            ? await this.reloadThread(params, reload, thread, options?.onSubscriptionLost)
+            : await this.resumeThread(params);
         onSubscribed?.(response.thread.status);
-        const codexModels = await this.fetchAvailableModels();
-        const currentModelId = this.createModelId(codexModels, response.model, response.reasoningEffort).toString();
+        const settings = response.rollout?.settings ?? this.liveThreadOptions(response.thread.id, options?.live) ?? {
+            collaborationMode: "default",
+            currentServiceTier: null,
+            activePermissionProfileId: defaultPermissionProfileId ?? null,
+        };
+        return {
+            response,
+            sessionId: request.sessionId,
+            ...settings,
+            threadStatus: response.thread.status,
+            ...sessionHistoryMetadata(response.thread),
+            modelProvider: response.modelProvider,
+            ...sessionMetadata,
+            ...(instructions ? {instructions} : {}),
+        };
+    }
+
+    async resumeSession(
+        request: WithAcpMcpServers<acp.ResumeSessionRequest>,
+        onSubscribed?: (status: Thread["status"]) => void,
+        options?: SessionRestoreOptions,
+    ): Promise<SessionMetadata> {
+        const {response, ...metadata} = await this.restoreSession(request, onSubscribed, options);
+        const models = await this.fetchAvailableModels();
         const sessionTitle = normalizeSessionTitle(response.thread.name);
         return {
-            sessionId: request.sessionId,
-            currentModelId: currentModelId,
-            models: codexModels,
-            ...this.resumedSessionOptions(response, defaultPermissionProfileId, live),
-            threadStatus: response.thread.status,
+            ...metadata,
+            models,
+            currentModelId: this.createModelId(models, response.model, response.reasoningEffort).toString(),
             sessionTitle,
             sessionPreviewTitle: sessionTitle === null ? normalizeSessionTitle(listedSessionTitle(response.thread)) : null,
-            rewindable: isRewindableThread(response.thread),
-            rolloutPath: response.thread.path,
-            modelProvider: response.modelProvider,
-            additionalDirectories,
-            skippedMcpServers,
-            ...(instructions ? {instructions} : {}),
-            ...permissionProfileMetadata,
-        }
+        };
     }
 
     async forkSession(
@@ -819,14 +854,12 @@ export class CodexAcpClient {
         forkCreated: (threadId: string) => void = () => {},
         previousInstructions?: SessionInstructions,
         resolveForkTurn?: SessionForkDependencies["resolveForkTurn"],
+        sourceMode?: AgentMode,
     ): Promise<SessionMetadata> {
         const instructions = await this.resolveSessionInstructions(request, previousInstructions);
-        const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
-        return await runForkSession(request, additionalDirectories, {
+        return await runForkSession(request, {
             codexClient: this.codexClient,
-            refreshSkills: (cwd, directories) => this.refreshSkills(cwd, directories),
-            createSessionConfig: (cwd, directories, mcpServers) =>
-                this.createSessionConfig(cwd, directories, mcpServers),
+            createSessionConfig: () => this.createSessionConfig(request),
             getResumeModelProvider: () => this.getResumeModelProvider(),
             fetchAvailableModels: () => this.fetchAvailableModels(),
             createCurrentModelId: (models, model, reasoningEffort) =>
@@ -837,64 +870,33 @@ export class CodexAcpClient {
             resolveForkTurn: resolveForkTurn ?? (async () => {
                 throw new Error("Forking at a session cursor needs a cursor resolver");
             }),
-        }, instructions);
+        }, instructions, sourceMode);
     }
 
     async loadSession(
         request: WithAcpMcpServers<acp.LoadSessionRequest>,
         onSubscribed?: (status: Thread["status"]) => void,
-        previousInstructions?: SessionInstructions,
-        live?: LiveSessionOptions,
+        options?: SessionRestoreOptions,
     ): Promise<SessionMetadataWithThread> {
-        const instructions = await this.resolveSessionInstructions(request, previousInstructions);
-        const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
-        await this.refreshSkills(request.cwd, additionalDirectories);
-
-        const {config, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata} =
-            await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
-        const response = await this.resumeThreadWithInstructions({
-            excludeTurns: true,
-            config,
-            cwd: request.cwd,
-            modelProvider: await this.getResumeModelProvider(),
-            threadId: request.sessionId,
-            ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
-        }, request, previousInstructions);
-        onSubscribed?.(response.thread.status);
+        const {response, ...metadata} = await this.restoreSession(request, onSubscribed, options);
         // Resume cursors bound durable history; later turns arrive through live events.
         // A null paginated cursor means there was no durable history at resume time.
-        let thread: Thread = {...response.thread, turns: []};
+        const {rollout} = response;
+        let {thread} = response;
         let history: AsyncIterable<ThreadItemEntry[]> = noItems();
-        if (response.rollout && response.thread.historyMode === "paginated") {
-            if (response.rollout.itemsBackwardsCursor !== null) {
-                history = this.codexClient.threadItemEntryPages(
-                    response.thread.id,
-                    {lastItemCursor: response.rollout.itemsBackwardsCursor},
-                );
-            }
-        } else if (response.rollout) {
-            // A legacy store reads the whole history in one request.
-            const legacy = (await this.codexClient.threadReadWithHistory(response.thread.id)).thread;
-            thread = {...legacy, turns: []};
-            history = legacyHistoryEntries(legacy.turns);
+        if (rollout && thread.historyMode !== "paginated") {
+            thread = (await this.codexClient.threadReadWithHistory(thread.id)).thread;
+            history = legacyHistoryEntries(thread.turns);
+        } else if (rollout?.itemsBackwardsCursor != null) {
+            history = this.codexClient.threadItemEntryPages(thread.id, {lastItemCursor: rollout.itemsBackwardsCursor});
         }
-        const codexModels = await this.fetchAvailableModels();
-        const currentModelId = this.createModelId(codexModels, response.model, response.reasoningEffort).toString();
+        const models = await this.fetchAvailableModels();
         return {
-            sessionId: request.sessionId,
-            currentModelId: currentModelId,
-            models: codexModels,
-            ...this.resumedSessionOptions(response, defaultPermissionProfileId, live),
-            modelProvider: response.modelProvider,
-            thread,
-            rewindable: isRewindableThread(response.thread),
-            rolloutPath: response.thread.path,
-            threadStatus: response.thread.status,
+            ...metadata,
+            models,
+            currentModelId: this.createModelId(models, response.model, response.reasoningEffort).toString(),
+            thread: {...thread, turns: []},
             history,
-            additionalDirectories,
-            skippedMcpServers,
-            ...(instructions ? {instructions} : {}),
-            ...permissionProfileMetadata,
         };
     }
 
@@ -958,14 +960,14 @@ export class CodexAcpClient {
         return null;
     }
 
-    /** Read IDs from the same history that backs ACP replay, without publishing any of it. */
-    async readRetainedPromptIds(sessionId: string): Promise<Set<string>> {
-        const ids = new Set<string>();
+    /** Index saved user message IDs by key prefix using the same history as ACP replay. */
+    async readRetainedPromptIds(sessionId: string): Promise<Map<string, string>> {
+        const ids = new Map<string, string>();
         const record = (items: ThreadItem[]) => {
             for (const item of items) {
-                if (item.type === "userMessage" && item.clientId != null && isKeyedPromptId(item.clientId)) {
-                    ids.add(item.clientId);
-                }
+                if (item.type !== "userMessage" || item.clientId == null) continue;
+                const prefix = storedPromptKeyPrefix(item.clientId);
+                if (prefix !== null) ids.set(prefix, item.clientId);
             }
         };
         try {
@@ -1009,20 +1011,14 @@ export class CodexAcpClient {
         return settings ? {
             collaborationMode: settings.collaborationMode.mode,
             currentServiceTier: settings.serviceTier,
-            activePermissionProfileId: settings.activePermissionProfile?.id ?? null,
+            ...AgentMode.threadPermissions(settings),
         } : fallback;
     }
 
-    private resumedSessionOptions(
-        response: ResumedThread,
-        defaultPermissionProfileId: string | null | undefined,
-        live?: LiveSessionOptions,
-    ): LiveSessionOptions {
-        return response.rollout?.settings ?? this.liveThreadOptions(response.thread.id, live) ?? {
-            collaborationMode: "default",
-            currentServiceTier: null,
-            activePermissionProfileId: defaultPermissionProfileId ?? null,
-        };
+    private async readSessionThread(threadId: string): Promise<Thread> {
+        const {thread} = await this.codexClient.threadRead({threadId, includeTurns: false});
+        if (thread.id !== threadId) throw sessionNotFoundRequestError(threadId);
+        return thread;
     }
 
     /** Reads the same workspace defaults and catalog as setup, without opening a thread. */
@@ -1030,70 +1026,84 @@ export class CodexAcpClient {
         request: acp.SessionOptionsRequest,
         live?: LiveSessionOptions,
     ): Promise<SessionOptionMetadata> {
-        const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
-        let thread: Thread | null = null;
-        if (request.sessionId != null) {
-            thread = (await this.codexClient.threadRead({threadId: request.sessionId})).thread;
-            if (thread.id !== request.sessionId) throw sessionNotFoundRequestError(request.sessionId);
-            if (thread.path && isArchivedRolloutPath(thread.path, this.getHomePath())) {
-                throw sessionArchivedRequestError(thread.id);
-            }
+        const additionalDirectories = readAdditionalDirectories(request);
+        const thread = request.sessionId == null ? null : await this.readSessionThread(request.sessionId);
+        if (thread?.path && isArchivedRolloutPath(thread.path, this.getHomePath())) {
+            throw sessionArchivedRequestError(thread.id);
         }
-        const [{readOption, permissionProfileMetadata}, catalog] = await Promise.all([
+        const running = live || thread?.status.type === "active" ? thread : null;
+        const [{readOption, permissionProfileMetadata}, catalog, provider] = await Promise.all([
             this.readWorkspaceConfig(request.cwd, additionalDirectories),
             this.fetchCodexModels(),
+            thread && !running ? this.getResumeModelProvider() : null,
         ]);
         const configured = (key: string) => readOption(config =>
             typeof config[key] === "string" ? config[key] : undefined) ?? null;
         const feature = (key: string) => readOption(config => recordOrNull(config["features"])?.[key]);
         const models = this.filterAvailableModels(catalog);
-        // A subscribed or running thread keeps its model on resume. A cold resume uses workspace
-        // defaults because getResumeModelProvider always supplies an explicit provider override.
-        const running = live || thread?.status.type === "active" ? thread : null;
-        const model = running?.model ?? configured("model") ?? catalog.find(model => model.isDefault)?.id ?? null;
-        const effort = running ? running.reasoningEffort : configured("model_reasoning_effort");
+        const restoredModel = running ?? (provider && this.canRestoreModel(thread, provider) ? thread : null);
+        const model = restoredModel?.model ?? configured("model") ?? catalog.find(model => model.isDefault)?.id ?? null;
+        const effort = restoredModel ? restoredModel.reasoningEffort : configured("model_reasoning_effort");
         const currentModelId = (request.sessionId == null
             ? this.newSessionModelId(models, model, effort)
             : this.createModelId(models, model, effort)).toString();
         const {defaultPermissionProfileId, ...permissions} = permissionProfileMetadata;
+        const metadata = {models, currentModelId, ...permissions};
         const restored = running && this.liveThreadOptions(running.id, live);
-        const saved = thread && !restored ? await this.storedSessionSettings.read(thread) : null;
-        const savedProfile = saved?.permissionProfileId;
-        // Extra writable roots override unnamed permissions; named profiles are resolved by ID in the new workspace.
+        if (restored) return {...metadata, ...restored};
+
+        const saved = thread ? await this.storedSessionSettings.read(thread) : null;
+        // On cold resume Codex keeps the reviewer and replaces external isolation with the workspace default.
+        const wasExternal = saved?.restoredPermissions?.sandbox === "externalSandbox";
+        const savedProfile = wasExternal ? undefined : saved?.permissionProfileId;
+        // Only explicit legacy config overrides unnamed permissions. Additional directories are runtime roots.
         const useSavedProfile = savedProfile !== undefined && !("sandbox_mode" in this.config || "default_permissions" in this.config)
             && (savedProfile === null
-                ? additionalDirectories.length === 0 && !Object.keys(this.config).some(key =>
-                    key === "sandbox_workspace_write" || key.startsWith("sandbox_workspace_write."))
+                ? !("sandbox_workspace_write" in this.config)
                 : savedProfile.startsWith(":") || permissions.permissionProfiles.some(profile => profile.id === savedProfile && profile.allowed));
+        const activePermissionProfileId = useSavedProfile ? savedProfile
+            : defaultPermissionProfileId ?? (wasExternal ? ":workspace" : null);
+        const sandbox = useSavedProfile ? saved?.restoredPermissions?.sandbox ?? null : null;
+        // Codex restores the reviewer independently of any sandbox override.
+        const savedUserReview = "approvals_reviewer" in this.config ? undefined : saved?.restoredPermissions?.userReview;
+        const userReview = savedUserReview ?? (permissions.approvalsReviewer
+            ? permissions.approvalsReviewer === "user"
+            : permissions.modeRequirements?.allowedApprovalsReviewers?.includes("user") !== false);
         const tier = saved?.serviceTier !== undefined && !("service_tier" in this.config)
             ? saved.serviceTier : configured("service_tier");
         return {
-            models,
-            currentModelId,
-            ...permissions,
-            ...(restored ?? {
-                collaborationMode: saved?.collaborationMode ?? "default",
-                // Codex gates Ultrafast and the other speeds with separate features.
-                currentServiceTier: feature(tier === "ultrafast" ? "ultrafast_mode" : "fast_mode") === false ? null : tier,
-                activePermissionProfileId: useSavedProfile ? savedProfile : defaultPermissionProfileId,
-            }),
+            ...metadata,
+            collaborationMode: saved?.collaborationMode ?? "default",
+            // Codex gates Ultrafast and the other speeds with separate features.
+            currentServiceTier: feature(tier === "ultrafast" ? "ultrafast_mode" : "fast_mode") === false ? null : tier,
+            activePermissionProfileId,
+            ...((sandbox || activePermissionProfileId?.startsWith(":")) && {restoredPermissions: {sandbox, userReview}}),
         };
     }
 
     async newSession(request: WithAcpMcpServers<acp.NewSessionRequest>): Promise<SessionMetadata> {
+        const ephemeral = recordOrNull(request._meta?.["codex"])?.["ephemeral"] === true;
         const instructions = await this.resolveSessionInstructions(request, undefined, true);
-        const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
         const developerInstructions = instructions?.developerInstructions;
-        await this.refreshSkills(request.cwd, additionalDirectories);
-
-        const {config, skippedMcpServers, defaultPermissionProfileId: _defaultPermissionProfileId, ...permissionProfileMetadata} =
-            await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
+        const {config, runtimeWorkspaceRoots, defaultPermissionProfileId, ...metadata} = await this.createSessionConfig(request);
+        const skillRoots = skillRootsOf(metadata.additionalDirectories);
+        // Set the adapter's default reviewer once, without replacing the sandbox on each prompt.
+        const autoReview = !defaultPermissionProfileId && AgentMode.Agent.isAllowedBy(metadata.modeRequirements ?? {});
         const response = await this.codexClient.threadStart({
             config,
+            ...(autoReview && {approvalsReviewer: AgentMode.Agent.approvalsReviewer}),
+            ...((metadata.resolvedCwd || metadata.additionalDirectories.length > 0) && {runtimeWorkspaceRoots}),
             modelProvider: this.getModelProvider(),
             cwd: request.cwd,
+            ...(ephemeral && {ephemeral}),
             ...(developerInstructions !== undefined && {developerInstructions}),
+            ...(skillRoots.length > 0 && {selectedCapabilityRoots: selectedCapabilityRoots(skillRoots)}),
         });
+        if (ephemeral && response.thread.ephemeral !== true) {
+            await this.codexClient.threadUnsubscribe({threadId: response.thread.id});
+            throw RequestError.invalidRequest(undefined, "Codex did not create an ephemeral session.");
+        }
+        this.threadSkillRoots.remember(response.thread.id, skillRoots);
 
         const codexModels = await this.fetchAvailableModels();
         if (codexModels.length === 0 && !this.isNarrowedByGateway()) {
@@ -1106,15 +1116,12 @@ export class CodexAcpClient {
             models: codexModels,
             collaborationMode: this.getCollaborationMode(response.thread.id),
             ...(response.thread.status?.type === "active" ? {threadStatus: response.thread.status} : {}),
-            rewindable: isRewindableThread(response.thread),
-            rolloutPath: response.thread.path,
+            ...sessionHistoryMetadata(response.thread),
             modelProvider: response.modelProvider,
             currentServiceTier: response.serviceTier ?? null,
-            additionalDirectories,
-            skippedMcpServers,
+            ...metadata,
             ...(instructions ? {instructions} : {}),
-            activePermissionProfileId: response.activePermissionProfile?.id ?? null,
-            ...permissionProfileMetadata,
+            ...AgentMode.threadPermissions(response),
         };
     }
 
@@ -1145,78 +1152,79 @@ export class CodexAcpClient {
         };
     }
 
-    private async resumeThreadWithInstructions(
-        params: ThreadResumeParams,
-        request: {sessionId: string; systemPrompt?: unknown; _meta?: unknown},
-        previous?: SessionInstructions,
+    private canRestoreModel(thread: Thread | null, provider: string): boolean {
+        return thread?.modelProvider === provider && !("model" in this.config || "model_reasoning_effort" in this.config);
+    }
+
+    private async reloadThread(
+        params: ExperimentalThreadResumeParams,
+        setting: SessionReloadReason,
+        thread: Thread,
+        onSubscriptionLost?: () => void,
     ): Promise<ResumedThread> {
-        if (!changesSystemPrompt(request, previous)) return this.resumeThread(params);
-        const {thread} = await this.codexClient.threadRead({threadId: request.sessionId});
-        if (thread.status.type === "notLoaded") return this.resumeThread(params);
+        const {threadId} = params;
         if (thread.status.type !== "idle" || thread.path === null) {
             throw acp.RequestError.invalidParams(
                 undefined,
-                "Changing systemPrompt requires an idle, persisted session; finish the turn or create a new session",
+                `Changing ${setting} requires an idle, persisted session. Finish the turn or create a new session`,
             );
         }
-        const terminals = await this.codexClient.threadBackgroundTerminalsList({threadId: request.sessionId, limit: 1});
+        const terminals = await this.codexClient.threadBackgroundTerminalsList({threadId, limit: 1});
         if (terminals.data.length > 0) {
-            throw RequestError.invalidParams(undefined, "Cannot change systemPrompt while background terminals are running");
+            throw RequestError.invalidParams(undefined, `Cannot change ${setting} while background terminals are running`);
         }
         // A start response contains a planned rollout path even before the file exists.
         try {
-            await this.codexClient.threadTurnsList({threadId: request.sessionId, limit: 1, itemsView: "notLoaded"});
+            await this.codexClient.threadTurnsList({threadId, limit: 1, itemsView: "notLoaded"});
         } catch (error) {
             if (!isMissingRolloutError(error) && !isThreadNotMaterializedError(error)) throw error;
-            throw RequestError.invalidParams(undefined, "Changing systemPrompt requires a persisted session; create a new session instead");
+            throw RequestError.invalidParams(undefined, `Changing ${setting} requires a persisted session. Create a new session instead`);
         }
         // Subscribed threads ignore resume overrides. Idle, detached threads can be rebuilt.
-        // Retained developer messages are replaced at the next compaction.
         let unloaded = false;
-        let detached = false;
-        let resumed = false;
         const release = this.codexClient.onClientTransportEvent(event => {
             if (event.eventType === "notification" && event.method === "thread/status/changed"
-                && event.params.threadId === request.sessionId && event.params.status.type === "notLoaded") {
+                && event.params.threadId === threadId && event.params.status.type === "notLoaded") {
                 unloaded = true;
             }
         });
         try {
-            await this.codexClient.threadUnsubscribe({threadId: request.sessionId});
-            detached = true;
-            const response = await this.resumeThread(params);
-            resumed = true;
+            await this.codexClient.threadUnsubscribe({threadId});
+            const response = await this.resumeThread(params).catch(async error => {
+                await this.resumeThread({threadId, excludeTurns: true}).catch(restoreError => {
+                    onSubscriptionLost?.();
+                    logger.error(`Failed to restore session ${threadId} after a failed reload`, restoreError);
+                });
+                throw error;
+            });
             if (!unloaded) {
                 throw RequestError.invalidParams(
                     undefined,
-                    "Codex kept the existing thread loaded; systemPrompt could not be changed. Retry when idle",
+                    `Codex kept the existing thread loaded and ignored ${setting}. Retry when idle`,
                 );
             }
             return response;
-        } catch (error) {
-            if (detached && !resumed) {
-                await this.resumeThread({threadId: request.sessionId, excludeTurns: true}).catch(restoreError => {
-                    logger.error(`Failed to restore session ${request.sessionId} after an instruction update`, restoreError);
-                });
-            }
-            throw error;
         } finally {
             release();
         }
     }
 
     async closeSession(sessionId: string): Promise<void> {
-        const children = this.subagents.verifiedChildThreadIds(sessionId);
         // Unsubscribe only detaches. Codex can keep the runtime and its processes alive until a later unload.
-        for (const threadId of [...children, sessionId]) {
-            await this.stopBackgroundTerminals(threadId);
-        }
+        await this.stopBackgroundTerminals(sessionId);
         await this.codexClient.threadUnsubscribe({threadId: sessionId});
         this.codexClient.clearThreadHandlers(sessionId);
         this.subagents.clear(sessionId);
     }
 
-    private async stopBackgroundTerminals(threadId: string): Promise<void> {
+    /** Stops the background terminals of the session and of its subagents. */
+    async stopBackgroundTerminals(sessionId: string): Promise<void> {
+        for (const threadId of [...this.subagents.verifiedChildThreadIds(sessionId), sessionId]) {
+            await this.stopThreadBackgroundTerminals(threadId);
+        }
+    }
+
+    private async stopThreadBackgroundTerminals(threadId: string): Promise<void> {
         try {
             // Read all pages before removing processes so cleanup cannot disturb pagination.
             const terminals = [];
@@ -1298,56 +1306,48 @@ export class CodexAcpClient {
         return response?.goal ?? null;
     }
 
-    async setGoal(
-        sessionId: string,
-        objective: string,
-        onTurnStarted?: (turnId: string) => void,
-        onGoalSet?: (goal: ThreadGoal) => void,
-        onAccepted?: () => void,
+    async activateGoal(
+        session: SessionState,
+        options: {
+            objective: string | undefined;
+            signal?: AbortSignal | undefined;
+            onTurnStarted?: (turnId: string) => void;
+            onAccepted?: (() => void) | undefined;
+        },
     ): Promise<TurnCompletedNotification | null> {
-        const params = {
-            threadId: sessionId,
-            objective,
+        const threadId = session.sessionId;
+        // Codex starts goal turns itself, without the turn/start that carries the mode and cwd.
+        let mode = AgentMode.selected(session);
+        while (mode || session.resolvedCwd) {
+            const start = Symbol("goalStart");
+            session.pendingGoalStart = start;
+            try {
+                if (mode) await this.setPermissionMode(session, mode);
+                // Codex 0.166 lacks environments on thread/settings/update. Set cwd after the profile lookup.
+                if (session.resolvedCwd) await this.codexClient.threadSettingsUpdate({threadId, cwd: session.resolvedCwd});
+                if (options.signal?.aborted || session.pendingGoalStart !== start) return null;
+            } finally {
+                if (session.pendingGoalStart === start) delete session.pendingGoalStart;
+            }
+            const currentMode = AgentMode.selected(session);
+            if (mode === currentMode) break;
+            mode = currentMode;
+        }
+        return await this.codexClient.runGoalSet({
+            threadId,
             status: "active",
-        } as const;
-        if (onGoalSet === undefined && onAccepted === undefined) {
-            return await this.codexClient.runGoalSet(params, onTurnStarted);
-        }
-        return await this.codexClient.runGoalSet(params, onTurnStarted, undefined, onGoalSet, onAccepted);
+            ...(options.objective !== undefined && {objective: options.objective}),
+        }, options.onTurnStarted, options.onAccepted);
     }
 
-    async setGoalStatus(sessionId: string, status: ThreadGoalStatus): Promise<ThreadGoal> {
-        let updatedGoal: ThreadGoal | null = null;
-        await this.codexClient.runGoalSet({
-            threadId: sessionId,
-            status,
-        }, undefined, undefined, (goal) => {
-            updatedGoal = goal;
-        });
-        if (updatedGoal === null) {
-            throw new Error(`Goal update for session ${sessionId} returned no goal`);
-        }
-        return updatedGoal;
+    async pauseGoal(session: SessionState): Promise<void> {
+        delete session.pendingGoalStart;
+        await this.codexClient.runGoalSet({threadId: session.sessionId, status: "paused"});
     }
 
-    async resumeGoal(
-        sessionId: string,
-        onTurnStarted?: (turnId: string) => void,
-        onGoalSet?: (goal: ThreadGoal) => void,
-        onAccepted?: () => void,
-    ): Promise<TurnCompletedNotification | null> {
-        const params = {
-            threadId: sessionId,
-            status: "active",
-        } as const;
-        if (onGoalSet === undefined && onAccepted === undefined) {
-            return await this.codexClient.runGoalSet(params, onTurnStarted);
-        }
-        return await this.codexClient.runGoalSet(params, onTurnStarted, undefined, onGoalSet, onAccepted);
-    }
-
-    async clearGoal(sessionId: string): Promise<void> {
-        await this.codexClient.runGoalClear({threadId: sessionId});
+    async clearGoal(session: SessionState): Promise<void> {
+        delete session.pendingGoalStart;
+        await this.codexClient.runGoalClear({threadId: session.sessionId});
     }
 
     async awaitMcpServerStartup(
@@ -1363,10 +1363,13 @@ export class CodexAcpClient {
     }
 
     private async createSessionConfig(
-        projectPath: string,
-        additionalDirectories: string[],
-        mcpServers: Array<AcpMcpServer>
+        request: WithAcpMcpServers<acp.NewSessionRequest>,
+        previousCwd?: string,
     ): Promise<SessionConfig> {
+        const {cwd: projectPath} = request;
+        const mcpServers = request.mcpServers ?? [];
+        const additionalDirectories = readAdditionalDirectories(request);
+        const resolvedCwd = resolveWorkspaceAlias(projectPath, previousCwd);
         const activeProvider = this.gatewayConfig
             ? {
                 apiType: gatewayApiTypeFromConfig(this.gatewayConfig),
@@ -1383,109 +1386,111 @@ export class CodexAcpClient {
         const overrides = mcpServers.length ? expandConfigTables(this.config, "mcp_servers", "features") : this.config;
         const mergedConfig = disableUnsupportedSkills(forceGitRootTurnDiffPaths(mergeGatewayConfig(overrides, this.gatewayConfig)));
         const {effectiveConfig, projects, permissionProfileMetadata} = await this.readWorkspaceConfig(projectPath, additionalDirectories);
-        const configWithWorkspaceRoots = mergeSandboxWorkspaceWriteRoots(
-            projects ? {...mergedConfig, projects} : mergedConfig,
+        const config = projects ? {...mergedConfig, projects} : mergedConfig;
+        const metadata = {
+            ...permissionProfileMetadata,
             additionalDirectories,
-        );
+            ...(resolvedCwd && {resolvedCwd}),
+            runtimeWorkspaceRoots: [resolvedCwd ?? projectPath, ...additionalDirectories],
+        };
         if (mcpServers.length === 0) {
-            return {config: configWithWorkspaceRoots, skippedMcpServers: [], ...permissionProfileMetadata};
+            return {config, skippedMcpServers: [], ...metadata};
         }
 
-        // config/read sees Codex's layers, but not the per-thread overrides from CODEX_CONFIG.
+        const layerServers = effectiveConfig.layers.map(({config}) => isJsonObject(config) ? config["mcp_servers"] : undefined);
+        const configuredServers = [effectiveConfig.config?.["mcp_servers"], ...layerServers].filter(isJsonObject);
+        const existingNames = new Set(configuredServers.flatMap(Object.keys));
+        const filterConflicts = process.env["DISABLE_MCP_CONFIG_FILTERING"] !== "true";
         const localServers = overrides["mcp_servers"];
-        const requestedServers = normalizeMcpServers(mcpServers, this.verifiedMcpBridge);
-        let serversToConfigure = requestedServers;
-        if (shouldDeduplicateMcpConflicts()) {
-            // Prevents Codex from deep-merging incompatible field types, such as url and stdio schemas.
-            const existingNames = this.getConfigMcpServerNames(effectiveConfig, localServers);
-            serversToConfigure = requestedServers.filter(mcp => !existingNames.has(mcp.name));
+        const serverConfigs = new Map(isJsonObject(localServers) ? Object.entries(localServers) : []);
+        const skippedMcpServers: string[] = [];
+        const pending = [];
+        for (const server of normalizeMcpServers(mcpServers, this.verifiedMcpBridge)) {
+            const {name} = server;
+            const entry = serverConfigs.get(name);
+            // A CODEX_CONFIG entry without a transport supplies settings for the client server.
+            const settings = isJsonObject(entry) && !("command" in entry) && !("url" in entry) ? entry : null;
+            const localDefinition = entry !== undefined && settings === null;
+            if (filterConflicts && (localDefinition || existingNames.has(name))) {
+                skippedMcpServers.push(name);
+                continue;
+            }
+            // Don't leave settings without a transport if the ACP bridge fails to open.
+            if (settings) serverConfigs.delete(name);
+            pending.push(prepareMcpServer(server, settings));
         }
-        const skippedMcpServers = requestedServers
-            .filter(mcp => !serversToConfigure.includes(mcp))
-            .map(mcp => mcp.name);
         if (skippedMcpServers.length > 0) {
             logger.log("Skipping requested MCP servers that the Codex config already defines", {
                 projectPath,
                 skippedMcpServers,
             });
         }
-        if (serversToConfigure.length === 0) {
-            return {config: configWithWorkspaceRoots, skippedMcpServers, ...permissionProfileMetadata};
-        }
-
-        const prepared = await Promise.all(serversToConfigure.map(prepareMcpServer));
+        const prepared = await Promise.all(pending);
         const configured = prepared.filter(server => "config" in server);
+        for (const server of configured) serverConfigs.set(server.name, server.config);
         const failures = prepared.flatMap(server => "failure" in server ? [server.failure] : []);
-        const features = configWithWorkspaceRoots["features"];
+        const features = config["features"];
         return {
             config: {
-                ...configWithWorkspaceRoots,
+                ...config,
                 // Without modern discovery Codex sends `initialize`, which the ACP bridge does not accept.
                 ...(configured.some(server => server.bridged) && {
                     features: {...(isJsonObject(features) ? features : {}), [STATELESS_MCP_FEATURE]: true},
                 }),
-                ...(configured.length > 0 && {mcp_servers: {
-                    ...(isJsonObject(localServers) ? localServers : {}),
-                    ...Object.fromEntries(configured.map(({name, config}) => [name, config])),
-                }}),
+                ...(prepared.length > 0 && {mcp_servers: Object.fromEntries(serverConfigs)}),
+                // Stop session-scoped MCP servers as soon as the thread is unsubscribed.
+                ...(configured.length > 0 && {thread_unload_delay_secs: 0}),
             },
             skippedMcpServers,
             ...(failures.length > 0 && {mcpStartupFailures: failures}),
-            ...permissionProfileMetadata,
+            ...metadata,
         };
     }
 
-    private getConfigMcpServerNames(response: ConfigReadResponse, localServers: JsonValue | undefined): Set<string> {
-        const effectiveMcpServers = response?.config?.["mcp_servers"];
-        const configLayers = response?.layers ?? [];
-        const layerMcpServers = configLayers.map(layer => {
-            return isJsonObject(layer.config) ? layer.config["mcp_servers"] : undefined;
-        });
-        const configuredMcpServers = [localServers, effectiveMcpServers, ...layerMcpServers].filter(isJsonObject);
-        return new Set(configuredMcpServers.flatMap(server => Object.keys(server)));
-    }
-
     private async readWorkspaceConfig(projectPath: string, additionalDirectories: string[]) {
-        const [permissionProfiles, modeRequirements] = await Promise.all([
+        const [permissionProfiles, configRequirements] = await Promise.all([
             this.fetchPermissionProfiles(projectPath),
-            this.readModeRequirements(),
+            this.codexClient.configRequirementsRead().catch(error => {
+                logger.log("Could not read Codex config requirements", {error: String(error)});
+                return null;
+            }),
         ]);
         const response = await this.codexClient.configRead({includeLayers: true, cwd: projectPath});
         const {effectiveConfig, projects, readOption} = sessionWorkspaceConfig(
             response, projectPath, additionalDirectories, expandConfigTables(this.config, "features"),
         );
+        // Explicit workspace modes replace the policy, so resolve each field across the enabled layers.
+        const workspace = <K extends keyof SandboxWorkspaceWrite>(key: K) => readOption(config =>
+            (config["sandbox_workspace_write"] as Partial<SandboxWorkspaceWrite> | undefined)?.[key] ?? undefined);
+        const workspaceWritePolicy = readOption(config => config["sandbox_workspace_write"] ?? undefined) ? {
+            type: "workspaceWrite" as const,
+            // Codex resolves paths from files. CODEX_CONFIG roots may still be relative.
+            writableRoots: (workspace("writable_roots") ?? []).map(root =>
+                root === "~" || root.startsWith("~/") ? path.join(os.homedir(), root.slice(1)) : path.resolve(projectPath, root)),
+            networkAccess: workspace("network_access") ?? false,
+            excludeTmpdirEnvVar: workspace("exclude_tmpdir_env_var") ?? false,
+            excludeSlashTmp: workspace("exclude_slash_tmp") ?? false,
+        } : undefined;
+        const approvalsReviewer = readOption(config => (config["approvals_reviewer"] ?? undefined) as ModeConfig["approvalsReviewer"]);
+        const approvalPolicy = readOption(config => (config["approval_policy"] ?? undefined) as ModeConfig["approvalPolicy"]);
         // A layer's sandbox_mode selects legacy permissions and supersedes a lower layer's named profile.
         const defaultPermissionProfileId = readOption(config => {
             if (typeof config["default_permissions"] === "string") return config["default_permissions"];
-            if (typeof config["sandbox_mode"] === "string" && this.config["default_permissions"] == null) return null;
+            if (typeof config["sandbox_mode"] === "string" && this.config["default_permissions"] == null) {
+                return config["sandbox_mode"] === "workspace-write" ? ":workspace" : `:${config["sandbox_mode"]}`;
+            }
             return undefined;
-        }) ?? null;
+        }) ?? (workspaceWritePolicy || approvalPolicy || approvalsReviewer ? ":workspace" : null);
         // Thread responses retain per-turn overrides; profile modes use the configured approval defaults.
         const permissionProfileMetadata = {
             permissionProfiles,
-            modeRequirements,
+            modeRequirements: configRequirements?.requirements ?? null,
             defaultPermissionProfileId,
-            ...(effectiveConfig?.config?.approval_policy != null && {approvalPolicy: effectiveConfig.config.approval_policy}),
-            ...(effectiveConfig?.config?.approvals_reviewer != null && {approvalsReviewer: effectiveConfig.config.approvals_reviewer}),
+            ...(approvalPolicy && {approvalPolicy}),
+            ...(approvalsReviewer && {approvalsReviewer}),
+            ...(workspaceWritePolicy && {workspaceWritePolicy}),
         };
         return {effectiveConfig, projects, readOption, permissionProfileMetadata};
-    }
-
-    private async readModeRequirements(): Promise<ModeRequirements | null> {
-        let requirements;
-        try {
-            requirements = (await this.codexClient.configRequirementsRead())?.requirements;
-        } catch (error) {
-            // Without the requirements every mode stays offered, as before they were read.
-            logger.log("Could not read Codex config requirements", {error: String(error)});
-            return null;
-        }
-        if (!requirements) return null;
-        return {
-            allowedApprovalPolicies: requirements.allowedApprovalPolicies,
-            allowedApprovalsReviewers: requirements.allowedApprovalsReviewers ?? null,
-            allowedSandboxModes: requirements.allowedSandboxModes,
-        };
     }
 
     private async fetchPermissionProfiles(projectPath: string): Promise<PermissionProfileSummary[]> {
@@ -1518,22 +1523,6 @@ export class CodexAcpClient {
         // Prefer an explicit/gateway provider, then the provider persisted in Codex config.
         // Keep OpenAI as the final fallback for ChatGPT-authenticated sessions without a configured provider.
         return (await this.getCurrentModelProvider()) ?? "openai";
-    }
-
-    private async refreshSkills(
-        cwd: string,
-        additionalRoots: string[]
-    ): Promise<void> {
-        if (!cwd) {
-            return;
-        }
-
-        // Codex reads the skill files again for each turn by itself, so only a change of the roots needs a request.
-        const skillExtraRoots = additionalRoots.map(root => path.join(root, ".agents", "skills"));
-        if (!arraysEqual(this.skillExtraRoots, skillExtraRoots)) {
-            await this.codexClient.skillsExtraRootsSet({ extraRoots: skillExtraRoots });
-            this.skillExtraRoots = skillExtraRoots;
-        }
     }
 
     /**
@@ -1675,12 +1664,11 @@ export class CodexAcpClient {
 
     async sendPrompt(
         request: acp.PromptRequest,
-        agentMode: AgentMode,
+        agentMode: AgentMode | null,
         modelId: ModelId,
         serviceTier: SpeedTier | null,
         disableSummary: boolean,
-        cwd: string,
-        additionalDirectories: string[],
+        {cwd, resolvedCwd, additionalDirectories}: Pick<SessionState, "cwd" | "resolvedCwd" | "additionalDirectories">,
         onTurnStarted?: (turnId: string) => void,
         shouldCancel?: () => boolean,
         clientUserMessageId?: string,
@@ -1688,22 +1676,19 @@ export class CodexAcpClient {
     ): Promise<TurnCompletedNotification | null> {
         const input = buildPromptItems(request.prompt);
         const effort = modelId.effort as ReasoningEffort | null; //TODO remove unsafe conversion
-        await this.refreshSkills(cwd, additionalDirectories);
-        if (shouldCancel?.() || stopSignal?.aborted) {
-            return null;
-        }
-        const permissionProfileId = agentMode.permissionProfileId;
+        // Codex treats configured writable roots as workspace roots, and a managed profile allowlist rejects
+        // writable roots outside them. See docs/permissions.md.
+        const writableRoots = agentMode?.sandboxPolicy?.type === "workspaceWrite" ? agentMode.sandboxPolicy.writableRoots : [];
+        // A live resume can keep old roots. Send the current set separately from persistent write grants.
+        const runtimeWorkspaceRoots = [...new Set([resolvedCwd ?? cwd, ...additionalDirectories, ...writableRoots])];
         return await this.runPromptTurn({
             threadId: request.sessionId,
             input: input,
-            approvalPolicy: agentMode.approvalPolicy,
-            approvalsReviewer: agentMode.approvalsReviewer,
-            ...(permissionProfileId
-                ? {
-                    permissions: permissionProfileId,
-                    runtimeWorkspaceRoots: [cwd, ...additionalDirectories],
-                }
-                : {sandboxPolicy: addAdditionalDirectoriesToSandboxPolicy(agentMode.sandboxPolicy!, additionalDirectories)}),
+            // Codex loads named profiles from cwd. Only the execution environment needs the real path.
+            ...(resolvedCwd
+                ? {environments: [{environmentId: LOCAL_ENVIRONMENT_ID, cwd: resolvedCwd, runtimeWorkspaceRoots}]}
+                : {runtimeWorkspaceRoots}),
+            ...sessionPermissionSettings(agentMode, cwd, resolvedCwd),
             summary: disableSummary ? "none" : "auto",
             effort: effort,
             model: modelId.model,
@@ -1735,6 +1720,10 @@ export class CodexAcpClient {
         return null;
     }
 
+    async setPermissionMode({sessionId, cwd, resolvedCwd}: SessionState, mode: AgentMode): Promise<void> {
+        await this.codexClient.threadSettingsUpdate({threadId: sessionId, ...sessionPermissionSettings(mode, cwd, resolvedCwd)});
+    }
+
     async setCollaborationMode(sessionId: string, mode: ModeKind, currentModelId: string): Promise<void> {
         await this.codexClient.threadSettingsUpdate({
             threadId: sessionId,
@@ -1756,6 +1745,29 @@ export class CodexAcpClient {
 
     async listSkills(params?: SkillsListParams): Promise<SkillsListResponse> {
         return withoutUnsupportedSkills(await this.codexClient.listSkills(params ?? {}));
+    }
+
+    /** The skills the turns of a session get: those Codex finds for its cwd, and those in its skill roots. */
+    listSessionSkills(session: {sessionId: string; cwd: string; rolloutPath: string | null}): Promise<SkillsListResponse> {
+        const known = this.threadSkillRoots.known(session.sessionId);
+        // A thread without a rollout has no saved roots.
+        if (known || !session.rolloutPath) return this.listSkillsWithRoots(session.cwd, known ?? []);
+        return this.threadSkillRoots.readSaved(session.sessionId, session.rolloutPath)
+            .then(roots => this.listSkillsWithRoots(session.cwd, roots));
+    }
+
+    private listSkillsWithRoots(cwd: string, roots: string[]): Promise<SkillsListResponse> {
+        const own = this.listSkills({cwds: [cwd]});
+        const directories = roots.flatMap(root => skillRootDirectory(root) ?? []);
+        // Not async: without roots, the commands wait for nothing but this one request.
+        if (directories.length === 0) return own;
+        return this.withSkillsInRoots(own, directories, roots);
+    }
+
+    private async withSkillsInRoots(own: Promise<SkillsListResponse>, directories: string[], roots: string[]): Promise<SkillsListResponse> {
+        // `skills/list` takes no thread, so it lists the directories of the roots, and only their roots' skills stay.
+        const [cwdSkills, directorySkills] = await Promise.all([own, this.listSkills({cwds: directories})]);
+        return {data: [...cwdSkills.data, ...await onlySkillsInRoots(directorySkills.data, roots)]};
     }
 
     private async awaitNextAccountUpdated(): Promise<AccountUpdatedNotification> {
@@ -1812,56 +1824,32 @@ export class CodexAcpClient {
     }
 
     async listSessions(request: acp.ListSessionsRequest): Promise<acp.ListSessionsResponse> {
-        // `codex exec` and `codex review` runs are not chats, so the list leaves them out, as the Codex TUI does.
-        const sourceKinds: ThreadSourceKind[] = [
-            "cli",
-            "vscode",
-            "appServer",
-            "unknown",
-        ];
-        const requestedCwd = request.cwd?.trim() ?? null;
-        const filterByCwd = (thread: Thread): boolean => {
-            if (!requestedCwd) return true;
-            if (isAbsolutePathLike(requestedCwd)) {
-                return arePathsEqual(thread.cwd, requestedCwd);
-            }
-            return arePathBasenamesEqual(thread.cwd, requestedCwd);
-        };
-
         const preferredProvider = this.getModelProvider();
-        const modelProviders = preferredProvider ? [preferredProvider] : [];
-        // The state DB answers in milliseconds. Without the flag, Codex scans and repairs every rollout file on
-        // each call, which took about 4 s per page.
-        const listResponse = await this.codexClient.threadList({
+        const {data, nextCursor} = await this.codexClient.threadList({
             cursor: request.cursor ?? null,
             sortKey: "recency_at",
-            modelProviders: modelProviders,
-            sourceKinds: sourceKinds,
+            modelProviders: preferredProvider ? [preferredProvider] : [],
+            // Exclude non-interactive runs such as `codex exec` and `codex review`.
+            sourceKinds: ["cli", "vscode", "appServer", "unknown"],
+            // Scanning and repairing every rollout file took about 4 s per page.
             useStateDbOnly: true,
+        }).catch(error => {
+            if (request.cursor != null && error instanceof ResponseError && error.code === -32600
+                && error.message.startsWith("invalid cursor:")) throw invalidCursorError(request.cursor);
+            throw error;
         });
 
-        const mapThreadToSession = (thread: Thread) => ({
-            sessionId: thread.id,
-            cwd: thread.cwd,
-            title: listedSessionTitle(thread),
-            updatedAt: new Date(thread.updatedAt * 1000).toISOString(),
-        });
-
-        let sessions = listResponse.data.map(mapThreadToSession);
-        if (requestedCwd) {
-            const filtered = listResponse.data
-                .filter(filterByCwd)
-                .map(mapThreadToSession);
-            if (filtered.length > 0 || isAbsolutePathLike(requestedCwd)) {
-                sessions = filtered;
-            } else {
-                logger.log("Ignoring non-absolute cwd filter for session/list", {cwd: requestedCwd});
-            }
-        }
+        const cwds = request.cwd ? canonicalCwds(request.cwd) : null;
+        const threads = cwds ? data.filter(thread => cwds.some(cwd => arePathsEqual(thread.cwd, cwd))) : data;
 
         return {
-            sessions,
-            nextCursor: listResponse.nextCursor ?? null,
+            sessions: threads.map(thread => ({
+                sessionId: thread.id,
+                cwd: thread.cwd,
+                title: listedSessionTitle(thread),
+                updatedAt: new Date(thread.updatedAt * 1000).toISOString(),
+            })),
+            nextCursor,
         };
     }
 
@@ -1929,15 +1917,12 @@ export class CodexAcpClient {
 
 export type JsonObject = { [key in string]?: JsonValue }
 
-export type SessionConfig = {
+export type SessionConfig = ModeConfig & Pick<SessionMetadata, "additionalDirectories" | "resolvedCwd"> & {
     config: JsonObject,
+    runtimeWorkspaceRoots: string[],
     skippedMcpServers: string[],
     mcpStartupFailures?: McpStartupResult["failed"],
     defaultPermissionProfileId?: string | null,
-    approvalPolicy?: AskForApproval,
-    approvalsReviewer?: ApprovalsReviewer,
-    permissionProfiles?: PermissionProfileSummary[],
-    modeRequirements?: ModeRequirements | null,
 }
 
 function buildPromptItems(prompt: acp.ContentBlock[]): UserInput[] {
@@ -2002,11 +1987,6 @@ function formatUriAsLink(name: string | null | undefined, uri: string): string {
         return `[@${fileName}](${uri})`;
     }
     return uri;
-}
-
-function shouldDeduplicateMcpConflicts(): boolean {
-    const disabledByEnv = process.env["DISABLE_MCP_CONFIG_FILTERING"] === "true";
-    return !disabledByEnv;
 }
 
 type WireApi = "responses";
@@ -2098,64 +2078,38 @@ function sameProviderConfig(left: GatewayConfig, right: GatewayConfig): boolean 
     return left.modelProvider === right.modelProvider && isDeepStrictEqual(left.config, right.config);
 }
 
-function readMetaAdditionalRoots(meta?: Record<string, unknown> | null): string[] | undefined {
-    const rawRoots = meta?.["additionalRoots"];
-    if (!Array.isArray(rawRoots)) {
-        return undefined;
+// macOS Seatbelt rejects symlinked workspace roots. Keep the requested path for project trust.
+function resolveWorkspaceAlias(cwd: string, previousCwd?: string) {
+    const resolvedCwd = os.platform() === "darwin" ? canonicalCwds(cwd)[1] : undefined;
+    if (previousCwd && resolvedCwd !== previousCwd) {
+        throw RequestError.invalidRequest(undefined, "The workspace symlink changed. Reopen the session to load its settings.");
     }
-
-    return uniqueStrings(rawRoots
-        .filter((value): value is string => typeof value === "string")
-        .map(value => value.trim())
-        .filter(value => value.length > 0));
+    return resolvedCwd;
 }
 
-function readAdditionalDirectories(cwd: string, additionalDirectories?: string[],  meta?: Record<string, unknown> | null): string[] {
-    const rawDirectories = additionalDirectories ?? readMetaAdditionalRoots(meta);
-    if (!rawDirectories) {
-        return [];
-    }
+function sessionPermissionSettings(mode: AgentMode | null, cwd: string, resolvedCwd?: string) {
+    if (!mode?.permissionProfileId || !resolvedCwd) return mode?.permissionSettings;
+    // Reapplying a named profile reloads the project's permission settings.
+    resolveWorkspaceAlias(cwd, resolvedCwd);
+    return {...mode.permissionSettings, cwd};
+}
 
-    const directories: string[] = [];
-    const seen = new Set<string>([cwd]);
-    for (const directory of rawDirectories) {
-        if (typeof directory !== "string") {
-            throw RequestError.invalidParams(undefined, "additionalDirectories entries must be strings");
-        }
-        if (directory.length === 0) {
-            throw RequestError.invalidParams(undefined, "additionalDirectories entries must not be empty");
-        }
-        if (!isAbsoluteProtocolPath(directory)) {
+function readAdditionalDirectories(
+    {cwd, additionalDirectories, _meta}: Pick<acp.NewSessionRequest, "cwd" | "additionalDirectories" | "_meta">,
+): string[] {
+    // The router already validates additionalDirectories. Only legacy roots bypass it.
+    if (additionalDirectories == null) {
+        const roots = _meta?.["additionalRoots"];
+        if (!Array.isArray(roots)) return [];
+        additionalDirectories = roots.filter((root): root is string => typeof root === "string")
+            .map(root => root.trim()).filter(Boolean);
+        if (additionalDirectories.some(root => !isAbsoluteProtocolPath(root))) {
             throw RequestError.invalidParams(undefined, "additionalDirectories entries must be absolute paths");
         }
-        if (!seen.has(directory)) {
-            seen.add(directory);
-            directories.push(directory);
-        }
     }
-
-    return directories;
-}
-
-function mergeSandboxWorkspaceWriteRoots(config: JsonObject, roots: string[]): JsonObject {
-    if (roots.length === 0) {
-        return config;
-    }
-
-    const existingSandboxConfig = isJsonObject(config["sandbox_workspace_write"])
-        ? config["sandbox_workspace_write"]
-        : {};
-    const existingWritableRoots = Array.isArray(existingSandboxConfig["writable_roots"])
-        ? existingSandboxConfig["writable_roots"].filter((value): value is string => typeof value === "string")
-        : [];
-
-    return {
-        ...config,
-        sandbox_workspace_write: {
-            ...existingSandboxConfig,
-            writable_roots: uniqueStrings([...existingWritableRoots, ...roots]),
-        },
-    };
+    const directories = new Set(additionalDirectories);
+    directories.delete(cwd);
+    return [...directories];
 }
 
 /** Keep turn-diff path resolution deterministic; cwd-relative paths are experimental in Codex 0.154. */
@@ -2168,31 +2122,6 @@ function forceGitRootTurnDiffPaths(config: JsonObject): JsonObject {
             cwd_relative_turn_diffs: false,
         },
     };
-}
-
-function addAdditionalDirectoriesToSandboxPolicy(
-    sandboxPolicy: SandboxPolicy,
-    additionalDirectories: string[]
-): SandboxPolicy {
-    if (additionalDirectories.length === 0 || sandboxPolicy.type !== "workspaceWrite") {
-        return sandboxPolicy;
-    }
-
-    return {
-        ...sandboxPolicy,
-        writableRoots: uniqueStrings([...sandboxPolicy.writableRoots, ...additionalDirectories]),
-    };
-}
-
-function uniqueStrings(values: string[]): string[] {
-    return Array.from(new Set(values));
-}
-
-function arraysEqual(left: string[], right: string[]): boolean {
-    if (left.length !== right.length) {
-        return false;
-    }
-    return left.every((value, index) => value === right[index]);
 }
 
 function isJsonObject(value: JsonValue | undefined): value is JsonObject {

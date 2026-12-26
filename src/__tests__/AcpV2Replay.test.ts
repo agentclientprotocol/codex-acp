@@ -90,22 +90,50 @@ describe("V2 replay boundaries", () => {
         ]);
     });
 
-    it.each(["failure", "cancellation"] as const)("does not certify a replay after %s and releases pending requests", async outcome => {
+    it("withdraws an elicitation still waiting for replay when the session closes", async () => {
+        let closing = false;
+        const client = {notify: vi.fn(), request: vi.fn()} as unknown as AcpV2ClientConnection;
+        const v2 = new AcpV2Connection(client);
+        v2.setClientDelivery(new AcpClientDelivery(v2.extensionOnlyV1View(), () => closing, 2));
+        const sessionId = "session";
+        const release = v2.replay.reserve(sessionId, []);
+        await expect(v2.replay.run(sessionId, async () => { throw new Error("Unavailable"); })).rejects.toThrow("Unavailable");
+        const pending = v2.client.request("elicitation/create", {
+            sessionId, mode: "form", message: "Proceed?", requestedSchema: {type: "object", properties: {}},
+        });
+        closing = true;
+        await release(true);
+        await expect(pending).rejects.toMatchObject({code: -32800});
+        expect(client.request).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        {outcome: "failure", deliver: true}, {outcome: "cancellation", deliver: false},
+    ])("does not certify a replay after $outcome and holds until releaseFailed (deliver: $deliver)", async ({outcome, deliver}) => {
         const sent: acp.UpdateSessionNotification[] = [];
+        const running: acp.UpdateSessionNotification = {sessionId: "session", update: {sessionUpdate: "state_update", state: "running"}};
+        const idle: acp.UpdateSessionNotification = {sessionId: "session", update: {sessionUpdate: "state_update", state: "idle"}};
         const replay = new AcpV2Replay(async params => { sent.push(params); });
         const controller = new AbortController();
+        const release = replay.reserve("session", []);
         let waiting!: Promise<void>;
         const failed = replay.run("session", async () => {
             waiting = replay.wait("session");
             // Attach the rejection handler before the replay releases it.
             void waiting.catch(() => {});
-            await replay.notify({sessionId: "session", update: {sessionUpdate: "state_update", state: "running"}});
+            await replay.notify(running);
             if (outcome === "failure") throw new Error("History unavailable");
             controller.abort();
         }, controller.signal);
         await expect(failed).rejects.toThrow(outcome === "failure" ? "History unavailable" : "Session replay was cancelled");
-        await expect(waiting).rejects.toMatchObject({code: -32800});
+        // The error response is not written yet.
+        await replay.notify(idle);
         expect(sent).toEqual([]);
+        await release(deliver);
+        if (deliver) await waiting;
+        else await expect(waiting).rejects.toMatchObject({code: -32800});
+        expect(sent).toEqual(deliver ? [running, idle] : []);
+        sent.length = 0;
         await replay.run("session", async () => {});
         expect(sent).toEqual([{sessionId: "session", update: {sessionUpdate: "replay_complete"}}]);
     });

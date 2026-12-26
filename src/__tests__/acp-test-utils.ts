@@ -13,7 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import {AgentMode} from "../AgentMode";
 import {DEFAULT_COLLABORATION_MODE} from "../CollaborationModeConfig";
-import {afterEach, beforeEach, expect, vi} from "vitest";
+import {afterEach, beforeEach, expect, onTestFinished, vi} from "vitest";
 import type {Model, ReasoningEffortOption, Turn} from "../app-server/v2";
 import {CodexSubagentEventRouter} from "../subagents/CodexSubagentEventRouter";
 import {CodexEventHandler, SessionFailureIds} from "../CodexEventHandler";
@@ -218,11 +218,29 @@ export function createTestFixture(): TestFixture {
     });
 }
 
+export function createSymlinkedMacWorkspace() {
+    const platform = vi.spyOn(os, "platform").mockReturnValue("darwin");
+    onTestFinished(() => platform.mockRestore());
+    const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "codex-acp-workspace-")));
+    onTestFinished(() => removeDirectoryWithRetry(dir));
+    const project = path.join(dir, "project");
+    const alias = path.join(dir, "alias");
+    fs.mkdirSync(project);
+    fs.symlinkSync(project, alias, "junction");
+    return {project, alias};
+}
+
 function createTestCodexHome(): string {
     const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-acp-codex-home-"));
     writeCodexHomeConfig(codexHome);
     return codexHome;
 }
+
+/**
+ * Keeps Codex from cloning the curated plugins repo (~100 MB) into every fresh test CODEX_HOME.
+ * A dotted key, so tests can still append other `features.*` keys at the top level.
+ */
+export const DISABLE_PLUGINS_TOML = "features.plugins = false";
 
 export function writeCodexHomeConfig(
     codexHome: string,
@@ -236,6 +254,7 @@ export function writeCodexHomeConfig(
     let body = Object.entries(entries)
         .map(([key, value]) => `${key} = "${value}"`)
         .join("\n");
+    body += `\n${DISABLE_PLUGINS_TOML}`;
     for (const server of mcpServers) {
         body += `\n\n[mcp_servers."${escapeTOML(server.name)}"]`;
         body += `\ncommand = "${escapeTOML(server.command)}"`;
@@ -302,9 +321,11 @@ export function createCodexMockTestFixture(
     };
 
     const mockCodexConnection = {
-        sendRequest: (method: string) => Promise.resolve(
-            method === "thread/backgroundTerminals/list" ? {data: [], nextCursor: null} : undefined,
-        ),
+        sendRequest: async (method: string) => {
+            if (method === "thread/backgroundTerminals/list") return {data: [], nextCursor: null};
+            if (method === "config/read") return {config: {}, origins: {}, layers: null};
+            return undefined;
+        },
         onUnhandledNotification: (handler: (notification: any) => void) => {
             unhandledNotificationHandler = handler;
         },
@@ -435,11 +456,13 @@ export function createTestSessionState(overrides?: Partial<SessionState>): Sessi
         codexReportedRunningTurnId: null,
         lastTokenUsage: null,
         totalTokenUsage: null,
+        tokenUsageByThread: new Map(),
         promptTokenUsage: null,
         threadHasHistory: true,
         hasTurn: false,
         lastEndedTurnId: null,
         endCursorEntity: null,
+        ephemeral: false,
         rewindable: false,
         rolloutPath: null,
         rewinding: false,
@@ -450,6 +473,7 @@ export function createTestSessionState(overrides?: Partial<SessionState>): Sessi
         authProvider: null,
         cwd: "/test/cwd",
         additionalDirectories: [],
+        mcpServers: [],
         sessionId,
         currentModelId: "model-id[effort]",
         availableModels: [],

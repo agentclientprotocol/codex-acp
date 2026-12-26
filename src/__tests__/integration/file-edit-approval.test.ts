@@ -1,19 +1,18 @@
-// The model edits a file with apply_patch; the test user allows the edit.
-// Read-only mode makes Codex ask for permission before writing.
+// Read-only sessions must ask before applying a patch, including after a resume or fork.
 import fs from "node:fs";
 import path from "node:path";
+import type {InitialSessionConfigOption} from "@agentclientprotocol/sdk/unstable";
 import {afterEach, beforeEach, expect, it} from "vitest";
 import {ApprovalOptionId} from "../../permissions/option-ids";
-import type {SpawnedAgentFixture} from "../CodexACPAgent/e2e/spawned-agent-fixture";
+import {createSpawnedAgentFixture, type SpawnedAgentFixture} from "../CodexACPAgent/e2e/spawned-agent-fixture";
 import {
     answerPermissions,
     connectAndLogin,
     describeIntegration,
     expectNoUnscriptedModelRequests,
+    INTEGRATION_MODEL_ID,
     modelRequestInput,
-    openSession,
     sendPrompt,
-    spawnAgent,
     stopAll,
     toolCallUpdates,
 } from "./integration-fixture";
@@ -26,79 +25,129 @@ describeIntegration("integration: file edit approval", () => {
     let mock: MockResponsesServer;
     let agent: SpawnedAgentFixture;
     let sessionId: string;
+    let workspace: {cwd: string; additionalDirectories: string[]};
+    const model: InitialSessionConfigOption = {configId: "model", value: INTEGRATION_MODEL_ID.model};
 
     beforeEach(async () => {
-        // Start the mock model: a local HTTP server in place of the OpenAI API.
         mock = await startMockResponsesServer();
-        // Spawn the agent: the codex-acp process, which starts `codex app-server` itself.
-        agent = await spawnAgent();
-        // Connect over ACP and log in through `gateway` with the mock's address.
+        // An INITIAL_AGENT_MODE override would hide a failed restore.
+        agent = await createSpawnedAgentFixture(async () => {}, {INITIAL_AGENT_MODE: undefined});
         await connectAndLogin(agent, mock.baseUrl);
-        // Open a session in a temp workspace.
-        sessionId = await openSession(agent);
+        const extra = path.join(agent.workspaceDir, "..", "extra");
+        fs.mkdirSync(extra);
+        workspace = {cwd: agent.workspaceDir, additionalDirectories: [extra]};
     });
 
-    // Stop the agent and the mock, remove the temp dirs.
-    afterEach(async () => {
-        await stopAll(agent, mock);
-    });
+    afterEach(() => stopAll(agent, mock));
 
-    function readWorkspaceFile(name: string): string {
-        return fs.readFileSync(path.join(agent.workspaceDir, name), "utf8");
+    async function open(mode: string) {
+        const session = await agent.connection.request("session/new", {
+            ...workspace, mcpServers: [], configOptions: [model, {configId: "mode", value: mode}],
+        });
+        expect(session.modes?.currentModeId).toBe(mode);
+        sessionId = session.sessionId;
     }
 
-    /** One edit permission request, pointing at `fileName`. Returns its tool call id. */
-    function expectOneEditPermissionFor(fileName: string): string | undefined {
-        const requests = agent.readPermissionRequests(sessionId, "edit");
+    async function openSaved(mode: string) {
+        await open(mode);
+        mock.enqueue(textResponse("OK"));
+        await sendPrompt(agent, sessionId, "Reply OK");
+    }
+
+    const selectMode = (value: string) => agent.connection.request("session/set_config_option", {sessionId, configId: "mode", value});
+
+    async function restart() {
+        agent = await agent.restart();
+        await connectAndLogin(agent, mock.baseUrl);
+    }
+
+    function expectEditPermission(target: string) {
+        const requests = agent.readPermissionRequests(target, "edit");
         expect(requests).toHaveLength(1);
-        const toolCall = requests[0]?.toolCall;
-        expect(toolCall?.locations?.some((l) => l.path.endsWith(fileName))).toBe(true);
-        return toolCall?.toolCallId;
+        const {toolCall} = requests[0]!;
+        expect(toolCall.locations?.some(l => l.path.endsWith("hello.txt"))).toBe(true);
+        return toolCall.toolCallId;
     }
 
-    /** The client was shown a diff of `fileName` on that tool call (permission requests carry only paths). */
-    function expectDiffShown(toolCallId: string | undefined, fileName: string): void {
-        const diffs = toolCallUpdates(agent, sessionId)
-            .filter((u) => u.toolCallId === toolCallId)
-            .flatMap((u) => u.content ?? [])
-            .filter((c) => c.type === "diff");
-        expect(diffs.some((d) => d.path.endsWith(fileName))).toBe(true);
-    }
-
-    /** Codex sent the patch result back to the model in its 2nd request. */
-    function expectPatchResultSentToModel(): void {
-        expect(mock.promptRequests).toHaveLength(2);
-        expect(modelRequestInput(mock, 1).some((i) => i.type === "custom_tool_call_output" && i.call_id === CALL_ID)).toBe(true);
-    }
-
-    /**
-     * Scenario:
-     * 1. The user sends the prompt "patch file".
-     * 2. The model sends a patch that adds hello.txt with the text "edit-ok".
-     * 3. Codex asks the user for permission to edit; the user allows it once.
-     * 4. Codex writes the file and sends the patch result to the model.
-     * 5. The model replies "done".
-     * Expected:
-     * - the turn ends with `end_turn`;
-     * - there was one edit permission request, for hello.txt;
-     * - the client was shown the diff of hello.txt;
-     * - hello.txt in the workspace contains "edit-ok";
-     * - the model's 2nd request contains the patch result.
-     */
     it("writes the file when the user allows the edit", async () => {
-        // Script the model (send the patch, then "done") and the user (allow once).
+        await open("read-only");
         mock.enqueue(applyPatchResponse(CALL_ID, ADD_HELLO_PATCH), textResponse("done"));
         answerPermissions(agent, "edit", ApprovalOptionId.AllowOnce);
 
-        // Send the prompt and wait for the turn to end.
         const response = await sendPrompt(agent, sessionId, "patch file");
 
-        // Check the client, the disk, and what Codex sent to the model.
         expect(response.stopReason).toBe("end_turn");
-        const toolCallId = expectOneEditPermissionFor("hello.txt");
-        expectDiffShown(toolCallId, "hello.txt");
-        expect(readWorkspaceFile("hello.txt")).toBe("edit-ok\n");
-        expectPatchResultSentToModel();
+        const toolCallId = expectEditPermission(sessionId);
+        const diffs = toolCallUpdates(agent, sessionId)
+            .filter(u => u.toolCallId === toolCallId)
+            .flatMap(u => u.content ?? [])
+            .filter(c => c.type === "diff");
+        expect(diffs.some(d => d.path.endsWith("hello.txt"))).toBe(true);
+        expect(fs.readFileSync(path.join(workspace.cwd, "hello.txt"), "utf8")).toBe("edit-ok\n");
+        expect(mock.promptRequests).toHaveLength(2);
+        expect(modelRequestInput(mock, 1).some(i => i.type === "custom_tool_call_output" && i.call_id === CALL_ID)).toBe(true);
         expectNoUnscriptedModelRequests(mock);
+    });
+
+    it.each([
+        {initial: "read-only", operation: "fork"},
+        {initial: "read-only", operation: "restart"},
+        {initial: "agent-full-access", operation: "close"},
+        {initial: "agent-full-access", operation: "restart"},
+    ])("asks before editing after $operation with the first turn in $initial", async ({initial, operation}) => {
+        await openSaved(initial);
+        if (initial !== "read-only") await selectMode("read-only");
+        if (operation === "close") await agent.connection.request("session/close", {sessionId});
+        if (operation === "restart") await restart();
+        const preview = await agent.connection.request("session/options", {...workspace, sessionId});
+        const restored = operation === "fork"
+            ? await agent.connection.request("session/fork", {...workspace, sessionId, configOptions: [model]})
+            : {sessionId, ...await agent.connection.request("session/resume", {...workspace, sessionId})};
+        const mode = expect.objectContaining({id: "mode", currentValue: "read-only"});
+        expect(preview.configOptions).toContainEqual(mode);
+        expect(restored.configOptions).toContainEqual(mode);
+
+        mock.enqueue(applyPatchResponse(CALL_ID, ADD_HELLO_PATCH));
+        answerPermissions(agent, "edit", ApprovalOptionId.Cancel);
+        await sendPrompt(agent, restored.sessionId, "patch file");
+        expectEditPermission(restored.sessionId);
+        expect(fs.existsSync(path.join(workspace.cwd, "hello.txt"))).toBe(false);
+        expectNoUnscriptedModelRequests(mock);
+    });
+
+    it("saves Read-only without changing the permissions of a running turn", async () => {
+        await openSaved("agent-full-access");
+        mock.setResponseHandler(async request => {
+            if (!mock.promptRequests.includes(request)) return textResponse('{"title":"Integration test"}');
+            if (mock.promptRequests.length === 2) {
+                await selectMode("read-only");
+                return applyPatchResponse(CALL_ID, ADD_HELLO_PATCH);
+            }
+            return textResponse("done");
+        });
+        await sendPrompt(agent, sessionId, "patch file");
+        expect(agent.readPermissionRequests(sessionId, "edit")).toEqual([]);
+        expect(fs.readFileSync(path.join(workspace.cwd, "hello.txt"), "utf8")).toBe("edit-ok\n");
+
+        await restart();
+        const resumed = await agent.connection.request("session/resume", {...workspace, sessionId});
+        expect(resumed.configOptions).toContainEqual(expect.objectContaining({id: "mode", currentValue: "read-only"}));
+    });
+
+    it.each([
+        {from: "agent-full-access", to: "permission-profile:review"},
+        {from: "permission-profile:review", to: "agent-full-access"},
+    ])("restores $to selected after a turn in $from", async ({from, to}) => {
+        // The fixture recreates config.toml on restart. Neither selected mode is the default.
+        const config = path.join(agent.codexHome, "config.toml");
+        const profile = '\ndefault_permissions = ":workspace"\npermissions.review.extends = ":read-only"\n';
+        fs.appendFileSync(config, profile);
+        await openSaved(from);
+        await selectMode(to);
+
+        await restart();
+        fs.appendFileSync(config, profile);
+        const resumed = await agent.connection.request("session/resume", {...workspace, sessionId});
+        expect(resumed.configOptions).toContainEqual(expect.objectContaining({id: "mode", currentValue: to}));
     });
 });

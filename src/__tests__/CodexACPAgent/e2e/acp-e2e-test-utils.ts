@@ -2,7 +2,7 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import {describe, expect} from "vitest";
 import {AgentMode} from "../../../AgentMode";
 import {CODEX_API_KEY_ENV_VAR, OPENAI_API_KEY_ENV_VAR} from "../../../CodexAuthMethod";
-import {createSpawnedAgentFixture, type SpawnedAgentFixture,} from "./spawned-agent-fixture";
+import {createSpawnedAgentFixture, initializeClient, type SpawnedAgentFixture} from "./spawned-agent-fixture";
 
 export {
     createPermissionResponder,
@@ -50,7 +50,6 @@ export function expectNoPermissionRequests(fixture: SpawnedAgentFixture, session
 export async function createAuthenticatedFixture(
     initialMode?: AgentMode,
     mcpServers?: acp.McpServerStdio[],
-    airCapabilities?: string[],
 ): Promise<SpawnedAgentFixture> {
     const apiKey = requireLiveApiKey();
     const extraEnv = initialMode ? {INITIAL_AGENT_MODE: initialMode.id} : undefined;
@@ -72,7 +71,7 @@ export async function createAuthenticatedFixture(
         if (authenticationStatus["type"] !== "api-key") {
             throw new Error(`Unexpected authentication status: ${JSON.stringify(authenticationStatus)}`);
         }
-    }, extraEnv, mcpServers, airCapabilities);
+    }, extraEnv, mcpServers);
 }
 
 export async function createGatewayFixture(
@@ -101,42 +100,15 @@ export async function createGatewayFixture(
     });
 }
 
-function buildClientCapabilities(airCapabilities?: string[]): acp.ClientCapabilities {
-    return {
-        fs: {
-            readTextFile: true,
-            writeTextFile: true,
-        },
-        terminal: true,
-        auth: {
-            _meta: {
-                gateway: true,
-            },
-        },
-        _meta: {
-            "terminal-auth": true,
-            ...(airCapabilities ? {jetbrains: {air: {version: 1, capabilities: airCapabilities}}} : {}),
-        },
-    };
-}
-
 type Authenticator = (connection: acp.ClientContext, authMethods: acp.AuthMethod[]) => Promise<void>;
 
 async function createSpawnedFixture(
     authenticate: Authenticator,
     extraEnv?: NodeJS.ProcessEnv,
     mcpServers?: acp.McpServerStdio[],
-    airCapabilities?: string[],
 ): Promise<SpawnedAgentFixture> {
     return await createSpawnedAgentFixture(async (connection) => {
-        const initializeResponse = await connection.request(acp.methods.agent.initialize, {
-            protocolVersion: acp.PROTOCOL_VERSION,
-            clientCapabilities: buildClientCapabilities(airCapabilities),
-            clientInfo: {
-                name: "vitest",
-                version: "1.0.0",
-            },
-        });
+        const initializeResponse = await initializeClient(connection, {"terminal-auth": true});
 
         if (initializeResponse.protocolVersion !== acp.PROTOCOL_VERSION) {
             throw new Error(`Unexpected protocol version: ${initializeResponse.protocolVersion}`);

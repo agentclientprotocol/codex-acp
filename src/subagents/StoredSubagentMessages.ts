@@ -98,9 +98,8 @@ export class StoredSubagentMessages {
                 }
             }
             if (stat.size > this.size) {
-                await readRollout(rollout, async chunks => {
-                    for await (const chunk of chunks) this.lines.push(chunk);
-                }, {start: this.size, end: stat.size - 1});
+                const chunks = readRollout(rollout, {start: this.size, end: stat.size - 1});
+                for await (const chunk of chunks) this.lines.push(chunk);
                 if (rollout.compressed) this.lines.end();
             }
             this.revision = revision;
