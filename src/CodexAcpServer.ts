@@ -385,7 +385,9 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
     mcpServers: AcpMcpServer[];
     currentGoal?: ThreadGoalSnapshot | null;
     goalRevision: number;
-    /** A later goal action can supersede a start while Codex applies permissions. */
+    /** Codex defers a copied goal until the first turn on the fork. */
+    pendingForkGoal?: "fresh" | "restored";
+    /** A later goal action can supersede a start during permissions or continuation. */
     pendingGoalStart?: symbol;
     sessionTitle: string | null;
     sessionTitleSource: "unset" | "fallback" | "explicit" | "unknown";
@@ -1644,6 +1646,7 @@ export class CodexAcpServer {
             cwd: request.cwd,
             mcpServers: requestedMcpServers,
             threadHasHistory: operation !== "new",
+            ...(operation === "fork" && {pendingForkGoal: "fresh" as const}),
             sessionTitle: sessionMetadata.sessionTitle ?? sessionMetadata.sessionPreviewTitle ?? null,
             sessionTitleSource: sessionMetadata.sessionTitle ? "explicit" : operation === "resume" ? "unknown" : "unset",
             subagents: this.createSubagentRouter(sessionId, false, sessionMetadata.rolloutPath),
@@ -1861,6 +1864,7 @@ export class CodexAcpServer {
             additionalDirectories: metadata.additionalDirectories,
             ...(metadata.resolvedCwd && {resolvedCwd: metadata.resolvedCwd}),
             goalRevision: 0,
+            ...(metadata.resumedFork && {pendingForkGoal: "restored" as const}),
             asyncTasks: this.createAsyncTasks(sessionId),
             compactions: new CodexSessionCompactions(),
             toolCallReports: this.clientDelivery.reports,
@@ -1876,6 +1880,8 @@ export class CodexAcpServer {
         if (previous) {
             this.peer.mcpStartup.close(sessionState.sessionId);
             delete previous.pendingGoalStart;
+            if (previous.pendingForkGoal) sessionState.pendingForkGoal = previous.pendingForkGoal;
+            else delete sessionState.pendingForkGoal;
         }
         if (previous?.asyncTasks !== sessionState.asyncTasks) previous?.asyncTasks.clear();
         // The new state holds no suggestion, so the old one must drop its result in flight and clear what it published.
@@ -2035,6 +2041,7 @@ export class CodexAcpServer {
         if (event.method !== "turn/started" || event.params.threadId !== sessionState.sessionId) {
             return;
         }
+        delete sessionState.pendingForkGoal;
         sessionState.codexReportedRunningTurnId = event.params.turn.id;
         await this.reportCodexTurnState(sessionState.sessionId, {state: "running"});
     }
