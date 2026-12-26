@@ -68,12 +68,7 @@ export function isInvalidThreadIdError(err: unknown): boolean {
     return text.includes("invalid thread id:") || text.includes("invalid session id:");
 }
 
-/**
- * `turn/interrupt` answers this both for a turn that has already finished and
- * for one Codex has not registered as interruptible yet -- a `session/cancel`
- * that lands in the window between the turn's first streamed event and that
- * registration.
- */
+/** Codex can report no active turn before it accepts interrupts or after the turn ends. */
 export function isNoActiveTurnError(err: unknown): boolean {
     return errorText(err).includes("no active turn to interrupt");
 }
@@ -84,11 +79,7 @@ export function isNonSteerableTurnError(err: unknown): boolean {
     return text.includes("cannot steer a review turn") || text.includes("cannot steer a compact turn");
 }
 
-/**
- * `turn/interrupt` answers this when Codex has since moved on to another turn --
- * most commonly a review's child turn -- registered after the id we sent. The
- * message names the turn Codex considers active, which is the id to retry with.
- */
+/** Returns the requested and active turn IDs when Codex reports a mismatch, or `null` for other errors. */
 export function parseExpectedActiveTurnMismatch(err: unknown): {expected: string, found: string} | null {
     const match = errorText(err).match(/expected active turn id (\S+) but found (\S+)/);
     return match ? {expected: match[1]!, found: match[2]!} : null;

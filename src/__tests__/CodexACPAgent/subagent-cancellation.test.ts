@@ -35,6 +35,9 @@ describe.each([1, 2] as const)("ACP v%s direct child cancellation", version => {
         h.emit(on(thread, turnStarted(turn)));
         await vi.waitFor(() => expect(cancellable(thread)).toBe(true));
     }
+    function rejectNextInterrupt(message: string) {
+        h.setCodexResponse("turn/interrupt", vi.fn().mockRejectedValueOnce(new Error(message)).mockResolvedValue({}));
+    }
     const load = () => h.request(version === 1 ? "session/load" : "session/resume", {
         sessionId, cwd, mcpServers: [], ...(version === 2 ? {replayFrom: {type: "start"}} : {}),
     });
@@ -111,6 +114,37 @@ describe.each([1, 2] as const)("ACP v%s direct child cancellation", version => {
                 await expect(approval).resolves.toEqual({decision: "accept"});
             }
         } finally { answer?.(); }
+    });
+
+    it.each([
+        {target: "child", error: "expected active turn id worker-turn but found older-turn"},
+        {target: "parent", error: "no active turn to interrupt"},
+    ])("retries the interrupt for the same turn when cancelling the $target", async ({target, error}) => {
+        await connect();
+        h.emit(turnStarted());
+        await start();
+        rejectNextInterrupt(error);
+
+        await h.agent.cancel({sessionId: target === "parent" ? sessionId : id("worker")});
+        const workerTurn = {threadId: "worker", turnId: "worker-turn"};
+        expect(h.turnInterruptCalls().filter(call => call.threadId === "worker")).toEqual([workerTurn, workerTurn]);
+    });
+
+    it("drops a pending retry when the child starts another turn", async () => {
+        await connect();
+        await start();
+        rejectNextInterrupt("no active turn to interrupt");
+
+        vi.useFakeTimers();
+        try {
+            const cancellation = h.agent.cancel({sessionId: id("worker")});
+            await vi.advanceTimersByTimeAsync(0);
+            h.emit(on("worker", turnCompleted("worker-turn")));
+            h.emit(on("worker", turnStarted("next-turn")));
+            await vi.advanceTimersToNextTimerAsync();
+            await cancellation;
+            expect(h.turnInterruptCalls()).toEqual([{threadId: "worker", turnId: "worker-turn"}]);
+        } finally { vi.useRealTimers(); }
     });
 
     it("withdraws only selected requests and rejects an accepted late reply", async () => {
@@ -194,17 +228,15 @@ describe.each([1, 2] as const)("ACP v%s direct child cancellation", version => {
         } finally { release(); }
     });
 
-    it("allows retry after an interrupt failure without fabricating cancellation", async () => {
+    it("waits for another cancellation request after a non-retryable error", async () => {
         await connect();
         await start();
-        let attempted = false;
-        h.setCodexResponse("turn/interrupt", async () => { attempted = true; throw new Error("Provider stop failed"); });
-        await h.cancel(id("worker"));
-        await vi.waitFor(() => expect(attempted).toBe(true));
+        rejectNextInterrupt("Provider stop failed");
+        await h.agent.cancel({sessionId: id("worker")});
+        expect(h.turnInterruptCalls()).toHaveLength(1);
+        await h.agent.cancel({sessionId: id("worker")});
         await flush(h);
-        h.setCodexResponse("turn/interrupt", async () => ({}));
-        await h.cancel(id("worker"));
-        await vi.waitFor(() => expect(h.turnInterruptCalls()).toHaveLength(2));
+        expect(h.turnInterruptCalls()).toHaveLength(2);
         expect(roster().some(update => update.state != null
             && (update.state as {stopReason?: string}).stopReason === "cancelled")).toBe(false);
     });

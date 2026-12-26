@@ -437,13 +437,8 @@ const TITLE_GENERATION_SETTLE_TIMEOUT_MS = 10_000;
 // Codex persists this identity in userMessage.clientId, so history can omit the internal command.
 const PLAN_IMPLEMENTATION_MESSAGE_ID_PREFIX = "codex-acp:plan-implementation:";
 
-/**
- * Backoff for re-sending `turn/interrupt` when Codex reports the turn is not
- * interruptible yet. Covers the sub-second window between a turn's first
- * streamed event -- which is what prompts a client to cancel in the first
- * place -- and Codex registering the turn as interruptible.
- */
-const NO_ACTIVE_TURN_RETRY_DELAYS_MS = [25, 50, 100, 200, 400];
+// Codex can send `turn/started` before it accepts an interrupt for that turn.
+const TURN_INTERRUPT_RETRY_DELAYS_MS = [25, 50, 100, 200, 400];
 /** How long `session/rewind` waits for the interrupted turns of the session's subagents to end. */
 const SUBAGENT_STOP_TIMEOUT_MS = 10_000;
 const SUBAGENT_STOP_POLL_MS = 25;
@@ -961,22 +956,14 @@ export class CodexAcpServer {
         });
     }
 
-    private interruptTurn(session: SessionState, threadId: string, turnId: string): Promise<void> {
-        // Codex can leave exec_command running and send a final usage update during the interrupt.
-        // Queue cleanup ahead of that update and turn/completed, alongside the interrupt itself.
-        this.codexAcpClient.enqueueSessionNotification(session.sessionId, () => session.asyncTasks.stopForeground(threadId, turnId));
-        return this.codexAcpClient.turnInterrupt({threadId, turnId});
-    }
-
+    /** Withdraws pending requests and interrupts child turns. A failed interrupt can prevent a v2 session from closing. */
     private async interruptChildren(
         session: SessionState,
         requireStopped = false,
         includeBackground = this.protocolVersion === 1 || this.sessionIsClosing(session.sessionId),
     ): Promise<void> {
         const router = session.subagents instanceof StandardSubagentEventRouter ? session.subagents : null;
-        // Without standard child sessions, use Codex's live turns and skip threads opened as independent roots.
         const turns = router?.activeTurns(includeBackground) ?? this.codexAcpClient.subagentThreadIds(session.sessionId)
-            .filter(threadId => !this.sessions.has(threadId))
             .map(threadId => ({threadId, turnId: this.codexAcpClient.appServerClient.runningTurnId(threadId)}));
         router?.cancelInteractions(includeBackground ? undefined : new Set(turns.map(turn => turn.threadId)));
         let failed = false;
@@ -984,7 +971,7 @@ export class CodexAcpServer {
             if (turnId == null) return;
             try {
                 router?.closeWorkRequests(threadId, turnId);
-                await this.interruptTurn(session, threadId, turnId);
+                await this.requestTurnInterrupt(session, {threadId, turnId}, requireStopped ? "Close" : "Cancel");
             } catch (error) {
                 // A child can finish independently while close is in flight.
                 if (isNoActiveTurnError(error) || isThreadNotFoundError(error) || isThreadNotLoadedError(error)) return;
@@ -1007,7 +994,8 @@ export class CodexAcpServer {
         const {threadId, turn} = event.params;
         if (!prompt.currentTurn || turn.rootTurnId !== prompt.currentTurn.turnId || this.sessions.has(threadId)) return;
         router?.closeWorkRequests(threadId, turn.id);
-        void this.requestTurnInterrupt(session, {threadId, turnId: turn.id}, "Cancel");
+        void this.requestTurnInterrupt(session, {threadId, turnId: turn.id}, "Cancel")
+            .catch(error => logger.error(`Failed to interrupt late child ${threadId}`, error));
     }
 
     private async initializeClient(
@@ -5625,73 +5613,59 @@ export class CodexAcpServer {
     }
 
     /**
-     * Sends `turn/interrupt` and retries it against the registration race: right after a
-     * turn (or review child turn) is started, Codex can briefly answer "no active turn to
-     * interrupt", and once it registers a later turn under a different id, "expected active turn
-     * id <completionTurnId> but found <Y>". Both are retried, with the id recomputed on every
-     * attempt so a `turn/started` that arrives between retries is picked up.
-     * Retries belong to that prompt, not to a newer prompt that starts while a reply is pending.
+     * Retries an interrupt while Codex registers a prompt or child turn.
+     * Returns `true` when Codex accepts the request. Only `turn/completed` confirms the outcome.
+     * Child errors propagate so `session/close` can report work it could not stop.
      */
     private async requestTurnInterrupt(
-        sessionState: SessionState,
+        session: SessionState,
         {threadId, turnId: completionTurnId}: TurnInterruptParams,
         requestName: "Cancel" | "Close",
     ): Promise<boolean> {
-        if (this.recovery !== null && !this.turnAppServerIsLive(threadId)) {
-            // The turn died with its app-server. A restarted app-server has no such turn.
-            logger.log(`${requestName} - turnInterrupt skipped: the app-server of the turn is gone`, {sessionId: threadId});
+        const {sessionId} = session;
+        if (this.recovery !== null && !this.recovery.sessionIsLive(session)) {
+            logger.log(`${requestName} - turnInterrupt skipped: the app-server of the turn is gone`, {sessionId, threadId});
             return false;
         }
-        const activePrompt = this.activePrompts.get(sessionState.sessionId);
-        const ownsRegisteredTurn = activePrompt?.currentTurn?.threadId === threadId
-            && activePrompt.currentTurn.turnId === completionTurnId;
-        const stillOwnsPrompt = () => ownsRegisteredTurn && activePrompt !== undefined
-            && this.activePrompts.get(sessionState.sessionId) === activePrompt;
-        let turnId = ownsRegisteredTurn ? codexRunningTurnId(sessionState, completionTurnId) : completionTurnId;
+        const promptTurn = this.activePrompts.get(sessionId)?.currentTurn;
+        const isPromptTurn = promptTurn?.threadId === threadId && promptTurn.turnId === completionTurnId;
+        const isChildTurn = threadId !== sessionId && !isPromptTurn;
+        const isTurnCurrent = () => {
+            if (!isChildTurn) return isPromptTurn && this.activePrompts.get(sessionId)?.currentTurn === promptTurn;
+            if (this.sessions.get(sessionId) !== session) return false;
+            const currentTurnId = session.subagents instanceof StandardSubagentEventRouter
+                ? session.subagents.currentTurnId(threadId)
+                : this.codexAcpClient.appServerClient.runningTurnId(threadId);
+            return currentTurnId === completionTurnId;
+        };
+        let nextTurnId = isPromptTurn ? codexRunningTurnId(session, completionTurnId) : completionTurnId;
         for (let attempt = 0; ; attempt++) {
+            // A thread opened as its own session is outside the parent's control.
+            if (isChildTurn && this.sessions.has(threadId)) return false;
+            const turnId = nextTurnId;
             try {
-                await this.runWithProcessCheck(() => this.interruptTurn(sessionState, threadId, turnId));
-                logger.log(`${requestName} - turnInterrupt succeeded`, {
-                    sessionId: threadId,
-                    currentTurnId: turnId,
-                });
+                // Stop foreground commands before the final usage update or `turn/completed` clears them.
+                this.codexAcpClient.enqueueSessionNotification(sessionId, () => session.asyncTasks.stopForeground(threadId, turnId));
+                await this.runWithProcessCheck(() => this.codexAcpClient.turnInterrupt({threadId, turnId}));
+                logger.log(`${requestName} - turnInterrupt succeeded`, {sessionId, threadId, currentTurnId: turnId});
                 return true;
-            } catch (err) {
-                const mismatch = parseExpectedActiveTurnMismatch(err);
-                const isMismatch = mismatch !== null
-                    && mismatch.expected === sessionState.currentTurnId
-                    && mismatch.found !== "";
-                const retryable = stillOwnsPrompt()
-                    && (isNoActiveTurnError(err) || isMismatch)
-                    && attempt < NO_ACTIVE_TURN_RETRY_DELAYS_MS.length;
-                if (!retryable) {
-                    logger.error(`${requestName} - turnInterrupt failed`, err);
+            } catch (error) {
+                const delay = TURN_INTERRUPT_RETRY_DELAYS_MS[attempt];
+                const mismatch = parseExpectedActiveTurnMismatch(error);
+                const expectedTurnId = isChildTurn ? completionTurnId : session.currentTurnId;
+                const retryable = isNoActiveTurnError(error) || mismatch?.expected === expectedTurnId;
+                if (!retryable || delay === undefined || !isTurnCurrent()) {
+                    if (isChildTurn) throw error;
+                    logger.error(`${requestName} - turnInterrupt failed`, error);
                     return false;
                 }
-                // The interrupt raced the turn's registration in Codex: the prompt
-                // is still in flight, so the turn is about to become
-                // interruptible. Dropping the interrupt here would let the turn run
-                // to completion and answer `end_turn`, which ACP forbids after a
-                // `session/cancel`.
-                await new Promise(resolve => setTimeout(resolve, NO_ACTIVE_TURN_RETRY_DELAYS_MS[attempt]!));
-                if (!stillOwnsPrompt()) return false;
-                // Recompute after the wait: a `turn/started` may have landed in the meantime, and
-                // `interruptTurnId` always wins once it is set. Otherwise fall back to the id Codex
-                // just reported as active, or to the id we started with.
-                turnId = sessionState.interruptTurnId ?? (isMismatch ? mismatch!.found : completionTurnId);
-                logger.log(`${requestName} - turn not interruptible yet, retrying`, {
-                    sessionId: threadId,
-                    currentTurnId: turnId,
-                    attempt,
-                });
+                await new Promise(resolve => setTimeout(resolve, delay));
+                if (!isTurnCurrent()) return false;
+                // A review can switch to the reviewer's turn. Never follow a child into its next turn.
+                if (isPromptTurn) nextTurnId = session.interruptTurnId ?? mismatch?.found ?? completionTurnId;
+                logger.log(`${requestName} - turn not interruptible yet, retrying`, {sessionId, threadId, currentTurnId: nextTurnId, attempt});
             }
         }
-    }
-
-    private turnAppServerIsLive(threadId: string): boolean {
-        if (this.recovery === null) return true;
-        const sessionState = this.sessions.get(threadId);
-        return sessionState === undefined ? this.recovery.isReady() : this.recovery.sessionIsLive(sessionState);
     }
 
     private promptShouldStop(sessionId: string, activePrompt: ActivePrompt): boolean {
@@ -6750,15 +6724,16 @@ export class CodexAcpServer {
         }
     }
 
-    /** On v2, also cancel a turn that Codex started on its own. */
+    /** Cancels work in the selected session. ACP v2 also covers turns that Codex started on its own. */
     async cancel(params: acp.CancelNotification): Promise<void> {
         const child = this.subagentAssociations.get(params.sessionId);
         if (this.clientDelivery.sessionSetupReady(child?.rootSessionId ?? params.sessionId)) return;
         if (child && this.usesStandardSubagents()) {
             const root = this.sessions.get(child.rootSessionId);
             if (root?.subagents instanceof StandardSubagentEventRouter) {
-                await root.subagents.cancelChild(params.sessionId, (threadId, turnId) =>
-                    this.interruptTurn(root, threadId, turnId));
+                await root.subagents.cancelChild(params.sessionId, async (threadId, turnId) => {
+                    await this.requestTurnInterrupt(root, {threadId, turnId}, "Cancel");
+                });
             }
             return;
         }
