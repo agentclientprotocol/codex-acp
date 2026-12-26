@@ -660,7 +660,7 @@ export class CodexAcpServer {
     private readonly existingSessionOpens = new Map<string, {
         count: number;
         reload?: SessionReloadReason;
-        unsubscribeGeneration?: number;
+        unclaimedThread?: {generation: number; release: () => Promise<void>};
     }>();
     /** Counts the opens of a session id, so a rewind sees an open that began after it. */
     private readonly sessionOpenCounts: Map<string, number>;
@@ -1435,33 +1435,47 @@ export class CodexAcpServer {
             if (--pending.count === 0) {
                 this.existingSessionOpens.delete(sessionId);
                 if (this.sessionOpenGenerations.get(sessionId)?.existing) this.sessionOpenGenerations.delete(sessionId);
-                if (pending.unsubscribeGeneration === this.getSessionGeneration(sessionId) && !this.sessionIsClosing(sessionId)) {
-                    await this.releaseUnclaimedThread(sessionId);
+                const unclaimed = pending.unclaimedThread;
+                if (unclaimed?.generation === this.getSessionGeneration(sessionId) && !this.sessionIsClosing(sessionId)) {
+                    await this.releaseUnclaimedThread(sessionId, unclaimed.release, unclaimed.generation);
                 }
             }
         }
     }
 
-    /** A concurrent load or resume can take over the subscription. Retry cleanup when those opens settle. */
-    private async releaseUnclaimedThread(threadId: string): Promise<void> {
-        if (this.sessions.has(threadId)) return;
-        const open = this.sessionOpenGenerations.get(threadId);
-        if (open) {
-            const pending = this.existingSessionOpens.get(threadId);
-            if (pending) pending.unsubscribeGeneration = open.generation;
+    /**
+     * Keeps the thread of an open session or of its subagents, which share the connection's subscription.
+     * A concurrent load or resume can take over the subscription. Retry cleanup when those opens settle.
+     */
+    private async releaseUnclaimedThread(
+        threadId: string,
+        release: () => Promise<void> = () => this.codexAcpClient.closeSession(threadId),
+        generation = this.sessionOpenGenerations.get(threadId)?.generation ?? this.getSessionGeneration(threadId),
+    ): Promise<void> {
+        if (this.sessions.has(threadId) || this.codexAcpClient.isSubagentThread(threadId)) return;
+        const pending = this.existingSessionOpens.get(threadId);
+        if (pending) {
+            pending.unclaimedThread = {generation, release};
             return;
         }
+        // A new session can be about to install. A closed one leaves an entry of an older generation, which owns nothing.
+        if (this.hasPendingSessionOpen(threadId)) return;
         this.beginSessionCloseFence(threadId);
         try {
             // A dead app-server holds nothing to close.
             if (this.recovery === null || this.recovery.isReady()) {
-                await this.codexAcpClient.closeSession(threadId);
+                await release();
             }
         } catch (err) {
             logger.error(`Failed to close thread ${threadId} after session setup failed`, err);
         } finally {
             this.endSessionCloseFence(threadId);
         }
+    }
+
+    /** For a thread that Codex opened instead of the requested one, so its subscription is newer than any close of it. */
+    private releaseWrongThread(threadId: string, unsubscribe: () => Promise<void>): Promise<void> {
+        return this.releaseUnclaimedThread(threadId, unsubscribe, this.getSessionGeneration(threadId));
     }
 
     /** A closing session still needs its final updates. A later session with the same ID must never receive them. */
@@ -2939,6 +2953,7 @@ export class CodexAcpServer {
             live: this.liveSessionOptions(previous),
             reload: this.existingSessionOpens.get(sessionId)?.reload,
             onSubscriptionLost: () => { if (previous) this.recovery?.markUnloaded(previous); },
+            releaseThread: this.releaseWrongThread.bind(this),
         };
     }
 
@@ -3302,6 +3317,7 @@ export class CodexAcpServer {
                     const resume = async (onSubscribed?: () => void) => {
                         resumed = await replacement.resumeSession(request, onSubscribed, {
                             instructions: session.instructions, resolvedCwd: session.resolvedCwd,
+                            releaseThread: this.releaseWrongThread.bind(this),
                         });
                         return resumed;
                     };
@@ -3474,7 +3490,10 @@ export class CodexAcpServer {
                     cwd: session.cwd,
                     additionalDirectories: session.additionalDirectories,
                     mcpServers: session.mcpServers,
-                }, onSubscribed, {instructions: session.instructions, resolvedCwd: session.resolvedCwd});
+                }, onSubscribed, {
+                    instructions: session.instructions, resolvedCwd: session.resolvedCwd,
+                    releaseThread: this.releaseWrongThread.bind(this),
+                });
                 // A session the provider restart failed to resume gets the models of the routing here.
                 await this.applySessionModels(session, client, metadata.models);
                 return {collaborationMode: metadata.collaborationMode};
