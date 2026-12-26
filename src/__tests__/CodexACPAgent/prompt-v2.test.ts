@@ -420,6 +420,26 @@ describe('session/prompt over ACP v2', () => {
         await expect(dump(client.transcript, clientUserMessageId)).toMatchFileSnapshot('data/prompt-v2-not-inserted.json');
     });
 
+    it.each([true, false])('answers a prompt that Codex records during a resume (in the replayed history: %s)', async inHistory => {
+        const client = await connectSession();
+        closeClient = () => client.connection.close();
+        const response = client.sendPrompt([{type: "text", text: "Hello"}]);
+        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
+        const message = userMessageItem(client.turnStartParams[0]!["clientUserMessageId"] as string);
+        client.setCodexResponse("thread/read", async () => {
+            client.emit(turnStarted());
+            client.emit(itemCompleted(message));
+            return {thread: {...createThread(), turns: inHistory ? [{...createTurn("inProgress"), items: [message]}] : []}};
+        });
+
+        await client.request("session/resume", {sessionId, cwd: "/workspace", replayFrom: {type: "start"}});
+
+        const {messageId} = await response;
+        await client.waitForNotifications();
+        const chunks = sessionUpdates(client.transcript).filter(update => update.sessionUpdate === "user_message_chunk");
+        expect(chunks).toEqual([expect.objectContaining({messageId})]);
+    });
+
     it('queues a local slash command behind a running prompt', async () => {
         const client = await connectSession();
         closeClient = () => client.connection.close();

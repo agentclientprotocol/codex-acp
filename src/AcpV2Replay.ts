@@ -8,6 +8,8 @@ type ReplaySession = {
     ready: Promise<boolean>;
     release: (success: boolean) => void;
     phase: "unannounced" | "awaitingAnnouncement" | "history" | "flushing" | "open";
+    /** The ids of the user messages that the history contains. */
+    replayedUserMessages: Set<string>;
 };
 
 type Replay = {
@@ -93,7 +95,7 @@ export class AcpV2Replay {
         if (existing) return existing;
         let release!: (success: boolean) => void;
         const ready = new Promise<boolean>(resolve => { release = resolve; });
-        const session: ReplaySession = {pending: [], next: 0, ready, release, phase: "unannounced"};
+        const session: ReplaySession = {pending: [], next: 0, ready, release, phase: "unannounced", replayedUserMessages: new Set()};
         replay.sessions.set(id, session);
         const queue = this.replays.get(id);
         if (queue) queue.push(replay);
@@ -117,6 +119,9 @@ export class AcpV2Replay {
     }
 
     private async sendLive(replay: Replay, params: acp.UpdateSessionNotification): Promise<void> {
+        // Codex can record a prompt before the history is read. The replay then already sent its message.
+        if (acp.SessionUpdate.isUserMessageChunk(params.update)
+            && replay.sessions.get(params.sessionId)!.replayedUserMessages.has(params.update.messageId)) return;
         if (!acp.SessionUpdate.isSubagentUpdate(params.update)) return this.send(params);
         const child = params.update.sessionId;
         if (replay.sessions.get(child)!.phase !== "awaitingAnnouncement") return this.send(params);
@@ -145,8 +150,11 @@ export class AcpV2Replay {
             if (historical) child.phase = "history";
             else if (child.phase === "unannounced") child.phase = "awaitingAnnouncement";
         }
-        if (historical) return this.send(params);
         const session = replay.sessions.get(params.sessionId)!;
+        if (historical) {
+            if (acp.SessionUpdate.isUserMessage(params.update)) session.replayedUserMessages.add(params.update.messageId);
+            return this.send(params);
+        }
         if (session.phase === "open") return this.sendLive(replay, params);
         session.pending.push(params);
         // Producers must not block the history reader or cancellation cleanup.
