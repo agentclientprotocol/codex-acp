@@ -200,7 +200,7 @@ export class AsyncQuestionElicitations {
                 ...buildUserInputSchema(questions, this.clientCapabilities, false),
                 description: "Codex keeps working while you answer. Your answer continues the conversation.",
             },
-            _meta: {codex: {delivery: "async"}},
+            _meta: {codex: {delivery: "async", messageId: message.id}},
         };
         void this.client.createElicitation(request, pending.signal).then(
             response => this.answer(message, questions, response)
