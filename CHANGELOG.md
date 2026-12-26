@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.18.1](https://github.com/agentclientprotocol/codex-acp/compare/v2.18.0...v2.18.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* keep the running turn when a session is resumed ([#954](https://github.com/agentclientprotocol/codex-acp/issues/954)) ([6142ab9](https://github.com/agentclientprotocol/codex-acp/commit/6142ab94cc1dcb3d462f4c4b776e79c6fc7d4bbe))
+* merge dotted CODEX_CONFIG keys into the session config tables ([#842](https://github.com/agentclientprotocol/codex-acp/issues/842)) ([d595b1d](https://github.com/agentclientprotocol/codex-acp/commit/d595b1dac82bdd72432df64db27d70589d60985b))
+* reap unresponsive native app-servers after SIGTERM ([#852](https://github.com/agentclientprotocol/codex-acp/issues/852)) ([ff13906](https://github.com/agentclientprotocol/codex-acp/commit/ff139065814b38e83a2f2cef16a69bff3d1b271a))
+* report subagent working directories when activity arrives first ([#956](https://github.com/agentclientprotocol/codex-acp/issues/956)) ([bb84214](https://github.com/agentclientprotocol/codex-acp/commit/bb84214fd54082f1bd2fd92f3ba696db38896339))
+* retry subagent cancellation during turn registration ([#781](https://github.com/agentclientprotocol/codex-acp/issues/781)) ([664bb6a](https://github.com/agentclientprotocol/codex-acp/commit/664bb6af95cf042fe93cc0fc8702bb96c01e4090))
+* **v2:** answer a prompt that Codex records during session/close ([#951](https://github.com/agentclientprotocol/codex-acp/issues/951)) ([f7aafb8](https://github.com/agentclientprotocol/codex-acp/commit/f7aafb80a711efd22ed6d8b54c790373b30faabb))
+* **v2:** give each prompt insertion a distinct message ID ([#952](https://github.com/agentclientprotocol/codex-acp/issues/952)) ([9817536](https://github.com/agentclientprotocol/codex-acp/commit/98175365f80864ede900973adc5e58777a8faf40))
+
 ## [2.18.0](https://github.com/agentclientprotocol/codex-acp/compare/v2.17.0...v2.18.0) (2026-12-24)
 
 
