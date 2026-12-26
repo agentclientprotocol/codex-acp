@@ -67,6 +67,19 @@ describe.each([1, 2] as const)("ACP v%s child configuration snapshots", version 
         expect(configurations(h)).toEqual([]);
     });
 
+    it.each(["child-model", null])("uses a late thread read to fill in missing child settings (activity model: %s)", async model => {
+        await connect();
+        readback("thread-model", "high", {cwd: "/worktrees/worker"});
+        const spawn = {type: "subAgentActivity", id: "activity", kind: "started", agentThreadId: worker,
+            agentPath: "/root/worker", model, reasoningEffort: "low"} as const;
+        h.emit(itemStarted(spawn));
+        h.emit(onWorker(turnStarted("child-turn")));
+        h.emit(itemCompleted(spawn));
+
+        await vi.waitFor(() => expect(directories(h).at(-1)?.cwd).toBe("/worktrees/worker"));
+        expect(configurations(h).at(-1)?.configOptions.map(option => option.currentValue)).toEqual([model ?? "thread-model", "low"]);
+    });
+
     it.each(["relative", "C:relative", ""])("does not report a non-absolute native directory: %j", async nativeCwd => {
         await connect();
         readback(null, null, {cwd: nativeCwd});
