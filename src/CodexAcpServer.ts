@@ -447,7 +447,7 @@ const NO_ACTIVE_TURN_RETRY_DELAYS_MS = [25, 50, 100, 200, 400];
 /** How long `session/rewind` waits for the interrupted turns of the session's subagents to end. */
 const SUBAGENT_STOP_TIMEOUT_MS = 10_000;
 const SUBAGENT_STOP_POLL_MS = 25;
-/** How long a close waits for Codex to record or drop the user message of a prompt that it already has. */
+/** How long `session/close` waits for a prompt to end when Codex has not recorded its user message yet. */
 const CLOSE_INSERTION_TIMEOUT_MS = 5_000;
 const AUTH_STATUS_QUERY_TIMEOUT_MS = 100;
 
@@ -556,7 +556,7 @@ interface ActivePrompt {
     /** Set by plain `session/cancel` so the plan-review branch can detect cancellation without `signal` being aborted. */
     cancelRequested: boolean;
     currentTurn: TurnInterruptParams | null;
-    /** Set on v2 until Codex records the prompt's user message. */
+    /** On v2, reports that Codex recorded the prompt's user message. Cleared once it did. */
     pendingInsertion: UserMessageInsertion | undefined;
     requestCancel: () => void;
     requestClose: () => void;
@@ -2805,12 +2805,9 @@ export class CodexAcpServer {
     async closeSession(params: acp.CloseSessionRequest): Promise<acp.CloseSessionResponse> {
         const activePrompt = this.activePrompts.get(params.sessionId);
         if (activePrompt?.pendingInsertion) {
-            // Codex can still record the user message, and the close ignores what Codex reports for the turn.
-            // Let the prompt end as on `session/cancel` first, so its response matches what Codex kept.
-            await Promise.race([
-                this.cancel(params).then(() => activePrompt.completion),
-                new Promise(resolve => setTimeout(resolve, CLOSE_INSERTION_TIMEOUT_MS).unref()),
-            ]);
+            // Codex can still record the user message, but a close stops listening to the turn.
+            // Cancel the prompt and let it end first, so that its response matches what Codex kept.
+            await settledWithin(this.cancel(params).then(() => activePrompt.completion), CLOSE_INSERTION_TIMEOUT_MS);
         }
         return this.closeSessionOnce(params);
     }
