@@ -11,11 +11,13 @@ import {logger} from "./Logger";
 const require = createRequire(import.meta.url);
 
 export interface CodexConnection {
-    readonly connection: MessageConnection
+    readonly connection: MessageConnection;
     readonly process: ChildProcessWithoutNullStreams;
+    /** Set only when the launcher guarantees that `SIGKILL` reaches the native app-server directly. */
+    readonly canForceKill?: boolean;
     /**
-     * Settles once the connection has handled every message that the process wrote before its stdout ended.
-     * `CodexAppServerSupervisor` waits for it before it disposes the connection of a dead process.
+     * Resolves once the connection has handled every message written to stdout before it closed.
+     * The supervisor waits for these messages before disposing the connection.
      */
     readonly drained?: Promise<void>;
 }
@@ -25,19 +27,26 @@ const DRAINED_MARKER_METHOD = "codex-acp/stdoutDrained";
 
 export interface StartCodexConnectionOptions {
     /**
-     * Dispose the connection when the process exits (default). `CodexAppServerSupervisor` turns it off: it disposes
-     * the connection itself, after the last output of the process was read.
+     * Dispose the connection when the process exits. Defaults to `true`.
+     * The supervisor sets this to `false` so it can wait for the child's last messages.
      */
     disposeOnExit?: boolean;
 }
 
+/** Starts the app-server over stdio using `codexPath` or the bundled Codex launcher. */
 export function startCodexConnection(
     codexPath?: string,
     env?: NodeJS.ProcessEnv,
     appServerStartupArgs: string[] = ["app-server"],
     options: StartCodexConnectionOptions = {},
 ): CodexConnection {
-    const codex = spawnCodexProcess(codexPath, appServerStartupArgs, env ?? process.env);
+    env ??= process.env;
+    const codex = spawnCodexProcess(codexPath, appServerStartupArgs, env);
+
+    // The bundled launcher replaces itself with Codex via execve. A custom launcher or
+    // Node preload can leave a wrapper in its place, and wrappers cannot forward SIGKILL.
+    const canForceKill = !codexPath && !env["NODE_OPTIONS"] && !process.versions["bun"]
+        && (process.platform === "linux" || process.platform === "darwin") && typeof process.execve === "function";
 
     attachLogs(codex);
     // A write to a process that is dying fails with EPIPE. Without a listener that error would end the adapter.
@@ -78,7 +87,7 @@ export function startCodexConnection(
         });
     }
 
-    return {connection: connection, process: codex, drained};
+    return {connection, process: codex, drained, canForceKill};
 }
 
 /** Runs the Codex binary at `codexPath` with `args`, else the bundled `@openai/codex`. */

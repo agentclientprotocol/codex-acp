@@ -1,13 +1,14 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import {describe, expect, it, vi} from "vitest";
-import {startCodexConnection} from "../../CodexJsonRpcConnection";
+import {describe, expect, it, onTestFinished, vi} from "vitest";
+import {startCodexConnection, type CodexConnection} from "../../CodexJsonRpcConnection";
 import {CodexAppServerSupervisor, type SupervisedProcessState} from "../../app-server-recovery/CodexAppServerSupervisor";
-import {describeExit} from "../../app-server-recovery/AppServerExit";
+import {describeExit, likelyOutOfMemory} from "../../app-server-recovery/AppServerExit";
+import {deferred} from "../acp-test-utils";
 import {fakeAppServer, fakeSpawner} from "./fake-app-server";
 
-const FAST = {closeGraceMs: 20, drainMs: 1, terminateAfterMs: 20, abandonAfterMs: 20, wedgedAfterMs: 20};
+const FAST = {closeGraceMs: 20, drainMs: 1, terminateAfterMs: 20, abandonAfterMs: 20, killGraceMs: 10, wedgedAfterMs: 20};
 
 function writeNodeScript(dir: string, source: string): string {
     const script = path.join(dir, "codex");
@@ -18,10 +19,10 @@ function writeNodeScript(dir: string, source: string): string {
     return script;
 }
 
-function supervisorWith(configure?: Parameters<typeof fakeSpawner>[0]) {
+function supervisorWith(options: Pick<CodexConnection, "canForceKill" | "drained"> = {}) {
     const initial = fakeAppServer();
-    const state = {connection: initial.connection, codexPath: undefined, stderr: ""};
-    const spawner = fakeSpawner(configure);
+    const state = {connection: {...initial.connection, ...options}, codexPath: undefined, stderr: ""};
+    const spawner = fakeSpawner();
     const supervisor = new CodexAppServerSupervisor(state, spawner.spawn, FAST);
     return {initial, state, spawner, supervisor};
 }
@@ -138,7 +139,7 @@ process.stdout.write(out, () => process.exit(1));
         expect(describeExit(supervisor.lastExit!)).toBe("could not be started (spawn codex ENOENT)");
     });
 
-    it("stops a child that closed stdout but runs on, with SIGTERM and never SIGKILL", async () => {
+    it("sends only SIGTERM when a possible wrapper closes stdout but keeps running", async () => {
         const {initial, supervisor} = supervisorWith();
         initial.child.ignoreSigterm = true;
         initial.child.stdout.end();
@@ -149,11 +150,55 @@ process.stdout.write(out, () => process.exit(1));
         expect(supervisor.lastExit?.error).toBe("it did not stop after SIGTERM");
     });
 
+    it("drains the last messages after a forced stop and preserves the original failure", async () => {
+        vi.useFakeTimers();
+        onTestFinished(() => void vi.useRealTimers());
+        const drained = deferred<void>();
+        const {initial, supervisor} = supervisorWith({canForceKill: true, drained: drained.promise});
+        initial.child.ignoreSigterm = true;
+        supervisor.current.terminate("failure");
+        const stopping = supervisor.stop();
+
+        vi.advanceTimersByTime(FAST.terminateAfterMs);
+        expect(initial.child.signals).toEqual(["SIGTERM"]);
+        vi.advanceTimersByTime(FAST.abandonAfterMs);
+        expect(initial.child.signals).toEqual(["SIGTERM", "SIGKILL"]);
+
+        vi.advanceTimersByTime(FAST.killGraceMs);
+        expect(() => supervisor.spawn()).toThrow("still running or draining");
+        drained.resolve();
+        const exit = await stopping;
+        expect(initial.rpc.disposed).toBe(true);
+        expect(exit.intentional).toBe(false);
+        expect(likelyOutOfMemory(exit)).toBe(false);
+        expect(describeExit(exit)).toContain("stopped by the adapter with SIGKILL");
+    });
+
+    it("allows a restart after the SIGKILL timeout and ignores the old child's late exit", async () => {
+        vi.useFakeTimers();
+        onTestFinished(() => void vi.useRealTimers());
+        const {initial, supervisor} = supervisorWith({canForceKill: true});
+        vi.spyOn(initial.child, "kill").mockReturnValue(true);
+
+        const stopping = supervisor.stop();
+        vi.advanceTimersByTime(FAST.terminateAfterMs + FAST.abandonAfterMs);
+        expect(supervisor.lastExit).toBeUndefined();
+        vi.advanceTimersByTime(FAST.killGraceMs);
+        const exit = await stopping;
+        expect(exit).toMatchObject({code: null, signal: null, error: "no exit observed after attempting SIGKILL"});
+
+        const replacement = supervisor.spawn();
+        initial.child.die(null, "SIGKILL");
+        expect(supervisor.lastExit).toBe(exit);
+        expect(supervisor.isAlive(replacement.generation)).toBe(true);
+    });
+
     it("marks an exit caused by stop() as intentional and spawns a new generation", async () => {
-        const {initial, supervisor, spawner, state} = supervisorWith();
+        const {initial, supervisor, spawner, state} = supervisorWith({canForceKill: true});
         initial.child.stdin.on("finish", () => initial.child.die(0));
         const exit = await supervisor.stop();
         expect(exit.intentional).toBe(true);
+        expect(initial.child.signals).toEqual([]);
         const child = supervisor.spawn();
         expect(child.generation).toBe(2);
         expect(state.connection).toBe(spawner.spawned[0]!.connection);
