@@ -192,34 +192,23 @@ describe("Configurable LLM providers (providers/*)", () => {
         const codexAppServerClient = fixture.getCodexAppServerClient();
 
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-        const threadStartSpy = vi.spyOn(codexAppServerClient, "threadStart")
+        const threadStart = vi.spyOn(codexAppServerClient, "threadStart")
             .mockRejectedValue(new Error("stop after capturing config"));
 
-        await agent.setProvider({
-            providerId: OPENAI_PROVIDER_ID,
-            apiType: "openai",
-            baseUrl: "https://llm-gateway.corp.example.com/openai/v1",
-            headers: {Authorization: "Bearer super-secret"},
-        });
-
+        const gateway = proxy();
+        await agent.setProvider(gateway);
         await expect(agent.newSession({cwd: "/workspace", mcpServers: []})).rejects.toThrow();
 
-        expect(threadStartSpy).toHaveBeenCalledWith(expect.objectContaining({
-            modelProvider: CUSTOM_GATEWAY_PROVIDER_ID,
-            config: expect.objectContaining({
-                features: expect.objectContaining({unbounded_connection_retries: false}),
-                model_providers: expect.objectContaining({
-                    [CUSTOM_GATEWAY_PROVIDER_ID]: expect.objectContaining({
-                        base_url: "https://llm-gateway.corp.example.com/openai/v1",
-                        wire_api: "responses",
-                        http_headers: expect.objectContaining({
-                            "Authorization": "Bearer super-secret",
-                            "X-Client-Feature-ID": "codex",
-                        }),
-                    }),
-                }),
-            }),
-        }));
+        const {modelProvider, config} = threadStart.mock.calls[0]![0];
+        expect(modelProvider).toBe(CUSTOM_GATEWAY_PROVIDER_ID);
+        expect(config?.["features"]).toMatchObject({unbounded_connection_retries: false});
+        expect(config?.["model_providers"]).toMatchObject({
+            [CUSTOM_GATEWAY_PROVIDER_ID]: {
+                base_url: gateway.baseUrl,
+                wire_api: "responses",
+                http_headers: {...gateway.headers, "X-Client-Feature-ID": "codex"},
+            },
+        });
         expect(codexAcpClient.auxiliaryThreadConfig()).toEqual({features: {unbounded_connection_retries: false}});
     });
 
@@ -231,47 +220,34 @@ describe("Configurable LLM providers (providers/*)", () => {
         const codexAppServerClient = fixture.getCodexAppServerClient();
 
         vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-        const threadStartSpy = vi.spyOn(codexAppServerClient, "threadStart")
+        const threadStart = vi.spyOn(codexAppServerClient, "threadStart")
             .mockRejectedValue(new Error("stop after capturing config"));
 
         await expect(agent.newSession({cwd: "/workspace", mcpServers: []})).rejects.toThrow();
 
         expect(restart).not.toHaveBeenCalled();
-        expect(threadStartSpy).toHaveBeenCalledOnce();
-        expect(threadStartSpy).toHaveBeenCalledWith(expect.objectContaining({
-            modelProvider: null,
-            config: expect.not.objectContaining({
-                model_providers: expect.objectContaining({
-                    [CUSTOM_GATEWAY_PROVIDER_ID]: expect.anything(),
-                }),
-            }),
-        }));
-        expect(threadStartSpy.mock.calls[0]![0].config?.["features"])
-            .not.toHaveProperty("unbounded_connection_retries");
+        expect(threadStart).toHaveBeenCalledOnce();
+        const {modelProvider, config} = threadStart.mock.calls[0]![0];
+        expect(modelProvider).toBeNull();
+        expect(config?.["model_providers"] ?? {}).not.toHaveProperty(CUSTOM_GATEWAY_PROVIDER_ID);
+        expect(config?.["features"]).not.toHaveProperty("unbounded_connection_retries");
         expect(codexAcpClient.auxiliaryThreadConfig()).toBeNull();
     });
 
     it.each([
-        ["a features table", {features: {unbounded_connection_retries: true}}],
-        ["a dotted key", {"features.unbounded_connection_retries": true}],
-    ])("keeps unbounded connection retries that the session config enables with %s", async (_name, sessionConfig) => {
-        const fixture = createCodexMockTestFixture();
-        const codexAppServerClient = fixture.getCodexAppServerClient();
-        const codexAcpClient = new CodexAcpClient(codexAppServerClient, sessionConfig);
-        const threadStartSpy = vi.spyOn(codexAppServerClient, "threadStart")
+        {features: {unbounded_connection_retries: true}},
+        {"features.unbounded_connection_retries": true},
+    ])("respects the gateway retry setting in %j", async config => {
+        const appServer = createCodexMockTestFixture().getCodexAppServerClient();
+        const client = new CodexAcpClient(appServer, config);
+        const threadStart = vi.spyOn(appServer, "threadStart")
             .mockRejectedValue(new Error("stop after capturing config"));
-        codexAcpClient.setProvider(await codexAcpClient.prepareProvider({
-            providerId: OPENAI_PROVIDER_ID,
-            apiType: "openai",
-            baseUrl: "https://llm-gateway.corp.example.com/openai/v1",
-        }));
+        client.setProvider(await client.prepareProvider(proxy()));
 
-        await expect(codexAcpClient.newSession({cwd: "/workspace", mcpServers: []})).rejects.toThrow();
+        await expect(client.newSession({cwd: "/workspace", mcpServers: []})).rejects.toThrow();
 
-        const config = threadStartSpy.mock.calls[0]![0].config!;
-        const features = config["features"] as Record<string, unknown>;
-        expect(features["unbounded_connection_retries"] ?? config["features.unbounded_connection_retries"]).toBe(true);
-        expect(codexAcpClient.auxiliaryThreadConfig()).toBeNull();
+        expect(threadStart.mock.calls[0]![0].config?.["features"]).toMatchObject({unbounded_connection_retries: true});
+        expect(client.auxiliaryThreadConfig()).toBeNull();
     });
 
     it("restarts app-server and resumes all loaded sessions through the full provider lifecycle", async () => {

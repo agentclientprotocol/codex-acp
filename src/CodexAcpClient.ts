@@ -195,7 +195,7 @@ const SUPPORTED_GATEWAY_PROTOCOLS: Record<acp.LlmProtocol, WireApi> = {
  */
 export class CodexAcpClient {
     private readonly codexClient: CodexAppServerClient;
-    private readonly config: JsonObject;
+    private readonly config: JsonObject & {features: JsonObject};
     private readonly modelProvider: string | null;
     private gatewayConfig: GatewayConfig | null;
     /**
@@ -221,7 +221,8 @@ export class CodexAcpClient {
         private readonly mcpOverAcpToHttp?: McpOverAcpToHttp,
     ) {
         this.codexClient = codexClient;
-        this.config = expandConfigTables(codexConfig ?? {}, "sandbox_workspace_write");
+        const config = expandConfigTables(codexConfig ?? {}, "features", "mcp_servers", "sandbox_workspace_write", "skills");
+        this.config = {...config, features: isJsonObject(config["features"]) ? config["features"] : {}};
         this.modelProvider = modelProvider ?? null;
         this.gatewayConfig = null;
         this.gatewayConfigSource = null;
@@ -1383,10 +1384,15 @@ export class CodexAcpClient {
             apiType: activeProvider.apiType,
             baseUrl: activeProvider.baseUrl,
         });
-        const overrides = mcpServers.length ? expandConfigTables(this.config, "mcp_servers", "features") : this.config;
-        const mergedConfig = disableUnsupportedSkills(forceGitRootTurnDiffPaths(mergeGatewayConfig(overrides, this.gatewayConfig)));
+        const features: JsonObject = {
+            ...this.config.features,
+            ...this.gatewayRetryFeatures(),
+            // The adapter resolves paths in turn diffs relative to the Git root.
+            cwd_relative_turn_diffs: false,
+        };
+        const mergedConfig = disableUnsupportedSkills(mergeGatewayConfig(this.config, this.gatewayConfig));
         const {effectiveConfig, projects, permissionProfileMetadata} = await this.readWorkspaceConfig(projectPath, additionalDirectories);
-        const config = projects ? {...mergedConfig, projects} : mergedConfig;
+        const config: JsonObject = {...mergedConfig, features, ...(projects && {projects})};
         const metadata = {
             ...permissionProfileMetadata,
             additionalDirectories,
@@ -1401,7 +1407,7 @@ export class CodexAcpClient {
         const configuredServers = [effectiveConfig.config?.["mcp_servers"], ...layerServers].filter(isJsonObject);
         const existingNames = new Set(configuredServers.flatMap(Object.keys));
         const filterConflicts = process.env["DISABLE_MCP_CONFIG_FILTERING"] !== "true";
-        const localServers = overrides["mcp_servers"];
+        const localServers = config["mcp_servers"];
         const serverConfigs = new Map(isJsonObject(localServers) ? Object.entries(localServers) : []);
         const skippedMcpServers: string[] = [];
         const pending = [];
@@ -1429,22 +1435,12 @@ export class CodexAcpClient {
         const configured = prepared.filter(server => "config" in server);
         for (const server of configured) serverConfigs.set(server.name, server.config);
         const failures = prepared.flatMap(server => "failure" in server ? [server.failure] : []);
-        const features = config["features"];
-        return {
-            config: {
-                ...config,
-                // Without modern discovery Codex sends `initialize`, which the ACP bridge does not accept.
-                ...(configured.some(server => server.bridged) && {
-                    features: {...(isJsonObject(features) ? features : {}), [STATELESS_MCP_FEATURE]: true},
-                }),
-                ...(prepared.length > 0 && {mcp_servers: Object.fromEntries(serverConfigs)}),
-                // Stop session-scoped MCP servers as soon as the thread is unsubscribed.
-                ...(configured.length > 0 && {thread_unload_delay_secs: 0}),
-            },
-            skippedMcpServers,
-            ...(failures.length > 0 && {mcpStartupFailures: failures}),
-            ...metadata,
-        };
+        if (prepared.length > 0) config["mcp_servers"] = Object.fromEntries(serverConfigs);
+        // Stop session-scoped MCP servers as soon as the thread is unsubscribed.
+        if (configured.length > 0) config["thread_unload_delay_secs"] = 0;
+        // Without modern discovery Codex sends `initialize`, which the ACP bridge does not accept.
+        if (configured.some(server => server.bridged)) features[STATELESS_MCP_FEATURE] = true;
+        return {config, skippedMcpServers, ...(failures.length > 0 && {mcpStartupFailures: failures}), ...metadata};
     }
 
     private async readWorkspaceConfig(projectPath: string, additionalDirectories: string[]) {
@@ -1456,9 +1452,7 @@ export class CodexAcpClient {
             }),
         ]);
         const response = await this.codexClient.configRead({includeLayers: true, cwd: projectPath});
-        const {effectiveConfig, projects, readOption} = sessionWorkspaceConfig(
-            response, projectPath, additionalDirectories, expandConfigTables(this.config, "features"),
-        );
+        const {effectiveConfig, projects, readOption} = sessionWorkspaceConfig(response, projectPath, additionalDirectories, this.config);
         // Explicit workspace modes replace the policy, so resolve each field across the enabled layers.
         const workspace = <K extends keyof SandboxWorkspaceWrite>(key: K) => readOption(config =>
             (config["sandbox_workspace_write"] as Partial<SandboxWorkspaceWrite> | undefined)?.[key] ?? undefined);
@@ -1508,15 +1502,24 @@ export class CodexAcpClient {
         return this.gatewayConfig?.modelProvider ?? this.modelProvider;
     }
 
-    /** The provider routing that the app-server of this client must start with, see {@link providerStartupConfig}. */
+    /** Returns the arguments and environment variables the app-server needs to start with the active provider. */
     providerStartupConfig(): ProviderStartupConfig {
         return providerStartupConfig(this.modelProvider, this.config, this.gatewayConfig);
     }
 
-    /** The config of a thread that the adapter starts without the session config, such as the title thread. */
+    /** Returns overrides for auxiliary threads such as title generation, or `null` to use Codex's settings. */
     auxiliaryThreadConfig(): JsonObject | null {
-        const retryFeatures = this.gatewayConfig !== null ? gatewayConnectionRetryFeatures(this.config) : null;
-        return retryFeatures === null ? null : {features: retryFeatures};
+        const features = this.gatewayRetryFeatures();
+        return features && {features};
+    }
+
+    /**
+     * Limits retries when the client's gateway goes away, unless `CODEX_CONFIG` sets its own policy.
+     * Each thread needs the limit because its features table replaces the one set at startup.
+     */
+    private gatewayRetryFeatures(): JsonObject | null {
+        if (!this.gatewayConfig || "unbounded_connection_retries" in this.config.features) return null;
+        return {unbounded_connection_retries: false};
     }
 
     private async getResumeModelProvider(): Promise<string> {
@@ -2112,18 +2115,6 @@ function readAdditionalDirectories(
     return [...directories];
 }
 
-/** Keep turn-diff path resolution deterministic; cwd-relative paths are experimental in Codex 0.154. */
-function forceGitRootTurnDiffPaths(config: JsonObject): JsonObject {
-    const features = isJsonObject(config["features"]) ? config["features"] : {};
-    return {
-        ...config,
-        features: {
-            ...features,
-            cwd_relative_turn_diffs: false,
-        },
-    };
-}
-
 function isJsonObject(value: JsonValue | undefined): value is JsonObject {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -2135,43 +2126,12 @@ function gatewayApiTypeFromConfig(gatewayConfig: GatewayConfig): acp.LlmProtocol
 }
 
 function mergeGatewayConfig(config: JsonObject, gatewayConfig: GatewayConfig | null): JsonObject {
-    if (gatewayConfig !== null) {
-        const newConfig = {...config};
-        if (!newConfig["model_providers"] || typeof newConfig["model_providers"] !== 'object') {
-            newConfig["model_providers"] = {};
-        } else {
-            newConfig["model_providers"] = {...newConfig["model_providers"] as JsonObject};
-        }
-
-        newConfig["model_providers"][gatewayConfig.modelProvider] = gatewayConfig.config;
-        return boundGatewayConnectionRetries(newConfig);
-    } else {
-        return config;
-    }
-}
-
-const UNBOUNDED_CONNECTION_RETRIES_FEATURE = "unbounded_connection_retries";
-
-/**
- * Codex retries a refused connection without a limit ("Reconnecting... waiting for network"), so a prompt to a gateway
- * that is gone never ends. The client runs the gateway, so the turn uses the bounded retries and then fails instead.
- * Set per thread: the `features` table of the thread config replaces a `-c features.*` app-server override.
- * `null` when the session config sets the feature itself.
- */
-function gatewayConnectionRetryFeatures(config: JsonObject): JsonObject | null {
-    const features = isJsonObject(config["features"]) ? config["features"] : {};
-    if (UNBOUNDED_CONNECTION_RETRIES_FEATURE in features
-        || `features.${UNBOUNDED_CONNECTION_RETRIES_FEATURE}` in config) {
-        return null;
-    }
-    return {[UNBOUNDED_CONNECTION_RETRIES_FEATURE]: false};
-}
-
-function boundGatewayConnectionRetries(config: JsonObject): JsonObject {
-    const retryFeatures = gatewayConnectionRetryFeatures(config);
-    if (retryFeatures === null) return config;
-    const features = isJsonObject(config["features"]) ? config["features"] : {};
-    return {...config, features: {...features, ...retryFeatures}};
+    if (!gatewayConfig) return config;
+    const providers = config["model_providers"];
+    return {
+        ...config,
+        model_providers: {...(typeof providers === "object" ? providers : {}), [gatewayConfig.modelProvider]: gatewayConfig.config},
+    };
 }
 
 /** The default model of `models`, else the first one, with `effort` when it offers it; `null` without models. */

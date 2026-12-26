@@ -301,6 +301,29 @@ describe.each([1, 2] as const)("ACP v%s session options", version => {
         expect(h.turnStartParams).toHaveLength(1);
     });
 
+    it("merges dotted feature and skill settings even without MCP servers", async () => {
+        const skillRule = {name: "local:review", enabled: false};
+        const {start} = await connect({codexConfig: {
+            features: {unified_exec: false, send_message_to_user_async: {subagents: true}, sleep_tool: {enabled: false}},
+            "features.send_message_to_user_async": false,
+            "features.sleep_tool": {mode: "always_on"},
+            "features.unified_exec": true,
+            "features.multi_agent_v2": true,
+            "features.multi_agent_v2.max_concurrent_threads_per_session": 4,
+            "skills.config": [skillRule],
+        }});
+        await h.request("session/new", {cwd, mcpServers: []});
+        const {config} = start.mock.calls[0]![0];
+        expect(Object.keys(config).filter(key => /^(features|skills)\./.test(key))).toEqual([]);
+        expect(config.features).toEqual({
+            unified_exec: true, cwd_relative_turn_diffs: false,
+            multi_agent_v2: {enabled: true, max_concurrent_threads_per_session: 4},
+            send_message_to_user_async: {root_agent: false, subagents: true},
+            sleep_tool: {enabled: false, mode: "always_on"},
+        });
+        expect(config.skills.config).toEqual([skillRule, {name: "visualize:visualize", enabled: false}]);
+    });
+
     it("honors workspace settings from config and CODEX_CONFIG when switching from read-only", async () => {
         const {resume} = await connect({codexConfig: {
             sandbox_workspace_write: {writable_roots: ["../cache", "~/build"], exclude_slash_tmp: true},
