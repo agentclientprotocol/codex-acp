@@ -74,7 +74,7 @@ import {changesSystemPrompt, clientSystemPromptText, toV1SystemPrompt, type Sess
 import {
     AcpV2PromptKeys,
     isInsertedUserMessage,
-    keyedPromptId,
+    promptKeyPrefix,
     postInsertionFailureText,
     toV1PromptRequest,
     assertPromptContentSupported,
@@ -5747,11 +5747,11 @@ export class CodexAcpServer {
     }
 
     /**
-     * v2 `session/prompt`: answers `{messageId}` once the user message is inserted and lets the
-     * turn run on in the background. A Codex prompt is inserted when Codex records its user
-     * message; a locally handled command has no Codex turn, so it is inserted right away.
+     * Return the message ID as soon as Codex records the input or the adapter accepts a local
+     * command. A retry with a known key returns the original ID without starting more work.
      */
     promptV2(params: acpV2.PromptRequest, signal?: AbortSignal): Promise<acpV2.PromptResponse> {
+        // Return the insertion promise directly so local commands acknowledge input before reporting work.
         try {
             const {sessionId, idempotencyKey} = params;
             const sessionState = this.requireActiveSession(sessionId);
@@ -5760,16 +5760,16 @@ export class CodexAcpServer {
             if (this.sessionIsClosing(sessionId)) {
                 throw RequestError.invalidRequest(`Session ${sessionId} is closing`);
             }
-            if (idempotencyKey == null) {
-                return this.insertPromptV2(request, randomUUID(), signal);
-            }
-            const messageId = keyedPromptId(sessionId, idempotencyKey);
+            if (idempotencyKey == null) return this.insertPromptV2(request, randomUUID(), signal);
+
+            const prefix = promptKeyPrefix(sessionId, idempotencyKey);
             const keys = this.v2PromptKeys.get(sessionId) ?? new AcpV2PromptKeys();
             this.v2PromptKeys.set(sessionId, keys);
-            const findRetained = () => keys.hasRetainedMessage(messageId, () => sessionState.threadHasHistory
+            const findRetained = () => keys.retainedMessageId(prefix, () => sessionState.threadHasHistory
                 ? this.runWithProcessCheck(() => this.codexAcpClient.readRetainedPromptIds(sessionId))
-                : Promise.resolve(new Set<string>()));
-            return keys.submit(messageId, signal, sharedSignal => this.insertPromptV2(request, messageId, sharedSignal, findRetained));
+                : Promise.resolve(new Map()));
+            return keys.submit(prefix, signal, (messageId, sharedSignal) =>
+                this.insertPromptV2(request, messageId, sharedSignal, findRetained));
         } catch (error) {
             return Promise.reject(error);
         }
@@ -5779,13 +5779,11 @@ export class CodexAcpServer {
         request: acp.PromptRequest,
         messageId: string,
         signal?: AbortSignal,
-        findRetained?: () => Promise<boolean>,
+        findRetained?: () => Promise<string | null>,
     ): Promise<acpV2.PromptResponse> {
         throwIfRequestCancelled(signal);
         const {sessionId} = request;
-        // A prompt overlapping a running one is queued behind it rather than rejected: take this
-        // session's place in the shared turn-start FIFO now (before any await), then wait. Nothing
-        // observable happens until it reaches the front, unless the ID already exists in history.
+        // Reserve a place before the first await so a history read cannot reorder prompts.
         const promptKind = this.availableCommands.classifyPrompt(request.prompt);
         const reservation = this.acquireTurnStartReservation(sessionId);
         if (reservation.needsWait || findRetained) {
@@ -5793,14 +5791,13 @@ export class CodexAcpServer {
             const waiting = signal ? AbortSignal.any([signal, drop.signal]) : drop.signal;
             const unregister = this.registerQueuedV2PromptCanceller(sessionId, () => drop.abort());
             try {
-                if (findRetained && await withRequestCancellation(findRetained(), waiting)) {
-                    // A retry doesn't wait for unrelated work, but its slot can't let a new prompt jump the queue.
+                const retainedId = findRetained && await withRequestCancellation(findRetained(), waiting);
+                if (retainedId != null || (reservation.needsWait && await this.steerOrWaitForV2Prompt(
+                    request, messageId, reservation, promptKind.kind === "prompt", waiting,
+                ))) {
+                    // Answer now, but keep later prompts behind the work already in the queue.
                     void reservation.wait.then(() => reservation.release());
-                    return {messageId};
-                }
-                if (reservation.needsWait && await this.steerOrWaitForV2Prompt(request, messageId, reservation, promptKind.kind === "prompt", waiting)) {
-                    void reservation.wait.then(() => reservation.release());
-                    return {messageId};
+                    return {messageId: retainedId ?? messageId};
                 }
                 throwIfRequestCancelled(waiting);
             } catch (error) {
@@ -5813,9 +5810,8 @@ export class CodexAcpServer {
                 unregister();
             }
         }
-        // For keyed prompts we only honor request cancellation while the submission is held.
-        // Once dispatched, Codex can still insert the message (even if interrupted), so answer
-        // all attempts from the actual insertion result rather than prematurely forgetting the key.
+        // After dispatch Codex can insert a cancelled prompt. Wait for its result so a retry
+        // with the same key cannot insert it twice.
         const inFlightSignal = findRetained === undefined ? signal : undefined;
         const sessionState = this.getSessionState(sessionId);
         const session = new ACPSessionConnection(this.connection, sessionId);

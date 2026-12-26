@@ -87,7 +87,7 @@ import {isArchivedRolloutPath} from "./SessionIndexMutations";
 import {canonicalCwds} from "./SessionIndexWorktrees";
 import {runAccountLogin} from "./CodexAccountLogin";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
-import {isKeyedPromptId} from "./AcpV2Prompt";
+import {storedPromptKeyPrefix} from "./AcpV2Prompt";
 import {
     isMissingRolloutError,
     isNonSteerableTurnError,
@@ -960,14 +960,14 @@ export class CodexAcpClient {
         return null;
     }
 
-    /** Read IDs from the same history that backs ACP replay, without publishing any of it. */
-    async readRetainedPromptIds(sessionId: string): Promise<Set<string>> {
-        const ids = new Set<string>();
+    /** Index saved user message IDs by key prefix using the same history as ACP replay. */
+    async readRetainedPromptIds(sessionId: string): Promise<Map<string, string>> {
+        const ids = new Map<string, string>();
         const record = (items: ThreadItem[]) => {
             for (const item of items) {
-                if (item.type === "userMessage" && item.clientId != null && isKeyedPromptId(item.clientId)) {
-                    ids.add(item.clientId);
-                }
+                if (item.type !== "userMessage" || item.clientId == null) continue;
+                const prefix = storedPromptKeyPrefix(item.clientId);
+                if (prefix !== null) ids.set(prefix, item.clientId);
             }
         };
         try {
