@@ -72,6 +72,9 @@ Only these differences are allowed:
   The adapter advertises [ephemeral sessions](ephemeral-sessions.md) to every client.
   V1 clients that opt in to [per-call token usage](token-usage.md) receive `token_usage` updates in place of the deprecated `PromptResponse.usage` field.
   The first recorded text prompt starts automatic naming in a persistent session. Its text supplies the fallback title if generation or saving fails, and the display title in an ephemeral session.
+  [Tool identity in reports and approvals](tool-identity.md) adds command and file-change names.
+  A stdin approval with a distinct `approvalId` uses that ID as its own tool call ID and closes with a `completed` or `failed` update.
+  A [correlated MCP tool approval](tool-identity.md#correlated-mcp-tool-approvals) repeats the server, tool, and arguments and carries `_meta.is_mcp_tool_call: true`.
 - The client gets no AIR-only key.
   That is no `_meta.jetbrains.air` key and none of the earlier keys in [Removed keys](#removed-keys).
 - The adapter [recovers missing command output at exit](#output-at-exit).
@@ -374,11 +377,11 @@ This table compares AIR with other ACP v1 clients. Fields omitted from the table
 
 | Codex item | AIR | Other clients |
 | --- | --- | --- |
-| `commandExecution` with one `read`, `search`, or `listFiles` action | `kind` is `read` or `search`. The title names the path or query. File reads include `locations` and omit file contents. Searches and directory listings return nonempty results in `rawOutput`. | The same start. See [commands without a terminal](#commands-without-a-terminal) for output and exit codes. |
-| Any other `commandExecution` | `kind: execute` with a terminal. The title omits the shell wrapper. `rawInput = {command, cwd}` preserves the command Codex runs. See [Zed conventions](#zed-conventions) for input, output, and exit status. With `asyncTasks`, a command that keeps running gets `_meta.jetbrains.air.asyncTasks.backgrounded`. | The same start. Output and stdin follow [Zed conventions](#zed-conventions). |
-| `fileChange` | `kind: edit`, `title: "Editing files"`. With `diffPatch`, one `diff` block per changed file carries a Git patch. Without a patch, see [Fallback](#fallback): one block per hunk of an update, the whole text of an added or a deleted file. The block has `_meta.kind` `add`, `update`, or `delete`. | The same, without a patch. |
-| `mcpToolCall` | `kind: execute`, `title: "<server>: <tool>"`, `rawInput = {server, tool, arguments}`, `_meta.is_mcp_tool_call`. No `content`. `rawOutput = {result, error}` with the whole Codex result and error. AIR shows the text of `result` and `error.message`. No progress. | The same. The progress text goes to `_meta.mcp_output_delta`, trimmed. |
-| `dynamicToolCall` | `name`, `kind: execute`, `title` is the tool, `rawInput = {arguments}`. The content items go to `content`. | The same. |
+| `commandExecution` with one `read`, `search`, or `listFiles` action | `name: exec_command` (`write_stdin` for a unified-exec interaction). `kind` is `read` or `search`. The title names the path or query. File reads include `locations` and omit file contents. Searches and directory listings return nonempty results in `rawOutput`. | The same start. See [commands without a terminal](#commands-without-a-terminal) for output and exit codes. |
+| Any other `commandExecution` | `name: exec_command` (`write_stdin` for a unified-exec interaction). `kind: execute` with a terminal. The title omits the shell wrapper. `rawInput = {command, cwd}` preserves the command Codex runs. See [Zed conventions](#zed-conventions) for input, output, and exit status. With `asyncTasks`, a command that keeps running gets `_meta.jetbrains.air.asyncTasks.backgrounded`. | The same start. Output and stdin follow [Zed conventions](#zed-conventions). |
+| `fileChange` | `name: apply_patch`, `kind: edit`, `title: "Editing files"`. With `diffPatch`, one `diff` block per changed file carries a Git patch. Without a patch, see [Fallback](#fallback): one block per hunk of an update, the whole text of an added or a deleted file. The block has `_meta.kind` `add`, `update`, or `delete`. | The same, without a patch. |
+| `mcpToolCall` | `kind: execute`, `title: "<server>: <tool>"`, `rawInput = {server, tool, arguments}`, `_meta.is_mcp_tool_call`. Omits `name` and `content`. `rawOutput = {result, error}` with the whole Codex result and error. AIR shows the text of `result` and `error.message`. No progress. | The same. The progress text goes to `_meta.mcp_output_delta`, trimmed. |
+| `dynamicToolCall` | `name` is the tool name prefixed with its namespace when present, `kind: execute`, `title` is the tool, `rawInput = {arguments}`. The content items go to `content`. | The same. |
 | `collabAgentToolCall`, without native subagent sessions | `kind: other`, `title` is the Codex tool name, `rawInput` holds the prompt, `senderThreadId`, `receiverThreadIds`, `agentsStates`, the model, and the effort. AIR recognizes a collaboration tool call by these three keys. Only `spawnAgent` gets `_meta.jetbrains.air.subagent: true`. Without `rawInputRendering`, one copy of the prompt in `content`. | `rawInput` also holds the Codex `status`. No `rawOutput`, no `content`, no `_meta`. |
 | `subAgentActivity`, without native subagent sessions | `kind: other`, a title such as `Start subagent <name>`, `rawInput = {agentThreadId, agentPath, activityKind}`, `_meta.jetbrains.air.subagent: true`. | The same, without `_meta`. |
 | Guardian approval review | `toolCallId: guardian_assessment:<reviewId>`, `kind: think`, `title: "Guardian Review"`, `rawInput = {action}`. The verdict goes to `content`. Without `rawInputRendering`, one `Action: ...` text in `content`. | One text in `content` with the status, the action, the risk, the authorization, and the rationale. The start has the whole Codex event in `rawInput`, a later report in `rawOutput`. |
@@ -391,7 +394,8 @@ This table compares AIR with other ACP v1 clients. Fields omitted from the table
 | `contextCompaction` | `compaction_update` when the client declares `session.compaction`. Otherwise a synthetic tool call with `_meta.jetbrains.air.contextCompaction`. | The same, without `_meta`. |
 | `agentMessage` | `agent_message_chunk` with `_meta.jetbrains.air.phase` when Codex reports a phase. | No `_meta`. |
 | Command, file change, or sandbox permission request | See [Tool call of the request](#tool-call-of-the-request). | `kind`, `status: pending`, and a title, also for a started tool call. Command approvals keep the started title or show the command; other requests use a generic title or a network title. No `_meta`. |
-| `imageView`, fuzzy search, MCP startup | standard shape. A fuzzy search that finds no file sends `locations: []`. | The same. |
+| `imageView` | `name: view_image`. | The same. |
+| Fuzzy search or MCP startup | Standard shape. A fuzzy search that finds no file sends `locations: []`. | The same. |
 
 ## Diff patch
 
@@ -556,27 +560,30 @@ The adapter keeps the exact Codex decision of each option and returns that value
 
 The request titles are `Run command?`, `Allow network access?`, `Make edits?`, `Grant permissions?`,
 `Run MCP tool?`, `Respond to MCP server?`, and `Open MCP server URL?`.
-An approval that reuses a started MCP tool call carries the server message in the request-level `description`.
+A correlated MCP tool approval carries the server message in the request-level `description`.
 Standalone MCP requests carry the server message in the tool call fields described below.
 Action payloads stay in the tool call.
 
 ### Tool call of the request
 
-The `toolCall` is an ACP `ToolCallUpdate`. The client merges it into the stored tool call.
+The `toolCall` is an ACP `ToolCallUpdate`. The client merges it into the stored tool call. See [Tool identity in reports and approvals](tool-identity.md) for the fields shared by all clients.
 
-- The request always carries `toolCallId`. Except for approvals of started MCP tool calls, it also carries `title` and `rawInput`.
-- `rawInput` holds the structured command, working directory, URL, or permission profile.
-  The command is the one that Codex sends for this approval, unchanged, with its shell wrapper. Only the title drops the wrapper.
-  For a command approval it is the tool call's `rawInput.command`.
-  A subcommand or stdin approval can name another command under the same `toolCallId`.
-  A read, search, or list tool call has no `rawInput`, and the request omits a `cwd` that Codex does not send.
+- The request always carries `toolCallId`. The adapter includes `name` when it can identify the operation.
+- `title` is display text when present.
+- `rawInput` holds the structured command, MCP tool input, URL, or permission profile when Codex supplies it.
+  For an approval with a command, `rawInput.command` is the exact string Codex supplies, including its shell wrapper.
+  Display titles can omit the wrapper. Subcommand approvals can carry another command under the same `toolCallId`.
+  A stdin approval with its own `approvalId` uses it as the tool call ID.
+  A read, search, or list tool call has no `rawInput`. An approval omits `cwd` when Codex does not supply it.
 - `locations` holds the affected paths when Codex supplies them.
 - `content` holds details that do not fit a location, such as a network host, a filesystem glob, or a special Codex scope.
 - When the client already has the command or file-change tool call, the request omits `status` and `kind`.
   The title is then the title that the tool call already shows.
   The request does not reset a started tool call to `pending`.
 - A network approval has its network title.
-- An approval of an MCP tool call that already started carries only `toolCallId` and `status: pending`.
+- A [correlated MCP tool approval](tool-identity.md#correlated-mcp-tool-approvals) repeats `rawInput = {server, tool, arguments}`
+  and `_meta.is_mcp_tool_call: true` from the original call, with `kind: execute` and `status: pending`.
+  It leaves `toolCall.title` unset.
 - The question of a standalone MCP elicitation is in `rawInput.description`.
   A client without `rawInputRendering` also gets it as text in `content`.
 
@@ -588,7 +595,7 @@ File changes and network approvals keep their generic or network titles.
 Its `locations` hold every path of the Codex command actions.
 
 Command approvals use `kind: execute`. File changes use `kind: edit`.
-Additional sandbox permissions use `kind: other`. A URL authorization fallback uses `kind: fetch`.
+Additional sandbox permissions use `name: request_permissions` and `kind: other`. A URL authorization fallback uses `kind: fetch`.
 For a file change, the locations come from the matching Codex `fileChange` item.
 The adapter does not present `grantRoot` as though every file below it changes.
 
