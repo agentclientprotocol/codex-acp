@@ -95,10 +95,10 @@ export function beforeUserMessageCursorUpdate(turnId: string, messageId: string)
 export class LastReportedEntity {
     private readonly bySession = new Map<string, CursorEntity>();
     /**
-     * Per session, in announcement order: each cursor, with the entity that the client held right before it,
-     * and each child session.
+     * Per session, in announcement order: the IDs of its cursors and child sessions. A cursor has the entity
+     * that the client held right before it.
      */
-    private readonly announced = new Map<string, Map<string, CursorEntity | "child" | undefined>>();
+    private readonly announced = new Map<string, Map<string, CursorEntity | undefined>>();
 
     sending(sessionId: string, update: UpdateSessionEvent): void {
         switch (update.sessionUpdate) {
@@ -118,8 +118,8 @@ export class LastReportedEntity {
                 this.bySession.set(sessionId, {type: "compaction", compactionId: update.compactionId});
                 break;
             case "subagent_update":
-                // Later updates keep the place of the first one: `set` does not move a key that exists.
-                this.announcedIn(sessionId).set(update.sessionId, "child");
+                // A child keeps the place of its first update: `set` does not move an existing key.
+                this.announcedIn(sessionId).set(update.sessionId, undefined);
                 break;
             case "plan":
             case "available_commands_update":
@@ -156,7 +156,7 @@ export class LastReportedEntity {
         this.announcedIn(sessionId).set(cursorId, before);
     }
 
-    private announcedIn(sessionId: string): Map<string, CursorEntity | "child" | undefined> {
+    private announcedIn(sessionId: string): Map<string, CursorEntity | undefined> {
         let announced = this.announced.get(sessionId);
         if (!announced) this.announced.set(sessionId, announced = new Map());
         return announced;
@@ -165,23 +165,18 @@ export class LastReportedEntity {
     /**
      * The session is rewound to `cursorId`: the client drops the entities from there on, so the entity
      * recorded for the cursor is its last one (none for a cursor without a record: the next prompt then
-     * gets no cursor). The records at and after the cut go too. Returns the child sessions among them.
+     * gets no cursor). Returns the IDs of the cursors and child sessions that the client drops.
      */
     rewind(sessionId: string, cursorId: string): string[] {
         const announced = this.announcedIn(sessionId);
         const before = announced.get(cursorId);
-        if (before && before !== "child") this.bySession.set(sessionId, before);
+        if (before) this.bySession.set(sessionId, before);
         else this.bySession.delete(sessionId);
-        const children: string[] = [];
-        // The client got a cursor without a record before it resumed the session, so every record follows it.
-        let cut = !announced.has(cursorId);
-        for (const [id, record] of announced) {
-            cut ||= id === cursorId;
-            if (!cut) continue;
-            announced.delete(id);
-            if (record === "child") children.push(id);
-        }
-        return children;
+        const ids = [...announced.keys()];
+        // A cursor without a record is from before the client resumed the session, so every record follows it.
+        const removed = ids.slice(Math.max(ids.indexOf(cursorId), 0));
+        for (const id of removed) announced.delete(id);
+        return removed;
     }
 
     /** The client no longer holds the session's entities: it closed, or a replay rebuilds them. */

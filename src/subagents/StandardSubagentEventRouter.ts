@@ -646,12 +646,12 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
     }
 
     /**
-     * A rewind removed these children from the client, and their own children with them. Without the association,
-     * a late event of such a child waits in `pending` and only a new launch announces the child again.
+     * Forgets the children in `ids`, which a rewind removed from the client, and their descendants. A late event
+     * of such a child then waits in `pending`. New work from its parent announces the child again.
      */
-    async forget(sessionIds: readonly string[]): Promise<void> {
-        const removed = new Set(sessionIds);
-        // Registration puts parents before their children.
+    async forget(ids: readonly string[]): Promise<void> {
+        const removed = new Set(ids);
+        // Parents are registered before their children.
         for (const {sessionId, parentSessionId, threadId} of this.associations.forRoot(this.rootSessionId)) {
             if (!removed.has(sessionId) && !removed.has(parentSessionId)) continue;
             removed.add(sessionId);

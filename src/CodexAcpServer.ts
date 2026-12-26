@@ -2725,10 +2725,8 @@ export class CodexAcpServer {
                 // A same-id `session/load` during the revert replaced the session: its records are not ours to rewrite.
                 if (this.sessions.get(sessionId) !== sessionState) return;
                 // The client drops the entities after the cut, and the prediction was for the dropped turns.
-                const removedChildren = this.clientDelivery.entities.rewind(sessionId, cursorId);
-                if (sessionState.subagents instanceof StandardSubagentEventRouter) {
-                    await sessionState.subagents.forget(removedChildren);
-                }
+                const removedIds = this.clientDelivery.entities.rewind(sessionId, cursorId);
+                if (sessionState.subagents instanceof StandardSubagentEventRouter) await sessionState.subagents.forget(removedIds);
                 // The turn that ended last is cut. The end cursor that the client keeps lies at the cut.
                 sessionState.lastEndedTurnId = null;
                 // Codex rolls back its total without reporting the new baseline. Keep the last

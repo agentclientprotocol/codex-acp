@@ -216,7 +216,6 @@ describeIntegration("integration: live standard subagents", () => {
                 await vi.waitFor(() => expect(rootIdles(), stderr).toBeGreaterThan(idles), {timeout: 15_000});
                 const replayStart = updates.length;
                 await request("session/resume", {sessionId, cwd, mcpServers: [], replayFrom: {type: "start"}});
-                await request("session/list", {});
                 const replay = JSON.stringify(updates.slice(replayStart));
                 expect(replay).toContain("After the rewind");
                 expect(replay).not.toContain(childId);
