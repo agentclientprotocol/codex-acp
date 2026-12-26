@@ -108,25 +108,38 @@ export function configOverride(key: string, value: JsonValue | undefined): strin
 }
 
 /**
- * Fold dotted overrides into the tables the adapter is about to edit. Codex applies thread overrides
- * from an unordered map: sending both `mcp_servers` and `mcp_servers.x.url` could pair a URL with
- * the wrong credentials. More specific keys win; do not mutate the config shared by other threads.
+ * Combines dotted keys with the named tables without changing the input.
+ * More specific keys take precedence. Codex applies thread overrides in
+ * unspecified order, so sending both forms can pair an MCP server's URL
+ * with the wrong credentials.
  */
 export function expandConfigTables(config: JsonObject, ...tables: string[]): JsonObject {
     const paths = Object.keys(config).filter(key => tables.some(table => key.startsWith(`${table}.`))).sort();
     if (paths.length === 0) return config;
     const result = {...config};
     for (const path of paths) {
-        const parts = configPathParts(path, result[path]);
-        const field = parts.pop()!;
+        let value = config[path];
+        const parts = configPathParts(path, value);
         let parent = result;
-        for (const part of parts) {
-            const existing = parent[part];
-            // Server and header names are data, including names such as "__proto__".
-            parent = parent[part] = Object.assign(Object.create(null),
-                existing && typeof existing === "object" && !Array.isArray(existing) ? existing : {});
+        for (const [index, part] of parts.entries()) {
+            const isLast = index === parts.length - 1;
+            let existing = parent[part];
+            if (index === 1 && parts[0] === "features") {
+                // Keep the other options when a boolean sets the feature's enabled state.
+                const toggleKey = part === "send_message_to_user_async" ? "root_agent" : "enabled";
+                if (typeof existing === "boolean" && (!isLast || isRecord(value))) existing = {[toggleKey]: existing};
+                if (isLast && isRecord(existing)) {
+                    if (typeof value === "boolean") value = {...existing, [toggleKey]: value};
+                    else if (isRecord(value)) value = {...existing, ...value};
+                }
+            }
+            if (isLast) {
+                parent[part] = value;
+            } else {
+                // Use a null prototype so "__proto__" can be a server or header name.
+                parent = parent[part] = Object.assign(Object.create(null), recordOrNull(existing));
+            }
         }
-        parent[field] = result[path];
         delete result[path];
     }
     return result;

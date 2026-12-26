@@ -6,7 +6,11 @@ Set `CODEX_PATH` to run a different Codex binary, `minimumCodexVersion` in `pack
 - `CODEX_API_KEY` - API key used when the API-key auth method is selected. Takes precedence over `OPENAI_API_KEY`.
 - `OPENAI_API_KEY` - fallback API key used when the API-key auth method is selected.
 - `CODEX_PATH` - run a specific Codex executable instead of the bundled package dependency.
-- `CODEX_CONFIG` - JSON object merged into the Codex session config. The adapter passes `projects` and `hooks` to the app-server at startup so workspace discovery can use the configured trust decisions and AIR can review hooks. Codex reports invalid project trust levels and malformed hooks through `initialize`.
+- `CODEX_CONFIG` - JSON object with Codex session settings. For example, `{"features.unified_exec":true}` and
+  `{"features":{"unified_exec":true}}` are equivalent. If both forms set the same option in `features`, `skills`,
+  `mcp_servers`, or `sandbox_workspace_write`, the dotted key wins.
+  The adapter passes `projects` and `hooks` to the app-server at startup so Codex can apply project trust decisions
+  and AIR can review hooks. Codex reports invalid trust levels and malformed hooks through `initialize`.
 - `MODEL_PROVIDER` - model provider to pass to Codex for new sessions.
 - `DEFAULT_AUTH_REQUEST` - ACP auth request JSON used when Codex requires authentication.
 - `CODEX_ACP_EXTERNAL_SANDBOX` - set to exactly `true` to offer [Host sandbox](docs/permissions.md#host-sandbox) when the host already isolates the adapter and its children. The default mode stays the same.
@@ -158,12 +162,10 @@ The adapter restarts the Codex app-server when it dies (for example, killed for 
   are not in the process arguments. Codex 0.166 and later refuse input for a thread whose provider is not the one of
   its app-server, so a `providers/set`, `providers/disable` or `authenticate` that changes the provider or the model
   catalog restarts the app-server even when no session is open.
-- Every thread that the adapter starts for a `providers/set` or `gateway` auth gateway, the title thread included,
-  gets `features.unbounded_connection_retries = false`.
-  Codex otherwise retries a refused connection to the gateway without a limit ("Reconnecting... waiting for network"),
-  and the prompt never ends. With the bounded retries the turn fails after `stream_max_retries` attempts (about 25
-  seconds by default) with "Connection failed: error sending request", and the next prompt connects again. The
-  feature in `CODEX_CONFIG` takes precedence.
+- For gateways configured through `providers/set` or `gateway` authentication, the adapter sets
+  `features.unbounded_connection_retries` to `false` on session and title threads. If the gateway goes offline,
+  Codex fails the turn at the `stream_max_retries` limit. The next prompt tries to connect again.
+  If you set this option in `CODEX_CONFIG`, sessions use your value and title threads use Codex's own retry settings.
 - After `CODEX_ACP_APP_SERVER_CRASH_LIMIT` crashes in the crash window the adapter stops restarting it and says so,
   with the stderr of the last crash.
   A session that the app-server died opening twice in 30 minutes is not opened again for the rest of that time, so
