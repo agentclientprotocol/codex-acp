@@ -13,6 +13,7 @@ import {isAbsoluteProtocolPath} from "./PathUtils";
 import {storedSessionError} from "./CodexThreadErrors";
 import {
     GOAL_CONTROL_METHOD, LEGACY_SET_SESSION_MODEL_METHOD, PROVIDERS_MODELS_METHOD,
+    SIDE_QUESTION_METHOD,
     SESSION_STEERING_METHOD,
 } from "./AcpExtensions";
 import {ASYNC_TASK_STOP_METHOD} from "./async-tasks/AsyncTaskExtension";
@@ -45,6 +46,11 @@ const providersModelsParamsParser = z.preprocess(
 const legacySetSessionModelParamsParser = z.object({
     sessionId: z.string(),
     modelId: z.string(),
+}).passthrough();
+
+const sideQuestionParamsParser = z.object({
+    sessionId: z.string().min(1),
+    question: z.string().trim().min(1),
 }).passthrough();
 
 const sessionSteerParamsParser = z.object({
@@ -222,6 +228,7 @@ function connectAgent(
         .onRequest("authentication/status", emptyExtensionParamsParser, (ctx) => getAgent().extMethod("authentication/status", ctx.params))
         .onRequest("authentication/logout", emptyExtensionParamsParser, (ctx) => getAgent().extMethod("authentication/logout", ctx.params))
         .onRequest(LEGACY_SET_SESSION_MODEL_METHOD, legacySetSessionModelParamsParser, (ctx) => getAgent(ctx.params).extMethod(LEGACY_SET_SESSION_MODEL_METHOD, ctx.params))
+        .onRequest(SIDE_QUESTION_METHOD, sideQuestionParamsParser, (ctx) => getAgent(ctx.params).extMethod(SIDE_QUESTION_METHOD, ctx.params, ctx.signal))
         .onRequest(SESSION_STEERING_METHOD, sessionSteerParamsParser, (ctx) => getAgent(ctx.params).extMethod(SESSION_STEERING_METHOD, ctx.params))
         .onRequest(SESSION_READ_METHOD, sessionReadParamsParser, (ctx) => getAgentForPaths({sessionId: ctx.params.sessionId, cwd: ctx.params.cwd ?? null}).readSession(ctx.params, ctx.signal))
         .onRequest(ASYNC_TASK_STOP_METHOD, asyncTaskStopParamsParser, (ctx) => getAgent(ctx.params).extMethod(ASYNC_TASK_STOP_METHOD, ctx.params))
@@ -282,6 +289,7 @@ function connectAgent(
         .onRequest(acpV2.methods.agent.providers.set, (ctx) => getAgent().setProvider(ctx.params))
         .onRequest(acpV2.methods.agent.providers.disable, (ctx) => getAgent().disableProvider(ctx.params))
         .onRequest(PROVIDERS_MODELS_METHOD, providersModelsParamsParser, (ctx) => getAgent().listKnownModels(ctx.params))
+        .onRequest(SIDE_QUESTION_METHOD, sideQuestionParamsParser, (ctx) => getAgent(ctx.params).extMethod(SIDE_QUESTION_METHOD, ctx.params, ctx.signal))
         .onRequest(SESSION_STEERING_METHOD, sessionSteerParamsParser, (ctx) => getAgent(ctx.params).extMethod(SESSION_STEERING_METHOD, ctx.params))
         .onRequest(SESSION_READ_METHOD, sessionReadParamsParser, (ctx) => getAgentForPaths({sessionId: ctx.params.sessionId, cwd: ctx.params.cwd ?? null}).readSession(ctx.params, ctx.signal))
         .onRequest(GOAL_CONTROL_METHOD, goalControlParamsParser, (ctx) => getAgent(ctx.params).extMethod(GOAL_CONTROL_METHOD, ctx.params))

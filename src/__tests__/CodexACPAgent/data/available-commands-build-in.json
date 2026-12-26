@@ -43,6 +43,13 @@
             "input": null
           },
           {
+            "name": "btw",
+            "description": "Ask a side question without changing the session history.",
+            "input": {
+              "hint": "question"
+            }
+          },
+          {
             "name": "review",
             "description": "Review uncommitted changes, or review with custom instructions.",
             "input": {

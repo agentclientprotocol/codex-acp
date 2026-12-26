@@ -88,6 +88,7 @@ describe('CodexACPAgent - initialize', () => {
                 steering: {
                     supported: true,
                 },
+                sideQuestion: {supported: true},
                 sessionRead: {
                     supported: true,
                 },
@@ -114,6 +115,7 @@ describe('CodexACPAgent - initialize', () => {
             steering: {
                 supported: true,
             },
+            sideQuestion: {supported: true},
             sessionRead: {
                 supported: true,
             },
