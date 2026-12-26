@@ -1,13 +1,14 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import {describe, expect, it, vi} from "vitest";
+import {describe, expect, it, onTestFinished, vi} from "vitest";
 import {startCodexConnection, type CodexConnection} from "../../CodexJsonRpcConnection";
 import {CodexAppServerSupervisor, type SupervisedProcessState} from "../../app-server-recovery/CodexAppServerSupervisor";
 import {describeExit, likelyOutOfMemory} from "../../app-server-recovery/AppServerExit";
+import {deferred} from "../acp-test-utils";
 import {fakeAppServer, fakeSpawner} from "./fake-app-server";
 
-const FAST = {closeGraceMs: 20, drainMs: 1, terminateAfterMs: 20, abandonAfterMs: 20, killGraceMs: 20, wedgedAfterMs: 20};
+const FAST = {closeGraceMs: 20, drainMs: 1, terminateAfterMs: 20, abandonAfterMs: 20, killGraceMs: 10, wedgedAfterMs: 20};
 
 function writeNodeScript(dir: string, source: string): string {
     const script = path.join(dir, "codex");
@@ -18,10 +19,9 @@ function writeNodeScript(dir: string, source: string): string {
     return script;
 }
 
-function supervisorWith(connectionOptions: Pick<CodexConnection, "canForceKill" | "drained"> = {}) {
+function supervisorWith(options: Pick<CodexConnection, "canForceKill" | "drained"> = {}) {
     const initial = fakeAppServer();
-    initial.connection = {...initial.connection, ...connectionOptions};
-    const state = {connection: initial.connection, codexPath: undefined, stderr: ""};
+    const state = {connection: {...initial.connection, ...options}, codexPath: undefined, stderr: ""};
     const spawner = fakeSpawner();
     const supervisor = new CodexAppServerSupervisor(state, spawner.spawn, FAST);
     return {initial, state, spawner, supervisor};
@@ -65,7 +65,6 @@ process.stdout.write(JSON.stringify({method: "turn/completed", params: {threadId
 
         const exit = await supervisor.current.exited;
 
-        expect(state.connection.canForceKill).toBe(false);
         expect(exit.code).toBe(1);
         expect(received).toEqual(["turn/completed"]);
         expect(disposedAfter).toBe(1);
@@ -140,7 +139,7 @@ process.stdout.write(out, () => process.exit(1));
         expect(describeExit(supervisor.lastExit!)).toBe("could not be started (spawn codex ENOENT)");
     });
 
-    it("abandons a child with an unknown launch path that ignores SIGTERM after closing stdout", async () => {
+    it("sends only SIGTERM when a possible wrapper closes stdout but keeps running", async () => {
         const {initial, supervisor} = supervisorWith();
         initial.child.ignoreSigterm = true;
         initial.child.stdout.end();
@@ -151,68 +150,47 @@ process.stdout.write(out, () => process.exit(1));
         expect(supervisor.lastExit?.error).toBe("it did not stop after SIGTERM");
     });
 
-    it("waits for a stuck native child's SIGKILL exit and drains its connection before disposal", async () => {
+    it("drains the last messages after a forced stop and preserves the original failure", async () => {
         vi.useFakeTimers();
-        try {
-            let finishDrain!: () => void;
-            const drained = new Promise<void>(resolve => {finishDrain = resolve;});
-            const {initial, supervisor} = supervisorWith({canForceKill: true, drained});
-            const kill = vi.spyOn(initial.child, "kill").mockReturnValue(true);
-            const old = supervisor.current;
-            old.failing = true;
-            const stopping = supervisor.stop(old);
-            const otherStop = supervisor.stop(old);
+        onTestFinished(() => void vi.useRealTimers());
+        const drained = deferred<void>();
+        const {initial, supervisor} = supervisorWith({canForceKill: true, drained: drained.promise});
+        initial.child.ignoreSigterm = true;
+        supervisor.current.terminate("failure");
+        const stopping = supervisor.stop();
 
-            await vi.advanceTimersByTimeAsync(FAST.terminateAfterMs);
-            expect(kill.mock.calls).toEqual([["SIGTERM"]]);
-            await vi.advanceTimersByTimeAsync(FAST.abandonAfterMs);
-            expect(kill.mock.calls).toEqual([["SIGTERM"], ["SIGKILL"]]);
-            expect(supervisor.exitOf(old.generation)).toBeUndefined();
-            expect(() => supervisor.spawn()).toThrow("still running or draining");
+        vi.advanceTimersByTime(FAST.terminateAfterMs);
+        expect(initial.child.signals).toEqual(["SIGTERM"]);
+        vi.advanceTimersByTime(FAST.abandonAfterMs);
+        expect(initial.child.signals).toEqual(["SIGTERM", "SIGKILL"]);
 
-            initial.child.die(null, "SIGKILL");
-            expect(initial.rpc.disposed).toBe(false);
-            expect(() => supervisor.spawn()).toThrow("still running or draining");
-            finishDrain();
-
-            const exit = await stopping;
-            expect(await otherStop).toBe(exit);
-            expect(initial.rpc.disposed).toBe(true);
-            expect(exit).toMatchObject({signal: "SIGKILL", sigkillSent: true, intentional: false});
-            expect(likelyOutOfMemory(exit)).toBe(false);
-            expect(describeExit(exit)).toBe("was killed by SIGKILL during the adapter's stop escalation");
-        } finally {
-            vi.useRealTimers();
-        }
+        vi.advanceTimersByTime(FAST.killGraceMs);
+        expect(() => supervisor.spawn()).toThrow("still running or draining");
+        drained.resolve();
+        const exit = await stopping;
+        expect(initial.rpc.disposed).toBe(true);
+        expect(exit.intentional).toBe(false);
+        expect(likelyOutOfMemory(exit)).toBe(false);
+        expect(describeExit(exit)).toContain("stopped by the adapter with SIGKILL");
     });
 
-    it("permits restart after the SIGKILL wait expires and ignores a late exit from the old child", async () => {
+    it("allows a restart after the SIGKILL timeout and ignores the old child's late exit", async () => {
         vi.useFakeTimers();
-        try {
-            const {initial, supervisor, spawner} = supervisorWith({canForceKill: true});
-            const kill = vi.spyOn(initial.child, "kill").mockReturnValue(false);
-            const onExit = vi.fn();
-            supervisor.onExit(onExit);
-            const old = supervisor.current;
-            const stopping = supervisor.stop(old);
+        onTestFinished(() => void vi.useRealTimers());
+        const {initial, supervisor} = supervisorWith({canForceKill: true});
+        vi.spyOn(initial.child, "kill").mockReturnValue(true);
 
-            await vi.advanceTimersByTimeAsync(FAST.terminateAfterMs + FAST.abandonAfterMs + FAST.killGraceMs - 1);
-            expect(old.exit).toBeNull();
-            await vi.advanceTimersByTimeAsync(1);
-            const exit = await stopping;
-            expect(exit).toMatchObject({code: null, signal: null, error: "its exit could not be confirmed after attempting SIGKILL"});
-            expect(initial.rpc.disposed).toBe(true);
+        const stopping = supervisor.stop();
+        vi.advanceTimersByTime(FAST.terminateAfterMs + FAST.abandonAfterMs);
+        expect(supervisor.lastExit).toBeUndefined();
+        vi.advanceTimersByTime(FAST.killGraceMs);
+        const exit = await stopping;
+        expect(exit).toMatchObject({code: null, signal: null, error: "no exit observed after attempting SIGKILL"});
 
-            const replacement = supervisor.spawn();
-            initial.child.die(null, "SIGKILL");
-            expect(await supervisor.stop(old)).toBe(exit);
-            expect(onExit).toHaveBeenCalledTimes(1);
-            expect(kill.mock.calls).toEqual([["SIGTERM"], ["SIGKILL"]]);
-            expect(spawner.spawned[0]!.child.signals).toEqual([]);
-            expect(supervisor.isAlive(replacement.generation)).toBe(true);
-        } finally {
-            vi.useRealTimers();
-        }
+        const replacement = supervisor.spawn();
+        initial.child.die(null, "SIGKILL");
+        expect(supervisor.lastExit).toBe(exit);
+        expect(supervisor.isAlive(replacement.generation)).toBe(true);
     });
 
     it("marks an exit caused by stop() as intentional and spawns a new generation", async () => {

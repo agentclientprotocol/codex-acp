@@ -230,7 +230,8 @@ export function createSymlinkedMacWorkspace() {
     return {project, alias};
 }
 
-function createTestCodexHome(): string {
+/** Creates an isolated Codex home. The caller removes it after Codex exits. */
+export function createTestCodexHome(): string {
     const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-acp-codex-home-"));
     writeCodexHomeConfig(codexHome);
     return codexHome;

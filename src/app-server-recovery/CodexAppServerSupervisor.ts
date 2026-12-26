@@ -24,6 +24,9 @@ export function appServerStartup(state: Pick<SupervisedProcessState, "appServerS
     return {args: [...(state.appServerStartupArgs ?? ["app-server"]), ...providerStartupConfig.args], env: providerStartupConfig.env};
 }
 
+/** Provider changes request shutdown. A handshake timeout or loss of stdout triggers a failure. */
+export type AppServerStopReason = "shutdown" | "failure";
+
 /** One Codex app-server child and its connection. */
 export interface SupervisedChild {
     readonly generation: number;
@@ -31,38 +34,29 @@ export interface SupervisedChild {
     readonly startedAt: number;
     /** The provider routing the child started with. */
     readonly providerStartupConfig: ProviderStartupConfig;
-    /** Set when finalizing the connection, even if the child's exit could not be confirmed. */
+    /** Set when the supervisor finishes waiting for the child and its output. */
     exit: AppServerExit | null;
-    /**
-     * True from the moment the exit is seen. The connection still delivers the output that the child wrote before it
-     * died, but no new request may start on it.
-     */
+    /** True once the child exits or the supervisor stops waiting. Only pending messages can still arrive. */
     dead: boolean;
-    /** The adapter stops the child on purpose: its exit is not a crash. */
-    intentional: boolean;
-    /**
-     * The adapter stops the child because it failed (a handshake timeout): its exit stays a crash, also when a later
-     * {@link CodexAppServerSupervisor.stop} waits for it.
-     */
-    failing: boolean;
     /** Settles with the exit once the connection is disposed. Never rejects. */
     readonly exited: Promise<AppServerExit>;
-    /** Starts the stop sequence of this child. Internal to the supervisor. */
-    terminate: () => void;
+    /** Starts the stop sequence. The first call sets the reason for the exit. */
+    terminate(reason: AppServerStopReason): void;
 }
 
+/** Time limits in milliseconds for stopping a child and reading its remaining output. */
 export interface SupervisorTimings {
-    /** After `exit`, how long to wait for the child's `close` (its output read to the end). */
+    /** How long to wait for the child's output streams to close after it exits. */
     closeGraceMs: number;
     /** After `close`, how long the JSON-RPC connection gets to handle the messages it has read. */
     drainMs: number;
-    /** After the end of stdin, when a child that does not exit gets SIGTERM. */
+    /** How long to wait after closing stdin before sending `SIGTERM`. */
     terminateAfterMs: number;
-    /** After SIGTERM, how long to wait before escalating or abandoning the child. */
+    /** How long to wait after `SIGTERM` before sending `SIGKILL` or closing a wrapper's pipes. */
     abandonAfterMs: number;
-    /** After attempting SIGKILL, how long to wait for the child's exit. */
+    /** How long to wait for an exit after sending `SIGKILL`. */
     killGraceMs: number;
-    /** After stdout ended while the child still runs, when the child is stopped. */
+    /** How long to wait before stopping a child that closed stdout but kept running. */
     wedgedAfterMs: number;
 }
 
@@ -81,14 +75,10 @@ export type ExitListener = (exit: AppServerExit, child: SupervisedChild) => void
 const KEPT_EXITS = 16;
 
 /**
- * Owns the lifecycle of the Codex app-server child: spawn, exit detection, intentional stops and shutdown.
+ * Starts and stops the Codex app-server and tracks each child's exit.
  *
- * An exit is detected from the child's `exit` event, from a spawn `error` without a pid (Node may then never emit
- * `exit`), and from stdout ending while the child still runs. The supervisor disposes the connection itself, after the
- * output that the child wrote before it died was read, so a `turn/completed` that made it to the pipe is not lost.
- *
- * A known native child can receive SIGKILL after the stop grace periods. Launches that may use a forwarding wrapper
- * get only SIGTERM and pipe closure so the native app-server can respond to stdin EOF.
+ * After an exit, the supervisor lets the connection deliver the child's last messages, such as
+ * `turn/completed`, before disposing it. A child that closes stdout but keeps running is stopped.
  */
 export class CodexAppServerSupervisor {
     private child: SupervisedChild;
@@ -156,7 +146,8 @@ export class CodexAppServerSupervisor {
     }
 
     /**
-     * Calls `listener` at the moment a child is seen dead, before its output drains and before {@link onExit}.
+     * Calls `listener` when the child exits or the stop times out, before its output drains and before
+     * {@link CodexAppServerSupervisor.onExit}.
      * Listeners must not throw.
      */
     onDeath(listener: (child: SupervisedChild) => void): () => void {
@@ -166,7 +157,7 @@ export class CodexAppServerSupervisor {
         };
     }
 
-    /** Starts a new child once the current connection is finalized. */
+    /** Starts a replacement once the previous connection has finished draining or timed out. */
     spawn(): SupervisedChild {
         if (this.isShuttingDown) throw new Error("The agent is shutting down");
         if (this.child.exit === null) throw new Error("The Codex app-server is still running or draining");
@@ -180,16 +171,16 @@ export class CodexAppServerSupervisor {
     }
 
     /**
-     * Stops `child` on purpose, for example for a provider restart. The supervisor ends stdin and escalates after
-     * bounded waits. Resolves once the connection drains or the supervisor abandons the child and closes its pipes.
+     * Closes stdin, then sends `SIGTERM` if the child is still running. If that times out,
+     * the supervisor sends `SIGKILL` only when the child is the native app-server.
+     * It never signals a process group or the app-server's MCP servers.
+     *
+     * Resolves after the connection is disposed. If the stop times out, {@link AppServerExit.error}
+     * explains why the supervisor stopped waiting. Repeated calls share the same result.
      */
-    async stop(child: SupervisedChild = this.child): Promise<AppServerExit> {
-        // A child that died on its own, or that is stopped because it failed, stays a crash.
-        if (!child.dead) {
-            if (!child.failing) child.intentional = true;
-            this.terminate(child);
-        }
-        return await child.exited;
+    stop(child: SupervisedChild = this.child): Promise<AppServerExit> {
+        child.terminate("shutdown");
+        return child.exited;
     }
 
     /** The ACP client is gone: stop the child and never start another one. */
@@ -207,6 +198,29 @@ export class CodexAppServerSupervisor {
         const exited = new Promise<AppServerExit>(resolve => {
             resolveExited = resolve;
         });
+        let closed = false;
+        let stdoutEnded = false;
+        let stopReason: AppServerStopReason | null = null;
+        let forceKillSent = false;
+        let stopTimer: ReturnType<typeof setTimeout> | undefined;
+
+        const sendSignal = (signal: "SIGTERM" | "SIGKILL") => {
+            logger.log(`[APP-SERVER STOP] sending ${signal}`, {generation});
+            try {
+                return process.kill(signal);
+            } catch (error) {
+                logger.log(`[APP-SERVER STOP] could not send ${signal}`, {generation, error: String(error)});
+                return false;
+            }
+        };
+        const onSigtermTimeout = () => {
+            if (!connection.canForceKill) return finishWithoutExit("it did not stop after SIGTERM");
+            stopTimer = setTimeout(finishWithoutExit, this.timings.killGraceMs, "no exit observed after attempting SIGKILL");
+            // The exit listener needs to know who sent the signal even if the child exits immediately.
+            forceKillSent = true;
+            if (!sendSignal("SIGKILL")) forceKillSent = false;
+        };
+
         const child: SupervisedChild = {
             generation,
             connection,
@@ -214,18 +228,22 @@ export class CodexAppServerSupervisor {
             providerStartupConfig: this.state.providerStartupConfig ?? NO_PROVIDER_STARTUP_CONFIG,
             exit: null,
             dead: false,
-            intentional: false,
-            failing: false,
             exited,
-            terminate: () => {},
+            terminate: reason => {
+                if (child.dead || stopReason) return;
+                stopReason = reason;
+                clearTimeout(stopTimer);
+                stopTimer = setTimeout(() => {
+                    stopTimer = setTimeout(onSigtermTimeout, this.timings.abandonAfterMs);
+                    sendSignal("SIGTERM");
+                }, this.timings.terminateAfterMs);
+                try {
+                    process.stdin?.end();
+                } catch {
+                    // The pipe is already closed.
+                }
+            },
         };
-        let exitSeen = false;
-        let finalized = false;
-        let closed = false;
-        let stdoutEnded = false;
-        let sigkillSent = false;
-        let stopTimer: ReturnType<typeof setTimeout> | undefined;
-        let wedgedTimer: ReturnType<typeof setTimeout> | null = null;
 
         const markDead = () => {
             clearTimeout(stopTimer);
@@ -239,9 +257,7 @@ export class CodexAppServerSupervisor {
             }
         };
         const finalize = (exit: AppServerExit) => {
-            if (finalized) return;
-            finalized = true;
-            if (wedgedTimer !== null) clearTimeout(wedgedTimer);
+            if (child.exit) return;
             child.exit = exit;
             for (const listener of [...this.exitListeners]) {
                 try {
@@ -255,15 +271,16 @@ export class CodexAppServerSupervisor {
             resolveExited(exit);
         };
 
-        const record = (code: number | null, signal: NodeJS.Signals | null, error?: string): AppServerExit => {
+        const recordExit = (code: number | null, signal: NodeJS.Signals | null, error?: string): AppServerExit => {
+            const intentional = stopReason === "shutdown";
             const exit: AppServerExit = {
                 generation,
                 pid: process.pid,
                 code,
                 signal,
                 ...(error !== undefined ? {error} : {}),
-                ...(sigkillSent && signal === "SIGKILL" ? {sigkillSent: true} : {}),
-                intentional: child.intentional,
+                ...(forceKillSent && signal === "SIGKILL" ? {killedByAdapter: true} : {}),
+                intentional,
                 at: this.now(),
                 uptimeMs: this.now() - child.startedAt,
                 stderrTail: this.state.connection === connection ? this.state.stderr : "",
@@ -279,11 +296,13 @@ export class CodexAppServerSupervisor {
                 code,
                 signal,
                 uptimeMs: exit.uptimeMs,
-                intentional: exit.intentional,
-                ...(exit.sigkillSent ? {sigkillSent: true} : {}),
-                ...(error !== undefined ? {error} : {}),
+                intentional,
+                killedByAdapter: exit.killedByAdapter,
+                error,
             };
-            if (exit.intentional) {
+            if (intentional && error) {
+                logger.error(`[APP-SERVER STOP] ${error}`, JSON.stringify(fields));
+            } else if (intentional) {
                 logger.log("[APP-SERVER EXIT] stopped by the adapter", fields);
             } else {
                 logger.error(`[APP-SERVER EXIT] The Codex app-server ${describeExit(exit)}`, JSON.stringify({
@@ -295,26 +314,25 @@ export class CodexAppServerSupervisor {
             return exit;
         };
 
-        process.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
-            if (exitSeen) return;
-            exitSeen = true;
+        const finishWithoutExit = (reason: string) => {
             markDead();
-            const exit = record(code, signal);
+            finalize(recordExit(null, null, reason));
+        };
+
+        process.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
+            if (child.dead) return;
+            markDead();
+            const exit = recordExit(code, signal);
             // Read what the child wrote before it died. A real connection says when it handled the last message.
             // A grandchild that inherited the pipes can hold stdout open, so wait at most `closeGraceMs`.
             if (connection.drained !== undefined) {
-                // Once stdout ended, the marker is queued behind the last message and runs: wait for it however long
-                // the backlog takes. Only a stdout that a grandchild holds open is bounded.
-                let grace: ReturnType<typeof setTimeout> | undefined;
-                const bound = () => {
-                    grace = setTimeout(() => finalize(exit), this.timings.closeGraceMs);
-                };
-                if (!stdoutEnded) bound();
-                const unbound = () => clearTimeout(grace);
-                process.stdout?.once("end", unbound);
+                // Once stdout ends, let the connection deliver every queued message, even if it takes longer.
+                const grace = stdoutEnded ? undefined : setTimeout(() => finalize(exit), this.timings.closeGraceMs);
+                const cancelTimeout = () => clearTimeout(grace);
+                process.stdout?.once("end", cancelTimeout);
                 void connection.drained.then(() => {
-                    clearTimeout(grace);
-                    process.stdout?.off("end", unbound);
+                    cancelTimeout();
+                    process.stdout?.off("end", cancelTimeout);
                     finalize(exit);
                 });
                 return;
@@ -339,70 +357,19 @@ export class CodexAppServerSupervisor {
                 return;
             }
             // The child never started (ENOENT, EACCES). Node may not emit `exit` then.
-            if (exitSeen) return;
-            exitSeen = true;
-            markDead();
-            finalize(record(null, null, error.message));
+            if (!child.dead) finishWithoutExit(error.message);
         });
         process.stdout?.on("end", () => {
             stdoutEnded = true;
-            if (exitSeen) return;
-            // The child closed its protocol stream but runs on: it can never answer again.
-            wedgedTimer = setTimeout(() => {
-                if (exitSeen) return;
-                logger.error("[APP-SERVER WEDGED] stdout ended but the process runs on; stopping it", JSON.stringify({generation}));
-                child.failing = true;
-                this.terminate(child);
+            if (child.dead || stopReason) return;
+            // Without stdout the child can no longer answer requests.
+            stopTimer = setTimeout(() => {
+                logger.error("[APP-SERVER WEDGED] stdout closed while the app-server was still running", JSON.stringify({generation}));
+                child.terminate("failure");
             }, this.timings.wedgedAfterMs);
         });
 
-        const sendSignal = (signal: NodeJS.Signals): boolean => {
-            try {
-                return process.kill(signal);
-            } catch (error) {
-                logger.log(`[APP-SERVER STOP] could not send ${signal}`, {generation, error: String(error)});
-                return false;
-            }
-        };
-        const abandon = (error: string, message: string) => {
-            if (exitSeen) return;
-            exitSeen = true;
-            markDead();
-            logger.error(`[APP-SERVER STOP] ${message}; closing its pipes and moving on`, JSON.stringify({generation}));
-            finalize(record(null, null, error));
-        };
-        const afterTerm = () => {
-            if (exitSeen) return;
-            if (!connection.canForceKill) {
-                abandon("it did not stop after SIGTERM", "still running after SIGTERM");
-                return;
-            }
-            logger.log("[APP-SERVER STOP] still running after SIGTERM; sending SIGKILL", {generation});
-            stopTimer = setTimeout(() => {
-                abandon("its exit could not be confirmed after attempting SIGKILL", "exit unconfirmed after attempting SIGKILL");
-            }, this.timings.killGraceMs);
-            sigkillSent = true;
-            if (!sendSignal("SIGKILL")) sigkillSent = false;
-        };
-        child.terminate = () => {
-            if (exitSeen || stopTimer !== undefined) return;
-            stopTimer = setTimeout(() => {
-                if (exitSeen) return;
-                logger.log("[APP-SERVER STOP] still running after the end of stdin; sending SIGTERM", {generation});
-                stopTimer = setTimeout(afterTerm, this.timings.abandonAfterMs);
-                sendSignal("SIGTERM");
-            }, this.timings.terminateAfterMs);
-            try {
-                process.stdin?.end();
-            } catch {
-                // The pipe is gone already.
-            }
-        };
         return child;
-    }
-
-    private terminate(child: SupervisedChild): void {
-        child.terminate();
     }
 }
 
