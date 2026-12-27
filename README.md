@@ -4,7 +4,7 @@
 
 Use [OpenAI Codex](https://github.com/openai/codex) from [Agent Client Protocol](https://agentclientprotocol.com/) clients.
 
-`codex-acp` is a stdio ACP agent server. It starts the Codex App Server, translates ACP requests into Codex operations, and maps Codex events back into the client.
+`codex-acp` is a stdio ACP agent server. It translates ACP requests into Codex operations and maps Codex events back into the client. By default, it starts a dedicated Codex App Server.
 
 ## Features
 
@@ -32,6 +32,14 @@ Use [OpenAI Codex](https://github.com/openai/codex) from [Agent Client Protocol]
 - Client-provided MCP servers over stdio, HTTP, or the existing ACP connection ([MCP-over-ACP](docs/mcp-over-acp.md)).
 - [Skills of additional directories](docs/additional-directory-skills.md): each session gets the skills of the directories it was created with.
 - Slash commands: `/status`, `/mcp` (with `/mcp reconnect`), `/skills`, `/goal`, `/review`, `/review-branch`, `/review-commit`, `/compact`, and `/logout`, as well as configured skills.
+
+## Share a session with Codex Remote
+
+A dedicated App Server keeps IDE sessions separate from the daemon paired to the ChatGPT mobile app. The experimental shared mode lets an ACP client such as JetBrains Air connect to that daemon, so you can start a task in your IDE and continue the same thread on your phone.
+
+The original prototype was tested on an iPhone. Android uses the same [Codex Remote workflow](https://developers.openai.com/codex/remote-connections) and still needs an end-to-end test with this integration.
+
+Shared mode is opt-in. The selected daemon manages permissions and tools, and the adapter exposes sessions from its local registry. See the [shared App Server guide](docs/shared-app-server.md) for setup and current limitations.
 
 ## Installation
 
