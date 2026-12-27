@@ -151,12 +151,12 @@ export class CodexSubagentSubscriptions {
                 : [];
         for (const childSessionId of childSessionIds) {
             if (childSessionId.trim() === "") continue;
-            if (childSessionId === session.current.rootSessionId
-                || childSessionId === event.params.threadId
-                || session.children.has(childSessionId)) {
+            const parentThreadId = event.params.threadId;
+            if (childSessionId === session.current.rootSessionId || childSessionId === parentThreadId) {
                 continue;
             }
-            this.attachChild(session, childSessionId);
+            if (!session.children.has(childSessionId) && !this.attachChild(session, childSessionId)) continue;
+            if (this.client.sharedSocket) this.client.observeSharedLiveChild(parentThreadId, childSessionId);
         }
     }
 

@@ -1223,7 +1223,7 @@ export class CodexAcpServer {
         return {trusted: await this.runWithProcessCheck(() => trustCodexHooks(this.codexAcpClient.appServerClient, cwd, hooks))};
     }
 
-    async extMethod(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    async extMethod(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
         const methodRequest = { method: method, params: params };
         if (!isExtMethodRequest(methodRequest)) {
             return {};
@@ -1238,7 +1238,9 @@ export class CodexAcpServer {
             case LEGACY_SET_SESSION_MODEL_METHOD:
                 return await this.unstable_setSessionModel(this.parseLegacySetSessionModelParams(methodRequest.params));
             case SESSION_STEERING_METHOD:
-                return await this.executeOrQueueSteeringRequest(this.parseSessionSteerParams(methodRequest.params));
+                return await this.executeOrQueueSteeringRequest(
+                    this.parseSessionSteerParams(methodRequest.params), undefined, this.sharedAppServer ? signal : undefined,
+                );
             case SESSION_READ_METHOD:
                 return await this.readSession(parseSessionReadParams(methodRequest.params));
             case SESSION_REWIND_METHOD:
@@ -4142,13 +4144,15 @@ export class CodexAcpServer {
      *     ("startedNewTurn"), or could not be applied ("failed"); see
      *     {@link performSteeringRequest}.
      */
-    async executeOrQueueSteeringRequest(params: SessionSteerRequest, insertion?: V2SteeringPrompt): Promise<SessionSteeringResponse> {
+    async executeOrQueueSteeringRequest(
+        params: SessionSteerRequest, insertion?: V2SteeringPrompt, signal?: AbortSignal,
+    ): Promise<SessionSteeringResponse> {
         this.assertSessionNotReloading(params.sessionId);
         const reservation = insertion === undefined && params._meta?.steering?.idleBehavior !== "promptRequired"
             ? this.acquireTurnStartReservation(params.sessionId) : undefined;
         const queue = this.getSteeringQueue(params.sessionId);
         try {
-            return await queue.enqueue(params, insertion, reservation);
+            return await queue.enqueue(params, insertion, reservation, signal);
         } catch (error) {
             if (error instanceof RequestError) throw error;
             if (insertion !== undefined) {
@@ -4174,7 +4178,8 @@ export class CodexAcpServer {
     private getSteeringQueue(sessionId: string): SteeringQueue {
         let queue = this.steeringQueues.get(sessionId);
         if (!queue) {
-            queue = new SteeringQueue((params, insertion, reservation) => this.performSteeringRequest(params, insertion, reservation));
+            queue = new SteeringQueue((params, insertion, reservation, signal) =>
+                this.performSteeringRequest(params, insertion, reservation, signal));
             this.steeringQueues.set(sessionId, queue);
         }
         return queue;
@@ -4194,10 +4199,11 @@ export class CodexAcpServer {
         params: SessionSteerRequest,
         insertion?: V2SteeringPrompt,
         reservation?: TurnStartReservation,
+        signal?: AbortSignal,
     ): Promise<SessionSteeringResponse> {
         const clientUserMessageId = insertion?.messageId ?? randomUUID();
         try {
-            const result = await this.tryInjectSteeringRequest(params, clientUserMessageId, insertion);
+            const result = await this.tryInjectSteeringRequest(params, clientUserMessageId, insertion, signal);
             if (result !== null) return result;
             const startReservation = reservation;
             reservation = undefined;
@@ -4214,7 +4220,9 @@ export class CodexAcpServer {
         params: SessionSteerRequest,
         clientUserMessageId: string,
         insertion?: V2SteeringPrompt,
+        signal?: AbortSignal,
     ): Promise<SessionSteeringResponse | null> {
+        throwIfRequestCancelled(signal);
         assertPromptContentSupported(params);
         logger.log("Steering session requested", {sessionId: params.sessionId, prompt: params.prompt});
         const sessionState = this.getSessionState(params.sessionId);
@@ -4223,8 +4231,9 @@ export class CodexAcpServer {
         const mustWait = activePrompt !== undefined && (activePrompt.cancelRequested
             || activePrompt.inputKind.kind === "codexTurnCommand"
                 && (activePrompt.inputKind.name === "compact" || activePrompt.inputKind.name === "review"));
-        const turnId = mustWait ? null : await this.getSteerableTurnId(sessionState);
-        if (insertion?.signal.aborted) throw RequestError.requestCancelled();
+        const turnId = mustWait ? null : await this.getSteerableTurnId(sessionState, this.sharedAppServer && insertion === undefined);
+        // A cancelled queue attempt can be retried by Air. Do not send it once it has been cancelled.
+        throwIfRequestCancelled(insertion?.signal ?? signal);
         if (turnId) {
             const injected = await this.injectSteerIntoActiveTurn(params, turnId, sessionState, clientUserMessageId, insertion !== undefined);
             if (injected) {
@@ -4413,9 +4422,14 @@ export class CodexAcpServer {
         return messages.some(message => message.toLowerCase().includes("no active turn to steer"));
     }
 
-    private async getSteerableTurnId(sessionState: SessionState): Promise<string | null> {
+    private async getSteerableTurnId(sessionState: SessionState, knownRunningTurnOnly: boolean): Promise<string | null> {
         if (this.sessionIsClosing(sessionState.sessionId)) {
             return null;
+        }
+        if (knownRunningTurnOnly) {
+            // A legacy IDE may retry after its deadline. Use native turn observations instead of waiting
+            // for a prompt to finish starting or close out its ACP UI after Codex already ended the turn.
+            return this.codexAcpClient.appServerClient.runningTurnId(sessionState.sessionId) ?? null;
         }
         if (sessionState.currentTurnId) {
             return codexRunningTurnId(sessionState, sessionState.currentTurnId);
@@ -4450,8 +4464,10 @@ export class CodexAcpServer {
         return {
             sessionId: sessionId,
             prompt: prompt as acp.ContentBlock[],
-            ...(idleBehavior === "promptRequired" ? {
-                _meta: {steering: {idleBehavior}},
+            // Air's local client omits the metadata. Starting its next prompt here can outlive its
+            // steering deadline and duplicate the prompt if Air retries while the shared turn changes.
+            ...(this.sharedAppServer || idleBehavior === "promptRequired" ? {
+                _meta: {steering: {idleBehavior: "promptRequired" as const}},
             } : {}),
         };
     }

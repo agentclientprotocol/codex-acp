@@ -1,17 +1,22 @@
 import * as acp from "@agentclientprotocol/sdk/experimental/v2/unstable";
+import * as acpV1 from "@agentclientprotocol/sdk/unstable";
 import {type ChildProcess, execFileSync, spawn} from "node:child_process";
 import {once} from "node:events";
-import {mkdir, mkdtemp, rm, stat} from "node:fs/promises";
+import {appendFile, mkdir, mkdtemp, rm, stat} from "node:fs/promises";
 import {createConnection} from "node:net";
 import {dirname, join} from "node:path";
 import {Readable, Writable} from "node:stream";
 import {expect, it, vi} from "vitest";
 import {WebSocket} from "ws";
+import {z} from "zod";
+import {steerSessionWithFallback} from "../../AcpExtensions";
+import {AIR_NATIVE_SUBAGENT_SESSIONS_KEY, withAirMeta} from "../../AirExtension";
+import {settledWithin} from "../../StdUtils";
 import type {ServerNotification} from "../../app-server";
 import type {ThreadItemsListResponse, ThreadResumeResponse, ThreadStartResponse, TurnStartResponse} from "../../app-server/v2";
-import {writeCodexHomeConfig} from "../acp-test-utils";
+import {deferred, writeCodexHomeConfig} from "../acp-test-utils";
 import {describeIntegration, INTEGRATION_MODEL_ID} from "./integration-fixture";
-import {type MockResponsesServer, startMockResponsesServer, textResponse} from "./mock-responses-server";
+import {functionCallResponse, type MockResponsesServer, startMockResponsesServer, textResponse} from "./mock-responses-server";
 
 const WAIT_MS = 8_000;
 const SUPPORTED_RUNTIME = !process.versions["bun"] && (process.platform === "darwin" || process.platform === "linux");
@@ -91,8 +96,11 @@ describeIntegration("integration: shared Unix App Server", () => {
         let peer: Awaited<ReturnType<typeof connectAppServer>> | undefined;
         let adapter: ChildProcess | undefined;
         let acpConnection: {close(): void} | undefined;
+        let legacyAdapter: ChildProcess | undefined;
+        let legacyConnection: {close(): void} | undefined;
         let releaseHeldTurn = () => {};
         const held = new Promise<void>(resolve => { releaseHeldTurn = resolve; });
+        const heldLegacyChild = deferred<void>();
         const diagnostics: string[] = [];
         const updates: acp.UpdateSessionNotification[] = [];
         try {
@@ -106,6 +114,7 @@ describeIntegration("integration: shared Unix App Server", () => {
                 "model_providers.integration.base_url": mock.baseUrl,
                 "model_providers.integration.wire_api": "responses",
             });
+            await appendFile(join(codexHome, "config.toml"), "\nfeatures.multi_agent = true\nfeatures.multi_agent_v2 = true\n");
             server = spawn(binary, ["app-server", "--listen", `unix://${socket}`], {cwd, env, stdio: ["ignore", "ignore", "pipe"]});
             server.on("error", error => diagnostics.push(String(error)));
             server.stderr?.on("data", (chunk: Buffer) => diagnostics.push(chunk.toString()));
@@ -115,13 +124,17 @@ describeIntegration("integration: shared Unix App Server", () => {
             peer = await connectAppServer(socket);
 
             const bundle = process.env["CODEX_ACP_TEST_BUNDLE"];
-            const app = spawn(process.execPath, bundle ? [bundle] : ["--import", "tsx", "src/index.ts"], {
-                cwd: process.cwd(), env: {...env, CODEX_ACP_SHARED_SOCKET: socket, CODEX_ACP_SHARED_SESSIONS: sessions},
-                stdio: ["pipe", "pipe", "pipe"],
-            });
+            const launchAdapter = () => {
+                const child = spawn(process.execPath, bundle ? [bundle] : ["--import", "tsx", "src/index.ts"], {
+                    cwd: process.cwd(), env: {...env, CODEX_ACP_SHARED_SOCKET: socket, CODEX_ACP_SHARED_SESSIONS: sessions},
+                    stdio: ["pipe", "pipe", "pipe"],
+                });
+                child.on("error", error => diagnostics.push(String(error)));
+                child.stderr.on("data", (chunk: Buffer) => diagnostics.push(chunk.toString()));
+                return child;
+            };
+            const app = launchAdapter();
             adapter = app;
-            app.on("error", error => diagnostics.push(String(error)));
-            app.stderr.on("data", (chunk: Buffer) => diagnostics.push(chunk.toString()));
             const connection = acp.client().onNotification(acp.methods.client.session.update, ({params}) => { updates.push(params); })
                 .connect(acp.ndJsonStream(Writable.toWeb(app.stdin), Readable.toWeb(app.stdout) as ReadableStream<Uint8Array>));
             acpConnection = connection;
@@ -133,7 +146,7 @@ describeIntegration("integration: shared Unix App Server", () => {
             await expect(connection.agent.request(acpMethods.session.resume, {
                 sessionId: unrelated.thread.id, cwd,
             }, options())).rejects.toThrow("outside the shared adapter");
-            mock.enqueue(textResponse("IDE_REPLY"), textResponse("PEER_REPLY"));
+            mock.enqueue(textResponse("IDE_REPLY"));
             await connection.agent.request(acpMethods.session.prompt, {
                 sessionId, prompt: [{type: "text", text: "IDE_PROMPT"}],
             }, options());
@@ -141,14 +154,84 @@ describeIntegration("integration: shared Unix App Server", () => {
                 id === sessionId && update.sessionUpdate === "state_update" && update.state === "idle").length;
             await vi.waitFor(() => expect(idleCount()).toBe(1), {timeout: WAIT_MS});
 
+            // Air's local client uses ACP v1 steering with no idle-fallback metadata.
+            const legacyApp = launchAdapter();
+            legacyAdapter = legacyApp;
+            const legacyUpdates: Array<{sessionId: string; update: {sessionUpdate: string; state?: unknown}}> = [];
+            // Observe Air's private child notifications on the wire before the stock SDK validates v1 updates.
+            const legacyUpdate = z.object({sessionId: z.string(), update: z.object({sessionUpdate: z.string(), state: z.unknown().optional()})});
+            const legacyStream = acpV1.ndJsonStream(Writable.toWeb(legacyApp.stdin), Readable.toWeb(legacyApp.stdout) as ReadableStream<Uint8Array>);
+            const readable = legacyStream.readable.pipeThrough(new TransformStream({
+                transform(message, controller) {
+                    if ("method" in message && message.method === "session/update") {
+                        const parsed = legacyUpdate.safeParse(message.params);
+                        const kind = parsed.success ? parsed.data.update.sessionUpdate : null;
+                        if (parsed.success && (kind === "subagent_spawned" || kind === "subagent_state_update")) {
+                            legacyUpdates.push(parsed.data);
+                            return;
+                        }
+                    }
+                    controller.enqueue(message);
+                },
+            }));
+            const legacy = acpV1.client().onNotification(acpV1.methods.client.session.update, () => {})
+                .connect({...legacyStream, readable});
+            legacyConnection = legacy;
+            await legacy.agent.request(acpV1.methods.agent.initialize, {
+                protocolVersion: acpV1.PROTOCOL_VERSION,
+                clientCapabilities: {_meta: withAirMeta(undefined, "capabilities", [AIR_NATIVE_SUBAGENT_SESSIONS_KEY])},
+            }, options());
+            await legacy.agent.request(acpV1.methods.agent.session.resume, {sessionId, cwd, mcpServers: []}, options());
+            for (let attempt = 0; attempt < 2; attempt++) {
+                await expect(settledWithin(steerSessionWithFallback(legacy.agent, {
+                    sessionId, prompt: [{type: "text", text: "IDLE_FOLLOW_UP"}],
+                }), WAIT_MS)).resolves.toEqual({outcome: "promptRequired", reason: "noRunningTurn"});
+            }
+
             const resumed = await peer.request<ThreadResumeResponse>("thread/resume", {threadId: sessionId, excludeTurns: true});
             expect(resumed.thread.id).toBe(sessionId);
+            let delegated = false;
+            mock.setResponseHandler(async request => {
+                const metadata = (request as {client_metadata?: Record<string, string>}).client_metadata?.["x-codex-turn-metadata"];
+                if (metadata && (JSON.parse(metadata) as {agent_name?: string}).agent_name === "/root/worker") {
+                    await heldLegacyChild.promise;
+                    return textResponse("LEGACY_CHILD_REPLY");
+                }
+                if (delegated) return textResponse("LEGACY_PARENT_REPLY");
+                delegated = true;
+                return functionCallResponse("delegate-legacy", "spawn_agent", {
+                    message: "Reply with LEGACY_CHILD_REPLY", task_name: "worker", fork_turns: "none",
+                }, "collaboration");
+            });
+            const legacyStart = peer.notifications.length;
+            const legacyPrompt = legacy.agent.request(acpV1.methods.agent.session.prompt, {
+                sessionId, prompt: [{type: "text", text: "DELEGATE_LEGACY"}],
+            }, options());
+            void legacyPrompt.catch(() => {});
+            await vi.waitFor(() => {
+                expect(legacyUpdates.some(({update}) => update.sessionUpdate === "subagent_spawned")).toBe(true);
+                expect(peer!.notifications.slice(legacyStart).some(event => event.method === "turn/completed" && event.params.threadId === sessionId)).toBe(true);
+            }, {timeout: WAIT_MS});
+            expect(await settledWithin(legacyPrompt, 40)).toBe("pending");
+            heldLegacyChild.resolve();
+            await expect(settledWithin(legacyPrompt, WAIT_MS)).resolves.toMatchObject({stopReason: "end_turn"});
+            expect(legacyUpdates.some(({update}) => update.sessionUpdate === "subagent_state_update" && update.state === "completed")).toBe(true);
+            await vi.waitFor(() => expect(idleCount()).toBeGreaterThanOrEqual(2), {timeout: WAIT_MS});
+            legacy.close();
+            legacyConnection = undefined;
+            await stopChild(legacyAdapter);
+            legacyAdapter = undefined;
+
             const startPeerTurn = (text: string) => peer!.request<TurnStartResponse>("turn/start", {
                 threadId: sessionId, input: [{type: "text", text}],
             });
-            await startPeerTurn("PEER_PROMPT");
+            mock.setResponseHandler(() => textResponse("PEER_REPLY"));
+            const idleBeforePeer = idleCount();
+            const peerTurn = await startPeerTurn("PEER_PROMPT");
             await vi.waitFor(() => {
-                expect(idleCount()).toBe(2);
+                expect(idleCount()).toBeGreaterThan(idleBeforePeer);
+                expect(peer!.notifications.some(event => event.method === "turn/completed"
+                    && event.params.threadId === sessionId && event.params.turn.id === peerTurn.turn.id)).toBe(true);
                 expect(updates.filter(({sessionId: id, update}) => id === sessionId
                     && acp.SessionUpdate.isUserMessageChunk(update) && acp.ContentBlock.isText(update.content)
                     && update.content.text === "PEER_PROMPT")).toHaveLength(1);
@@ -162,8 +245,9 @@ describeIntegration("integration: shared Unix App Server", () => {
                 await held;
                 return textResponse("AFTER_DETACH");
             });
+            const promptCount = mock.promptRequests.length;
             const heldTurn = await startPeerTurn("DETACH_PROMPT");
-            await vi.waitFor(() => expect(mock.promptRequests).toHaveLength(3), {timeout: WAIT_MS});
+            await vi.waitFor(() => expect(mock.promptRequests).toHaveLength(promptCount + 1), {timeout: WAIT_MS});
             await connection.agent.request(acpMethods.session.close, {sessionId}, options());
             releaseHeldTurn();
             await vi.waitFor(() => {
@@ -176,6 +260,7 @@ describeIntegration("integration: shared Unix App Server", () => {
             for (const text of ["IDE_PROMPT", "IDE_REPLY", "PEER_PROMPT", "PEER_REPLY", "DETACH_PROMPT", "AFTER_DETACH"]) {
                 expect(history).toContain(text);
             }
+            expect(history).not.toContain("IDLE_FOLLOW_UP");
             await connection.agent.request(acpMethods.session.resume, {sessionId, cwd}, options());
             expect(mock.unexpectedRequests).toBe(0);
         } catch (error) {
@@ -183,9 +268,11 @@ describeIntegration("integration: shared Unix App Server", () => {
             throw error;
         } finally {
             releaseHeldTurn();
+            heldLegacyChild.resolve();
             acpConnection?.close();
+            legacyConnection?.close();
             peer?.ws.terminate();
-            try { await Promise.all([stopChild(adapter), stopChild(server), stopMock?.()]); }
+            try { await Promise.all([stopChild(adapter), stopChild(legacyAdapter), stopChild(server), stopMock?.()]); }
             finally { await rm(root, {recursive: true, force: true}); }
         }
     });

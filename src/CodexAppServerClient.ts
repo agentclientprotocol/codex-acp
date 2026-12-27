@@ -2,11 +2,13 @@ import {ErrorCodes, type MessageConnection, RequestType, ResponseError} from "vs
 import {AppServerConnectionLostError, ConnectionLoss} from "./app-server-recovery/ConnectionLoss";
 import {explainCodexError} from "./CodexErrorExplanations";
 import {isThreadNotMaterializedError} from "./CodexThreadErrors";
+import {logger} from "./Logger";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
 import {settledWithin} from "./StdUtils";
 import {McpOauthCompletions} from "./mcp/McpOauthCompletions";
 import {McpStartupTracker} from "./mcp/McpStartupTracker";
 import type {SharedSessionAccess} from "./SharedSessionScope";
+import {PendingNotificationBuffer} from "./subagents/PendingNotificationBuffer";
 import type {
     ClientRequest,
     InitializeParams,
@@ -86,6 +88,7 @@ import type {
     ThreadItemEntry,
     ThreadItemsListParams,
     ThreadItemsListResponse,
+    Thread,
     Turn,
     ThreadResumeParams,
     ThreadResumeResponse,
@@ -236,6 +239,7 @@ export class CodexAppServerClient {
     readonly connectionLoss: ConnectionLoss;
     /** The `$CODEX_HOME` of the app-server, for the error explanations. */
     private codexHome: string | null = null;
+    private readonly sharedChildAdmissions = new Map<string, PendingNotificationBuffer>();
 
     constructor(connection: MessageConnection, readonly sharedSessions?: SharedSessionAccess) {
         this.connection = connection;
@@ -246,54 +250,15 @@ export class CodexAppServerClient {
         this.connection.onDispose?.(() => this.disposeMcpWaits());
         this.connection.onUnhandledNotification((data) => {
             const notification = data as ServerNotification;
-            if (this.sharedSessions && !this.acceptSharedNotification(this.sharedSessions, notification)) return;
-            const serverNotification = this.dropLeakedReviewError(notification);
-            if (isMcpServerStatusUpdatedNotification(serverNotification)) {
-                this.mcpStartup.record(serverNotification.params);
-            }
-            if (serverNotification.method === "mcpServer/oauthLogin/completed") {
-                this.mcpOauthCompletions.complete(serverNotification.params);
-            }
-            if (isTurnCompletedNotification(serverNotification)) {
-                if (serverNotification.params.turn.status !== "inProgress"
-                    && this.runningTurnIds.get(serverNotification.params.threadId) === serverNotification.params.turn.id) {
-                    this.runningTurnIds.delete(serverNotification.params.threadId);
+            if (this.sharedSessions) {
+                const threadId = extractThreadId(notification);
+                const pending = threadId === null ? undefined : this.sharedChildAdmissions.get(threadId);
+                if (pending) {
+                    pending.push(notification);
+                    return;
                 }
-                this.recordTurnCompleted(serverNotification.params);
             }
-            if (serverNotification.method === "turn/started") {
-                this.runningTurnIds.set(serverNotification.params.threadId, serverNotification.params.turn.id);
-            }
-            if (isCompactionCompletedNotification(serverNotification)) {
-                this.recordCompactionCompleted(serverNotification);
-            }
-            if (isThreadStatusChangedNotification(serverNotification)) {
-                this.recordThreadStatusChanged(serverNotification.params);
-            }
-            if (isThreadGoalUpdatedNotification(serverNotification)) {
-                this.recordThreadGoalUpdated(serverNotification.params);
-            }
-            if (isThreadGoalClearedNotification(serverNotification)) {
-                this.recordThreadGoalCleared(serverNotification.params);
-            }
-            if (serverNotification.method === "thread/settings/updated") {
-                this.threadSettings.set(serverNotification.params.threadId, serverNotification.params.threadSettings);
-            }
-            if (serverNotification.method === "thread/closed") {
-                this.unloadOnUnsubscribe.delete(serverNotification.params.threadId);
-            }
-            const routing = extractTurnRouting(serverNotification);
-            if (this.handleStaleTurnNotification(serverNotification, routing)) {
-                return;
-            }
-            this.recordTurnRouting(routing, serverNotification);
-            if (this.handleStaleTurnNotification(serverNotification, routing)) {
-                return;
-            }
-            this.notify(serverNotification);
-            for (const callback of this.codexEventHandlers) {
-                callback({ eventType: "notification", ...serverNotification });
-            }
+            this.receiveNotification(notification);
         });
 
         this.connection.onRequest(CommandExecutionApprovalRequest, async (params) => {
@@ -361,6 +326,7 @@ export class CodexAppServerClient {
     }
 
     clearThreadHandlers(threadId: string): void {
+        this.sharedChildAdmissions.delete(threadId);
         this.notificationHandlers.delete(threadId);
         this.approvalHandlers.delete(threadId);
         this.elicitationHandlers.delete(threadId);
@@ -777,15 +743,68 @@ export class CodexAppServerClient {
     async admitSharedReplayChild(parentThreadId: string, threadId: string): Promise<void> {
         const scope = this.sharedSessions;
         if (!scope) return;
+        const thread = await this.readSharedChild(scope, parentThreadId, threadId);
+        scope.observeChild(thread);
+        await scope.require(threadId);
+    }
+
+    observeSharedLiveChild(parentThreadId: string, threadId: string): void {
+        const scope = this.sharedSessions;
+        if (!scope || !scope.knows(parentThreadId) || scope.knows(threadId) || this.sharedChildAdmissions.has(threadId)) return;
+        // A native child can send turn/completed without a preceding thread/started notification.
+        // Hold its updates until the daemon confirms the parent relationship.
+        const pending = new PendingNotificationBuffer(threadId);
+        this.sharedChildAdmissions.set(threadId, pending);
+        void this.admitSharedLiveChild(scope, parentThreadId, threadId, pending)
+            .catch(error => logger.error("Failed to verify a live shared subagent", error))
+            .finally(() => {
+                if (this.sharedChildAdmissions.get(threadId) === pending) this.sharedChildAdmissions.delete(threadId);
+            });
+    }
+
+    private async readSharedChild(
+        scope: SharedSessionAccess, parentThreadId: string, threadId: string, deadline?: number,
+    ): Promise<Thread> {
         await scope.require(parentThreadId);
-        // A replay can mention a child after restart. Verify the daemon's parent link before opening
-        // history, and never publish the metadata of a thread that fails that check.
-        const {thread} = await this.connection.sendRequest<ThreadReadResponse>("thread/read", {threadId, includeTurns: false});
+        // Verify the daemon's parent link before opening history or releasing child events.
+        const read = () => this.connection.sendRequest<ThreadReadResponse>("thread/read", {threadId, includeTurns: false});
+        const {thread} = deadline === undefined ? await read() : await withHistoryTimeout(read, "thread/read", threadId, {deadline});
         if (thread.id !== threadId || thread.parentThreadId !== parentThreadId) {
             throw new ResponseError(ErrorCodes.InvalidRequest, "The shared daemon did not confirm the child thread.");
         }
+        return thread;
+    }
+
+    private async admitSharedLiveChild(
+        scope: SharedSessionAccess, parentThreadId: string, threadId: string, pending: PendingNotificationBuffer,
+    ): Promise<void> {
+        const deadline = Date.now() + 5_000;
+        const thread = await this.readSharedChild(scope, parentThreadId, threadId, deadline);
+        if (this.sharedChildAdmissions.get(threadId) !== pending) return;
         scope.observeChild(thread);
         await scope.require(threadId);
+        let recordedTurn: Turn | undefined;
+        if (thread.status.type === "idle" || thread.status.type === "notLoaded" || thread.status.type === "systemError") {
+            // A fast child can finish before the parent announces it. Read only the saved terminal state.
+            try {
+                const {data} = await withHistoryTimeout(() => this.threadTurnsList({
+                    threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded",
+                }), "thread/turns/list", threadId, {deadline});
+                recordedTurn = data[0];
+            } catch (error) {
+                logger.error("Failed to read the outcome of a live shared subagent", error);
+            }
+        }
+        if (this.sharedChildAdmissions.get(threadId) !== pending) return;
+        this.sharedChildAdmissions.delete(threadId);
+        const notifications = pending.take();
+        const latestTurnEvent = notifications.filter(event => event.method === "turn/started" || event.method === "turn/completed").at(-1);
+        const status = recordedTurn?.status;
+        if (recordedTurn && (status === "completed" || status === "failed" || status === "interrupted") && (!latestTurnEvent
+            || latestTurnEvent.method === "turn/started" && latestTurnEvent.params.turn.id === recordedTurn.id)) {
+            notifications.push({method: "turn/completed", params: {threadId, turn: recordedTurn}});
+        }
+        for (const notification of notifications) this.receiveNotification(notification);
     }
 
     /** Drops the turn `beforeTurnId` and every later one. Reloads the thread, which interrupts its running turn. */
@@ -1503,6 +1522,57 @@ export class CodexAppServerClient {
             callback({ eventType: "response", ...result});
         }
         return result;
+    }
+
+    private receiveNotification(notification: ServerNotification): void {
+        if (this.sharedSessions && !this.acceptSharedNotification(this.sharedSessions, notification)) return;
+        const serverNotification = this.dropLeakedReviewError(notification);
+        if (isMcpServerStatusUpdatedNotification(serverNotification)) {
+            this.mcpStartup.record(serverNotification.params);
+        }
+        if (serverNotification.method === "mcpServer/oauthLogin/completed") {
+            this.mcpOauthCompletions.complete(serverNotification.params);
+        }
+        if (isTurnCompletedNotification(serverNotification)) {
+            if (serverNotification.params.turn.status !== "inProgress"
+                && this.runningTurnIds.get(serverNotification.params.threadId) === serverNotification.params.turn.id) {
+                this.runningTurnIds.delete(serverNotification.params.threadId);
+            }
+            this.recordTurnCompleted(serverNotification.params);
+        }
+        if (serverNotification.method === "turn/started") {
+            this.runningTurnIds.set(serverNotification.params.threadId, serverNotification.params.turn.id);
+        }
+        if (isCompactionCompletedNotification(serverNotification)) {
+            this.recordCompactionCompleted(serverNotification);
+        }
+        if (isThreadStatusChangedNotification(serverNotification)) {
+            this.recordThreadStatusChanged(serverNotification.params);
+        }
+        if (isThreadGoalUpdatedNotification(serverNotification)) {
+            this.recordThreadGoalUpdated(serverNotification.params);
+        }
+        if (isThreadGoalClearedNotification(serverNotification)) {
+            this.recordThreadGoalCleared(serverNotification.params);
+        }
+        if (serverNotification.method === "thread/settings/updated") {
+            this.threadSettings.set(serverNotification.params.threadId, serverNotification.params.threadSettings);
+        }
+        if (serverNotification.method === "thread/closed") {
+            this.unloadOnUnsubscribe.delete(serverNotification.params.threadId);
+        }
+        const routing = extractTurnRouting(serverNotification);
+        if (this.handleStaleTurnNotification(serverNotification, routing)) {
+            return;
+        }
+        this.recordTurnRouting(routing, serverNotification);
+        if (this.handleStaleTurnNotification(serverNotification, routing)) {
+            return;
+        }
+        this.notify(serverNotification);
+        for (const callback of this.codexEventHandlers) {
+            callback({ eventType: "notification", ...serverNotification });
+        }
     }
 
     private acceptSharedNotification(scope: SharedSessionAccess, notification: ServerNotification): boolean {
