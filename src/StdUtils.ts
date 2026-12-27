@@ -124,36 +124,50 @@ export function createLineWriter(writable: Writable): (line: string | Uint8Array
  *
  * JSON allows U+2028 and U+2029 unescaped in a string, and Codex writes them so. `readline` also ends a line at
  * these characters, so it split a message and lost it. The splitter decodes UTF-8 across chunks and searches only
- * the new text for a line break, so a long line costs linear time.
+ * the new input for a line break, so a long line costs linear time.
  */
 export class LineSplitter {
     private readonly decoder = new StringDecoder("utf8");
     /** The parts of the line whose end has not arrived yet. */
     private parts: string[] = [];
+    private lineBytes = 0;
 
-    constructor(private readonly onLine: (line: string) => void) {}
+    constructor(
+        private readonly onLine: (line: string) => void,
+        private readonly maxLineBytes?: number,
+    ) {}
 
     push(chunk: Buffer): void {
-        const text = this.decoder.write(chunk);
         let start = 0;
-        for (let end = text.indexOf("\n"); end >= 0; end = text.indexOf("\n", start)) {
-            this.parts.push(text.slice(start, end));
-            const line = this.parts.join("");
-            this.parts = [];
+        for (let end = chunk.indexOf(0x0a); end >= 0; end = chunk.indexOf(0x0a, start)) {
+            this.append(chunk.subarray(start, end));
             start = end + 1;
-            this.onLine(line);
+            this.emitLine();
         }
-        if (start < text.length) this.parts.push(text.slice(start));
+        if (start < chunk.length) this.append(chunk.subarray(start));
     }
 
     end(): void {
-        const rest = this.decoder.end();
-        if (rest.length > 0) this.parts.push(rest);
-        if (this.parts.length > 0) {
-            const line = this.parts.join("");
-            this.parts = [];
-            this.onLine(line);
+        if (this.lineBytes > 0) this.emitLine();
+    }
+
+    private append(bytes: Buffer): void {
+        // Bound unfinished lines before decoding or storing them, including bytes buffered by the UTF-8 decoder.
+        this.lineBytes += bytes.length;
+        if (this.maxLineBytes !== undefined && this.lineBytes > this.maxLineBytes) {
+            throw new Error("JSON-RPC line exceeds its byte limit.");
         }
+        const text = this.decoder.write(bytes);
+        if (text) this.parts.push(text);
+    }
+
+    private emitLine(): void {
+        const rest = this.decoder.end();
+        if (rest) this.parts.push(rest);
+        const line = this.parts.join("");
+        this.parts = [];
+        this.lineBytes = 0;
+        this.onLine(line);
     }
 }
 

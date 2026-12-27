@@ -278,7 +278,7 @@ export class CodexAcpClient {
         });
         this.configPath = response?.codexHome ?? null;
         // A CODEX_PATH binary may support HTTP but not stateless MCP. Don't offer a bridge it can't use.
-        if (this.mcpOverAcpToHttp) {
+        if (!this.codexClient.sharedSocket && this.mcpOverAcpToHttp) {
             try {
                 if (await this.codexClient.hasExperimentalFeature(STATELESS_MCP_FEATURE)) {
                     this.verifiedMcpBridge = this.mcpOverAcpToHttp;
@@ -788,28 +788,32 @@ export class CodexAcpClient {
         options?: SessionRestoreOptions,
     ) {
         const instructions = await this.resolveSessionInstructions(request, options?.instructions);
-        const reload = options?.reload;
+        const shared = this.codexClient.sharedSocket;
+        const reload = shared ? undefined : options?.reload;
         // Reloading requires the thread's status. Otherwise a cold resume only needs a provider hint.
         let metadata = null;
         if (reload) metadata = this.readSessionThread(request.sessionId);
-        else if (!options?.live) metadata = this.readSessionThread(request.sessionId).catch(() => null);
+        else if (!shared && !options?.live) metadata = this.readSessionThread(request.sessionId).catch(() => null);
         const [sessionConfig, modelProvider, thread] = await Promise.all([
             this.createSessionConfig(request, options?.resolvedCwd),
-            this.getResumeModelProvider(),
+            shared ? null : this.getResumeModelProvider(),
             metadata,
         ]);
         const {config, runtimeWorkspaceRoots, defaultPermissionProfileId, ...sessionMetadata} = sessionConfig;
         // Either form of provider override tells Codex to reset the model and effort.
-        const restoreModel = this.canRestoreModel(thread, modelProvider);
+        const restoreModel = modelProvider !== null && this.canRestoreModel(thread, modelProvider);
         if (restoreModel) delete config["model_provider"];
         const params: ExperimentalThreadResumeParams = {
             excludeTurns: true,
-            config,
-            cwd: request.cwd,
-            runtimeWorkspaceRoots,
-            ...(!restoreModel && {modelProvider}),
+            // Resume using the host's persisted cwd, workspace roots and permission policy.
+            ...(!shared && {
+                config,
+                cwd: request.cwd,
+                runtimeWorkspaceRoots,
+                ...(!restoreModel && {modelProvider}),
+            }),
             threadId: request.sessionId,
-            ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
+            ...(!shared && instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
         };
         const response = reload && thread && thread.status.type !== "notLoaded"
             ? await this.reloadThread(params, reload, thread, options?.onSubscriptionLost)
@@ -1027,7 +1031,7 @@ export class CodexAcpClient {
         request: acp.SessionOptionsRequest,
         live?: LiveSessionOptions,
     ): Promise<SessionOptionMetadata> {
-        const additionalDirectories = readAdditionalDirectories(request);
+        const additionalDirectories = this.codexClient.sharedSocket ? [] : readAdditionalDirectories(request);
         const thread = request.sessionId == null ? null : await this.readSessionThread(request.sessionId);
         if (thread?.path && isArchivedRolloutPath(thread.path, this.getHomePath())) {
             throw sessionArchivedRequestError(thread.id);
@@ -1083,6 +1087,7 @@ export class CodexAcpClient {
     }
 
     async newSession(request: WithAcpMcpServers<acp.NewSessionRequest>): Promise<SessionMetadata> {
+        const shared = this.codexClient.sharedSocket;
         const ephemeral = recordOrNull(request._meta?.["codex"])?.["ephemeral"] === true;
         const instructions = await this.resolveSessionInstructions(request, undefined, true);
         const developerInstructions = instructions?.developerInstructions;
@@ -1091,14 +1096,17 @@ export class CodexAcpClient {
         // Set the adapter's default reviewer once, without replacing the sandbox on each prompt.
         const autoReview = !defaultPermissionProfileId && AgentMode.Agent.isAllowedBy(metadata.modeRequirements ?? {});
         const response = await this.codexClient.threadStart({
-            config,
-            ...(autoReview && {approvalsReviewer: AgentMode.Agent.approvalsReviewer}),
-            ...((metadata.resolvedCwd || metadata.additionalDirectories.length > 0) && {runtimeWorkspaceRoots}),
-            modelProvider: this.getModelProvider(),
+            // In Shared mode the daemon resolves permissions and tools for the selected project.
+            ...(!shared && {
+                config,
+                ...(autoReview && {approvalsReviewer: AgentMode.Agent.approvalsReviewer}),
+                ...((metadata.resolvedCwd || metadata.additionalDirectories.length > 0) && {runtimeWorkspaceRoots}),
+                modelProvider: this.getModelProvider(),
+            }),
             cwd: request.cwd,
             ...(ephemeral && {ephemeral}),
-            ...(developerInstructions !== undefined && {developerInstructions}),
-            ...(skillRoots.length > 0 && {selectedCapabilityRoots: selectedCapabilityRoots(skillRoots)}),
+            ...(!shared && developerInstructions !== undefined && {developerInstructions}),
+            ...(!shared && skillRoots.length > 0 && {selectedCapabilityRoots: selectedCapabilityRoots(skillRoots)}),
         });
         if (ephemeral && response.thread.ephemeral !== true) {
             await this.codexClient.threadUnsubscribe({threadId: response.thread.id});
@@ -1131,6 +1139,7 @@ export class CodexAcpClient {
         previous?: SessionInstructions,
         creating = false,
     ): Promise<SessionInstructions | undefined> {
+        if (this.codexClient.sharedSocket) return undefined;
         const text = clientSystemPromptText(request.systemPrompt);
         if (text === undefined) {
             if (!creating) return previous;
@@ -1319,7 +1328,7 @@ export class CodexAcpClient {
         const threadId = session.sessionId;
         // Codex starts goal turns itself, without the turn/start that carries the mode and cwd.
         let mode = AgentMode.selected(session);
-        while (mode || session.resolvedCwd) {
+        while (!this.codexClient.sharedSocket && (mode || session.resolvedCwd)) {
             const start = Symbol("goalStart");
             session.pendingGoalStart = start;
             try {
@@ -1367,6 +1376,10 @@ export class CodexAcpClient {
         request: WithAcpMcpServers<acp.NewSessionRequest>,
         previousCwd?: string,
     ): Promise<SessionConfig> {
+        if (this.codexClient.sharedSocket) {
+            // The daemon already has its own MCP configuration. Never normalize or bridge IDE servers here.
+            return {config: {}, runtimeWorkspaceRoots: [], skippedMcpServers: [], additionalDirectories: []};
+        }
         const {cwd: projectPath} = request;
         const mcpServers = request.mcpServers ?? [];
         const additionalDirectories = readAdditionalDirectories(request);
@@ -1676,6 +1689,7 @@ export class CodexAcpClient {
         shouldCancel?: () => boolean,
         clientUserMessageId?: string,
         stopSignal?: AbortSignal,
+        closeWaitSignal?: AbortSignal,
     ): Promise<TurnCompletedNotification | null> {
         const input = buildPromptItems(request.prompt);
         const effort = modelId.effort as ReasoningEffort | null; //TODO remove unsafe conversion
@@ -1687,17 +1701,20 @@ export class CodexAcpClient {
         return await this.runPromptTurn({
             threadId: request.sessionId,
             input: input,
-            // Codex loads named profiles from cwd. Only the execution environment needs the real path.
-            ...(resolvedCwd
-                ? {environments: [{environmentId: LOCAL_ENVIRONMENT_ID, cwd: resolvedCwd, runtimeWorkspaceRoots}]}
-                : {runtimeWorkspaceRoots}),
-            ...sessionPermissionSettings(agentMode, cwd, resolvedCwd),
+            // The shared host's runtime environments can carry write grants. Do not replace them.
+            ...(!this.codexClient.sharedSocket && {
+                // Codex loads named profiles from cwd. Only the execution environment needs the real path.
+                ...(resolvedCwd
+                    ? {environments: [{environmentId: LOCAL_ENVIRONMENT_ID, cwd: resolvedCwd, runtimeWorkspaceRoots}]}
+                    : {runtimeWorkspaceRoots}),
+                ...sessionPermissionSettings(agentMode, cwd, resolvedCwd),
+            }),
             summary: disableSummary ? "none" : "auto",
             effort: effort,
             model: modelId.model,
             serviceTier: serviceTier,
             ...(clientUserMessageId !== undefined ? {clientUserMessageId} : {}),
-        }, onTurnStarted, shouldCancel, stopSignal);
+        }, onTurnStarted, shouldCancel, stopSignal, closeWaitSignal);
     }
 
     private async runPromptTurn(
@@ -1705,11 +1722,12 @@ export class CodexAcpClient {
         onTurnStarted?: (turnId: string) => void,
         shouldCancel?: () => boolean,
         stopSignal?: AbortSignal,
+        closeWaitSignal?: AbortSignal,
     ): Promise<TurnCompletedNotification | null> {
         while (!shouldCancel?.() && !stopSignal?.aborted) {
             const runningTurnId = this.codexClient.runningTurnId(params.threadId);
             try {
-                return await this.codexClient.runTurn(params, onTurnStarted);
+                return await this.codexClient.runTurn(params, onTurnStarted, closeWaitSignal);
             } catch (error) {
                 if (!isNonSteerableTurnError(error) || runningTurnId === undefined) throw error;
                 try {
@@ -1724,6 +1742,9 @@ export class CodexAcpClient {
     }
 
     async setPermissionMode({sessionId, cwd, resolvedCwd}: SessionState, mode: AgentMode): Promise<void> {
+        if (this.codexClient.sharedSocket) {
+            throw RequestError.invalidParams(undefined, "Change permissions on the shared Codex host.");
+        }
         await this.codexClient.threadSettingsUpdate({threadId: sessionId, ...sessionPermissionSettings(mode, cwd, resolvedCwd)});
     }
 

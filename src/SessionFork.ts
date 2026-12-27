@@ -31,26 +31,27 @@ export async function forkSession(
     instructions?: SessionInstructions,
     sourceMode?: AgentMode,
 ): Promise<SessionMetadata> {
+    const shared = dependencies.codexClient.sharedSocket;
+    const mode = shared ? undefined : sourceMode;
     const lastTurnId = await resolveForkTurnId(request, dependencies);
     const {config, runtimeWorkspaceRoots, defaultPermissionProfileId: _defaultPermissionProfileId, ...metadata} =
         await dependencies.createSessionConfig();
     const response = await dependencies.codexClient.threadFork({
         excludeTurns: true,
-        config,
-        cwd: request.cwd,
-        runtimeWorkspaceRoots,
-        ...(sourceMode?.codexProfileId && {
+        // A shared fork inherits its workspace and permissions through the daemon's fork operation.
+        ...(!shared && {config, cwd: request.cwd, runtimeWorkspaceRoots}),
+        ...(mode?.codexProfileId && {
             // The :workspace profile ignores the workspace's sandbox_workspace_write settings. See docs/permissions.md.
-            ...(sourceMode.sandboxMode === "workspace-write" && metadata.workspaceWritePolicy
-                ? {sandbox: sourceMode.sandboxMode}
-                : {permissions: sourceMode.codexProfileId}),
-            approvalPolicy: sourceMode.approvalPolicy,
-            approvalsReviewer: sourceMode.approvalsReviewer,
+            ...(mode.sandboxMode === "workspace-write" && metadata.workspaceWritePolicy
+                ? {sandbox: mode.sandboxMode}
+                : {permissions: mode.codexProfileId}),
+            approvalPolicy: mode.approvalPolicy,
+            approvalsReviewer: mode.approvalsReviewer,
         }),
         ...(lastTurnId !== undefined && {lastTurnId}),
-        modelProvider: await dependencies.getResumeModelProvider(),
+        ...(!shared && {modelProvider: await dependencies.getResumeModelProvider()}),
         threadId: request.sessionId,
-        ...(instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
+        ...(!shared && instructions?.text !== undefined ? {developerInstructions: instructions.developerInstructions} : {}),
     });
     dependencies.forkCreated(response.thread.id);
     // `thread/fork` subscribes this connection to the new thread, and only to it: the source thread keeps the
@@ -60,11 +61,11 @@ export async function forkSession(
     let models: Model[];
     try {
         const resolved = response.activePermissionProfile?.id;
-        if (sourceMode === AgentMode.ExternalSandbox) {
+        if (mode === AgentMode.ExternalSandbox) {
             // thread/fork accepts a profile or sandbox mode. External isolation is only available as a policy.
-            await dependencies.codexClient.threadSettingsUpdate({threadId: response.thread.id, ...sourceMode.permissionSettings});
-        } else if (sourceMode && (resolved ? resolved !== sourceMode.codexProfileId
-            : sourceMode === AgentMode.ReadOnly && response.sandbox?.type !== "readOnly")) {
+            await dependencies.codexClient.threadSettingsUpdate({threadId: response.thread.id, ...mode.permissionSettings});
+        } else if (mode && (resolved ? resolved !== mode.codexProfileId
+            : mode === AgentMode.ReadOnly && response.sandbox?.type !== "readOnly")) {
             // Codex can replace a disallowed profile with the destination workspace's default.
             throw RequestError.invalidRequest(undefined, "Codex could not keep the source session's permissions on the fork.");
         }

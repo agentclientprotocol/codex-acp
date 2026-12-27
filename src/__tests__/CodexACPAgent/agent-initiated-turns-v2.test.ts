@@ -65,7 +65,126 @@ describe('agent-initiated Codex turns over ACP v2', () => {
         closeClient?.();
         closeClient = null;
         vi.clearAllMocks();
+        vi.unstubAllEnvs();
         expectConformingV2SessionUpdates();
+    });
+
+    it.each([1, 2] as const)('shows shared user input once over ACP v%i', async protocol => {
+        vi.stubEnv("CODEX_ACP_SHARED_SOCKET", "/tmp/shared-codex-test.sock");
+        const client = await connectSession(protocol);
+        closeClient = () => client.connection.close();
+        const start = client.scopedUpdates.length;
+        const message = {...userMessageItem("external-client-message", "Sent from phone"), id: "external-user-item"};
+
+        client.emit(turnStarted("external-turn"));
+        client.emit(itemStarted(message, "external-turn"));
+        client.emit(itemCompleted(message, "external-turn"));
+        client.emit(itemCompleted(message, "external-turn"));
+        client.emit(agentMessageDelta("Seen in the IDE", "external-turn"));
+        client.emit(turnCompleted("external-turn"));
+        await client.waitForNotifications();
+        await settle();
+
+        const updates = client.scopedUpdates.slice(start).map(({update}) => update);
+        expect(updates.filter(update => update.sessionUpdate === "user_message_chunk")).toEqual([
+            expect.objectContaining({content: {type: "text", text: "Sent from phone"}}),
+        ]);
+        expect(updates.filter(update => update.sessionUpdate === "agent_message_chunk")).toHaveLength(1);
+    });
+
+    it('keeps authentication and provider changes in the shared host', async () => {
+        vi.stubEnv("CODEX_ACP_SHARED_SOCKET", "/tmp/shared-codex-test.sock");
+        const client = await connectSession();
+        closeClient = () => client.connection.close();
+
+        expect(client.initialize.authMethods).toEqual([]);
+        await expect(client.request("auth/logout", {})).rejects.toMatchObject({code: -32600});
+        await expect(client.request("providers/disable", {providerId: "openai"})).rejects.toMatchObject({code: -32600});
+        expect(client.backend.mock.calls.map(([method]: [string]) => method)).not.toContain("account/logout");
+    });
+
+    it('detaches a shared session without interrupting the phone turn or stopping background terminals', async () => {
+        vi.stubEnv("CODEX_ACP_SHARED_SOCKET", "/tmp/shared-codex-test.sock");
+        const client = await connectSession();
+        closeClient = () => client.connection.close();
+        await runPromptToCompletion(client);
+        const unsubscribe = vi.spyOn(client.appServer, "threadUnsubscribe");
+        const listTerminals = vi.fn(async () => ({data: [], nextCursor: null}));
+        client.setCodexResponse("thread/backgroundTerminals/list", listTerminals);
+
+        client.emit(turnStarted("external-turn"));
+        client.emit(itemCompleted(userMessageItem("external-client-message", "Sent from phone"), "external-turn"));
+        await client.waitForNotifications();
+        await settle();
+        expect(userMessageChunks(client.transcript)).toContainEqual(
+            expect.objectContaining({content: {type: "text", text: "Sent from phone"}}),
+        );
+
+        await expect(client.request("session/close", {sessionId})).resolves.toEqual({});
+        expect(unsubscribe).toHaveBeenCalledWith({threadId: sessionId});
+        expect(client.turnInterruptCalls()).toEqual([]);
+        expect(listTerminals).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])('releases the local turn waiter when closing a shared IDE prompt (insertion races close=%s)', async insertionRacesClose => {
+        vi.stubEnv("CODEX_ACP_SHARED_SOCKET", "/tmp/shared-codex-test.sock");
+        const client = await connectSession();
+        closeClient = () => client.connection.close();
+        const runTurn = vi.spyOn(client.appServer, "runTurn");
+        const unsubscribe = vi.spyOn(client.appServer, "threadUnsubscribe");
+
+        const promptResponse = client.sendPrompt([{type: "text", text: "Run the requested command"}]);
+        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
+        const clientUserMessageId = client.turnStartParams[0]!["clientUserMessageId"] as string;
+        const inserted = expect(promptResponse).resolves.toMatchObject({messageId: clientUserMessageId});
+        client.emit(turnStarted());
+        const record = () => client.emit(itemCompleted(userMessageItem(clientUserMessageId)));
+        if (!insertionRacesClose) {
+            record();
+            await inserted;
+        }
+        const waiter = runTurn.mock.results[0]!.value;
+
+        const closed = client.request("session/close", {sessionId});
+        if (insertionRacesClose) {
+            await settle();
+            expect(unsubscribe).not.toHaveBeenCalled();
+            record();
+            await inserted;
+        }
+        await expect(closed).resolves.toEqual({});
+        await expect(waiter).rejects.toMatchObject({code: -32800});
+        expect(client.turnInterruptCalls()).toEqual([]);
+        expect(client.appServer.runningTurnId(sessionId)).toBe(turnId);
+    });
+
+    it('keeps the active shared prompt observer when the same session resumes', async () => {
+        vi.stubEnv("CODEX_ACP_SHARED_SOCKET", "/tmp/shared-codex-test.sock");
+        const client = await connectSession();
+        closeClient = () => client.connection.close();
+        const response = client.sendPrompt([{type: "text", text: "Local prompt"}]);
+        await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
+        const messageId = client.turnStartParams[0]!["clientUserMessageId"] as string;
+        client.emit(turnStarted());
+        await client.waitForNotifications();
+        client.setCodexResponse("thread/resume", async () => ({
+            ...codexResponse("thread/resume") as object,
+            thread: {...createThread(), status: {type: "active", activeFlags: []}},
+        }));
+        await client.request("session/resume", {sessionId, cwd});
+
+        client.emit(itemCompleted(userMessageItem(messageId, "Local prompt")));
+        await expect(response).resolves.toMatchObject({messageId});
+        const peerMessage = {...userMessageItem("peer-message", "Peer steer"), id: "peer-user-item"};
+        client.emit(itemCompleted(peerMessage));
+        client.emit(itemCompleted(peerMessage));
+        await client.waitForNotifications();
+        await vi.waitFor(() => expect(userMessageChunks(client.transcript)).toEqual([
+            expect.objectContaining({messageId, content: {type: "text", text: "Local prompt"}}),
+            expect.objectContaining({content: {type: "text", text: "Peer steer"}}),
+        ]));
+        client.emit(turnCompleted());
+        await client.promptRunFinished();
     });
 
     it('sends running/idle and renders items for a Codex turn that starts right after session/new, before any prompt has run', async () => {
@@ -151,7 +270,8 @@ describe('agent-initiated Codex turns over ACP v2', () => {
         expect(userMessageChunks(transcript)).toEqual([]);
     });
 
-    it('interrupts unowned work and holds the next prompt until its cancelled idle', async () => {
+    it.each([false, true])('interrupts unowned work and holds the next prompt until its cancelled idle (shared=%s)', async shared => {
+        if (shared) vi.stubEnv("CODEX_ACP_SHARED_SOCKET", "/tmp/shared-codex-test.sock");
         const client = await connectSession();
         closeClient = () => client.connection.close();
         await runPromptToCompletion(client);

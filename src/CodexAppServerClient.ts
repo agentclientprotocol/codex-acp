@@ -1,4 +1,4 @@
-import {type MessageConnection, RequestType} from "vscode-jsonrpc/node";
+import {ErrorCodes, type MessageConnection, RequestType, ResponseError} from "vscode-jsonrpc/node";
 import {AppServerConnectionLostError, ConnectionLoss} from "./app-server-recovery/ConnectionLoss";
 import {explainCodexError} from "./CodexErrorExplanations";
 import {isThreadNotMaterializedError} from "./CodexThreadErrors";
@@ -6,6 +6,7 @@ import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancell
 import {settledWithin} from "./StdUtils";
 import {McpOauthCompletions} from "./mcp/McpOauthCompletions";
 import {McpStartupTracker} from "./mcp/McpStartupTracker";
+import type {SharedSessionAccess} from "./SharedSessionScope";
 import type {
     ClientRequest,
     InitializeParams,
@@ -165,6 +166,15 @@ const ToolRequestUserInputRequest = new RequestType<
     void
 >('item/tool/requestUserInput');
 
+const SHARED_DAEMON_MUTATIONS = new Set<CodexRequest["method"]>([
+    "account/login/start",
+    "account/login/cancel",
+    "account/logout",
+    "config/batchWrite",
+    "config/mcpServer/reload",
+    "mcpServer/oauth/login",
+]);
+
 const GOAL_RUNTIME_EFFECTS_GRACE_MS = 1_000;
 const THREAD_UNLOAD_TIMEOUT_MS = 10_000;
 
@@ -205,6 +215,7 @@ type ItemHistoryReadOptions = HistoryReadOptions & {
  */
 export class CodexAppServerClient {
     readonly connection: MessageConnection;
+    readonly sharedSocket: boolean;
     private approvalHandlers = new Map<string, ApprovalHandler>();
     private elicitationHandlers = new Map<string, ElicitationHandler>();
     readonly mcpStartup = new McpStartupTracker();
@@ -226,14 +237,17 @@ export class CodexAppServerClient {
     /** The `$CODEX_HOME` of the app-server, for the error explanations. */
     private codexHome: string | null = null;
 
-    constructor(connection: MessageConnection) {
+    constructor(connection: MessageConnection, readonly sharedSessions?: SharedSessionAccess) {
         this.connection = connection;
+        this.sharedSocket = sharedSessions !== undefined;
         this.connectionLoss = new ConnectionLoss(connection);
         // The process exit disposes the connection and does not close it, so both events end the MCP waits.
         this.connection.onClose?.(() => this.disposeMcpWaits());
         this.connection.onDispose?.(() => this.disposeMcpWaits());
         this.connection.onUnhandledNotification((data) => {
-            const serverNotification = this.dropLeakedReviewError(data as ServerNotification);
+            const notification = data as ServerNotification;
+            if (this.sharedSessions && !this.acceptSharedNotification(this.sharedSessions, notification)) return;
+            const serverNotification = this.dropLeakedReviewError(notification);
             if (isMcpServerStatusUpdatedNotification(serverNotification)) {
                 this.mcpStartup.record(serverNotification.params);
             }
@@ -363,14 +377,18 @@ export class CodexAppServerClient {
         return await this.sendRequest({ method: "turn/start", params: params });
     }
 
-    async runTurn(params: ExperimentalTurnStartParams, onTurnStarted?: (turnId: string) => void): Promise<TurnCompletedNotification> {
+    async runTurn(
+        params: ExperimentalTurnStartParams, onTurnStarted?: (turnId: string) => void, closeWaitSignal?: AbortSignal,
+    ): Promise<TurnCompletedNotification> {
         const capturedCompletions: Array<TurnCompletedNotification> = [];
         const releaseCapture = this.captureTurnCompletions(params.threadId, (event) => {
             capturedCompletions.push(event);
         });
 
         try {
-            const turnStarted = await this.turnStart(params);
+            // A shared IDE can detach while a turn is starting or running. Stop waiting locally
+            // without cancelling the request on the wire or interrupting the shared turn.
+            const turnStarted = await withRequestCancellation(this.turnStart(params), closeWaitSignal);
             onTurnStarted?.(turnStarted.turn.id);
             const earlyCompletion = capturedCompletions.find(event => event.turn.id === turnStarted.turn.id);
             releaseCapture();
@@ -379,7 +397,7 @@ export class CodexAppServerClient {
             }
             // Wait for turn completion
             // If turnInterrupt() was called, Codex will send turn/completed event with status "interrupted"
-            return await this.awaitTurnCompleted(params.threadId, turnStarted.turn.id);
+            return await this.awaitTurnCompleted(params.threadId, turnStarted.turn.id, closeWaitSignal);
         } finally {
             releaseCapture();
         }
@@ -727,20 +745,47 @@ export class CodexAppServerClient {
     }
 
     async threadSettingsUpdate(params: ExperimentalThreadSettingsUpdateParams): Promise<void> {
+        if (this.sharedSessions) {
+            await this.sharedSessions.require(params.threadId);
+            if (Object.keys(params).some(key => key !== "threadId" && key !== "collaborationMode")) {
+                throw new ResponseError(ErrorCodes.InvalidRequest, "Change shared execution settings on the Codex host.");
+            }
+        }
         await this.connection.sendRequest("thread/settings/update", params);
     }
 
     async threadList(params: ThreadListParams): Promise<ThreadListResponse> {
+        if (this.sharedSessions) {
+            // Scope the daemon query before any metadata can reach Air or client event callbacks.
+            return this.sharedSessions.list(params, filtered => this.connection.sendRequest("thread/list", filtered));
+        }
         return await this.sendRequest({ method: "thread/list", params: params });
     }
 
     async threadLoadedList(params: ThreadLoadedListParams): Promise<ThreadLoadedListResponse> {
+        if (this.sharedSessions) {
+            throw new ResponseError(ErrorCodes.InvalidRequest, "List shared sessions through the session index.");
+        }
         return await this.sendRequest({ method: "thread/loaded/list", params: params });
     }
 
     async threadRead(params: ThreadReadParams, options?: HistoryReadOptions): Promise<ThreadReadResponse> {
         const read = () => this.sendRequest<ThreadReadResponse>({method: "thread/read", params});
         return options ? await withHistoryTimeout(read, "thread/read", params.threadId, options) : await read();
+    }
+
+    async admitSharedReplayChild(parentThreadId: string, threadId: string): Promise<void> {
+        const scope = this.sharedSessions;
+        if (!scope) return;
+        await scope.require(parentThreadId);
+        // A replay can mention a child after restart. Verify the daemon's parent link before opening
+        // history, and never publish the metadata of a thread that fails that check.
+        const {thread} = await this.connection.sendRequest<ThreadReadResponse>("thread/read", {threadId, includeTurns: false});
+        if (thread.id !== threadId || thread.parentThreadId !== parentThreadId) {
+            throw new ResponseError(ErrorCodes.InvalidRequest, "The shared daemon did not confirm the child thread.");
+        }
+        scope.observeChild(thread);
+        await scope.require(threadId);
     }
 
     /** Drops the turn `beforeTurnId` and every later one. Reloads the thread, which interrupts its running turn. */
@@ -1003,7 +1048,7 @@ export class CodexAppServerClient {
     }
 
     //TODO create type-safe helper
-    async awaitTurnCompleted(threadId: string, turnId: string): Promise<TurnCompletedNotification> {
+    async awaitTurnCompleted(threadId: string, turnId: string, closeWaitSignal?: AbortSignal): Promise<TurnCompletedNotification> {
         let resolver: ((event: TurnCompletedNotification) => void) | undefined;
         const completed = new Promise<TurnCompletedNotification>((resolve) => {
             resolver = resolve;
@@ -1017,7 +1062,7 @@ export class CodexAppServerClient {
             if (threadResolvers.size === 0) {
                 this.pendingTurnCompletionResolvers.delete(threadId);
             }
-        });
+        }, closeWaitSignal);
     }
 
     /** Waits for an observed turn without replacing its owner's completion listener. */
@@ -1412,6 +1457,21 @@ export class CodexAppServerClient {
     }
 
     private async sendRequest<R>(request: CodexRequest): Promise<R> {
+        if (this.sharedSocket && (SHARED_DAEMON_MUTATIONS.has(request.method)
+            || (request.method === "account/read" && request.params.refreshToken === true))) {
+            // The attached daemon owns its login, credentials and configuration across clients.
+            throw new ResponseError(ErrorCodes.InvalidRequest,
+                `${request.method} cannot change the shared Codex host. Manage it on the host instead.`);
+        }
+        if (this.sharedSessions) {
+            const params = request.params as {threadId?: string, path?: unknown, history?: unknown} | undefined;
+            if ((request.method === "thread/resume" || request.method === "thread/fork") &&
+                (params?.path || params?.history != null)) {
+                // Path or in-memory history can take precedence over the authorized thread ID.
+                throw new ResponseError(ErrorCodes.InvalidRequest, "Open shared sessions by thread ID only.");
+            }
+            if (typeof params?.threadId === "string") await this.sharedSessions.require(params.threadId);
+        }
         for (const callback of this.codexEventHandlers) {
             callback({ eventType: "request", ...request});
         }
@@ -1431,7 +1491,11 @@ export class CodexAppServerClient {
         } catch (err) {
             throw err instanceof Error ? explainCodexError(err, {codexHome: this.codexHome}) : err;
         }
-        if ((request.method === "thread/start" || request.method === "thread/resume" || request.method === "thread/fork")
+        if (this.sharedSessions && (request.method === "thread/start" || request.method === "thread/fork")) {
+            await this.sharedSessions.register(result.thread);
+        }
+        // A shared unsubscribe detaches this client even when a peer keeps the thread loaded.
+        if (!this.sharedSocket && (request.method === "thread/start" || request.method === "thread/resume" || request.method === "thread/fork")
             && request.params.config?.["thread_unload_delay_secs"] === 0) {
             this.unloadOnUnsubscribe.add(result.thread.id);
         }
@@ -1439,6 +1503,18 @@ export class CodexAppServerClient {
             callback({ eventType: "response", ...result});
         }
         return result;
+    }
+
+    private acceptSharedNotification(scope: SharedSessionAccess, notification: ServerNotification): boolean {
+        if (notification.method === "thread/started") {
+            const {thread} = notification.params;
+            scope.observeChild(thread);
+            return scope.knows(thread.id);
+        }
+        const threadId = extractThreadId(notification);
+        if (threadId !== null) return scope.knows(threadId);
+        // Account and model notifications still have no thread. Search partials can contain unrelated threads.
+        return notification.method !== "thread/search/partial";
     }
 
     private async sendThreadLoad<R>(threadId: string, request: CodexRequest): Promise<R> {

@@ -241,6 +241,8 @@ function connectAgent(
     const withSupportedMcpServers = <P extends Pick<acpV2.NewSessionRequest, "mcpServers">, R>(
         handle: acpV2.AgentRequestHandler<P, R>,
     ): acpV2.AgentRequestHandler<P, R> => ctx => {
+        // An older IDE may still include declarations that Shared mode discards before setup.
+        if (getAgent().sharedAppServer) return handle(ctx);
         acpV2.assertSupportedMcpServers(ctx.params.mcpServers, advertisedMcp);
         for (const server of ctx.params.mcpServers ?? []) {
             if (server.type === "stdio") normalizeMcpServer(server);

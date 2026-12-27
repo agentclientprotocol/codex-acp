@@ -46,6 +46,7 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         closeClient?.();
         closeClient = null;
         vi.clearAllMocks();
+        vi.unstubAllEnvs();
     });
 
     async function connect(onElicitation: Answer, {openSession = true, steer = async () => ({turnId})} = {}) {
@@ -148,6 +149,20 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         expect(steers[1]).toMatchObject({input: [{text: expect.stringContaining("question-after-resume")}]});
         client.emit(turnCompleted());
         await client.waitForNotifications();
+    });
+
+    it('does not open a second question form for a turn owned by another shared client', async () => {
+        vi.stubEnv("CODEX_ACP_SHARED_SOCKET", "/tmp/shared-codex-test.sock");
+        const answer = vi.fn(async () => ({action: "decline" as const}));
+        const {client, steers} = await connect(answer);
+
+        client.emit(turnStarted("external-turn"));
+        client.emit(itemCompleted(questionItem, "external-turn"));
+        await client.waitForNotifications();
+        await settle();
+
+        expect(answer).not.toHaveBeenCalled();
+        expect(steers).toEqual([]);
     });
 
     it.each([

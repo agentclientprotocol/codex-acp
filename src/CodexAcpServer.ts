@@ -412,6 +412,7 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
 interface SessionInteractions {
     approvals: ApprovalHandler;
     elicitations: ElicitationHandler;
+    isLocalPromptMessage(event: ServerNotification): boolean;
     /** Remembers the items that later requests refer to, and reports when Codex records the prompt. */
     observe(event: ServerNotification): Promise<void>;
 }
@@ -518,6 +519,7 @@ const DENY_ALL_INTERACTIONS: SessionInteractions = {
         handleElicitation: async () => ({action: "cancel", content: null, _meta: null}),
         handleUserInput: async () => ({answers: {}}),
     },
+    isLocalPromptMessage: () => false,
     observe: async () => {},
 };
 
@@ -554,6 +556,7 @@ interface ActivePrompt {
     inputKind: PromptKind;
     completion: Promise<void>;
     closeSignal: Promise<null>;
+    closeWaitSignal?: AbortSignal;
     cancelSignal: Promise<null>;
     signal: AbortSignal;
     /** Cancels client interactions while a Codex turn waits for its interrupt to complete. */
@@ -563,6 +566,8 @@ interface ActivePrompt {
     currentTurn: TurnInterruptParams | null;
     /** On v2, reports that Codex recorded the prompt's user message. Cleared once it did. */
     pendingInsertion: UserMessageInsertion | undefined;
+    /** A shared close can wait for the local prompt to be recorded without interrupting the daemon. */
+    sharedInsertion?: Promise<void>;
     requestCancel: () => void;
     requestClose: () => void;
     complete: () => void;
@@ -586,6 +591,7 @@ export interface CodexProcessState {
 
 export class CodexAcpServer {
     private codexAcpClient: CodexAcpClient;
+    get sharedAppServer(): boolean { return this.codexAcpClient.appServerClient.sharedSocket; }
     private peer: ReturnType<CodexAcpServer["createPeer"]>;
     private get clientDelivery() { return this.peer.delivery; }
     private get connection() { return this.peer.delivery.asClientConnection(); }
@@ -649,6 +655,7 @@ export class CodexAcpServer {
      * A steer that starts a new turn uses `prompt()` insertion tracking instead.
      */
     private readonly pendingSteerLandings: Map<string, SteerLanding>;
+    private readonly sharedUserMessages = new WeakMap<SessionState, {turnId: string; itemIds: Set<string>}>();
     /** Sessions with a v2 prompt that has not finished yet, including before its turn starts. */
     private readonly v2PromptsInFlight = new Set<string>();
     private readonly v2PromptKeys = new Map<string, AcpV2PromptKeys>();
@@ -1042,8 +1049,7 @@ export class CodexAcpServer {
             fork: {},
             ...(this.isSessionConfigEnabled() && {options: {}}),
             title: {},
-            additionalDirectories: {},
-            systemPrompt: {},
+            ...(!this.sharedAppServer && {additionalDirectories: {}, systemPrompt: {}}),
             _meta: {ephemeral: {}},
         };
     }
@@ -1068,7 +1074,7 @@ export class CodexAcpServer {
             },
             agentCapabilities: {
                 auth: {
-                    logout: {},
+                    ...(this.sharedAppServer ? {} : {logout: {}}),
                     status: {},
                 },
                 providers: {},
@@ -1080,8 +1086,8 @@ export class CodexAcpServer {
                 },
                 sessionCapabilities,
                 mcpCapabilities: {
-                    acp: this.codexAcpClient.supportsMcpOverAcp,
-                    http: true,
+                    acp: !this.sharedAppServer && this.codexAcpClient.supportsMcpOverAcp,
+                    http: !this.sharedAppServer,
                     sse: false
                 },
                 _meta: {
@@ -1090,7 +1096,7 @@ export class CodexAcpServer {
                     [AUTH_STATUS_META_KEY]: authStatusCapability(),
                 },
             },
-            authMethods: getCodexAuthMethods(params.clientCapabilities),
+            authMethods: this.sharedAppServer ? [] : getCodexAuthMethods(params.clientCapabilities),
             _meta: this.initializeExtensionsMeta(1),
         };
     }
@@ -1125,15 +1131,15 @@ export class CodexAcpServer {
                         embeddedContext: {},
                         image: {},
                     },
-                    mcp: {
+                    ...(!this.sharedAppServer && {mcp: {
                         stdio: {},
                         http: {},
                         ...(this.codexAcpClient.supportsMcpOverAcp && {acp: {}}),
-                    },
+                    }}),
                     ...this.sessionCapabilities(),
                 },
             },
-            authMethods: getCodexAuthMethodsV2(clientCapabilities),
+            authMethods: this.sharedAppServer ? [] : getCodexAuthMethodsV2(clientCapabilities),
             _meta: this.initializeExtensionsMeta(2),
         };
     }
@@ -1331,6 +1337,9 @@ export class CodexAcpServer {
         if (requirement === "unavailable") return "unavailable";
         logger.log("Auth requirement checked", {authRequired: requirement.required});
         if (requirement.required) {
+            if (this.sharedAppServer) {
+                throw RequestError.authRequired(undefined, "Sign in to the shared Codex host before using this agent");
+            }
             if (this.defaultAuthRequest) {
                 logger.log("Authenticating with default auth request...", {
                     authRequest: this.defaultAuthRequest
@@ -1359,7 +1368,7 @@ export class CodexAcpServer {
     }
 
     async handleError(e: Error){
-        if (requiresLogout(e)) {
+        if (!this.sharedAppServer && requiresLogout(e)) {
             await this.runWithProcessCheck(() => this.codexAcpClient.logout());
             await this.refreshAuthState(null);
             throw RequestError.internalError(`${(e.message)}\n\nYou have been logged out. Please try again.`);
@@ -1384,7 +1393,7 @@ export class CodexAcpServer {
         const session = this.sessionInGeneration(sessionId, generation);
         if (session) {
             // Codex already runs the thread with these servers, so the next resume reloads it even if it names none.
-            if (subscribed) session.mcpServers = mcpServers ?? [];
+            if (subscribed && !this.sharedAppServer) session.mcpServers = mcpServers ?? [];
             settleTrackerReady(session);
             return;
         }
@@ -1424,7 +1433,9 @@ export class CodexAcpServer {
         const pending = this.existingSessionOpens.get(sessionId) ?? {count: 0};
         // A server can change its tools even if the client repeats the same declaration.
         const refreshMcp = request.mcpServers?.length || previous?.mcpServers.length;
-        const reload = changesSystemPrompt(request, previous?.instructions) ? "systemPrompt" : refreshMcp ? "mcpServers" : null;
+        // Client tools and instructions cannot replace the shared host's session configuration.
+        const reload = this.sharedAppServer ? null
+            : changesSystemPrompt(request, previous?.instructions) ? "systemPrompt" : refreshMcp ? "mcpServers" : null;
         if (reload) {
             if (pending.count || this.hasTurnWork(sessionId) || previous?.subagents.hasOutstanding()) {
                 throw RequestError.invalidParams(undefined, `Cannot change ${reload} while session work is in progress. Retry when idle`);
@@ -1568,14 +1579,14 @@ export class CodexAcpServer {
         operation: "new" | "resume" | "fork" = "sessionId" in request ? "resume" : "new",
     ): Promise<[SessionId, LegacySessionModelState, SessionModeState]> {
         validateInitialConfigOptions(request.configOptions);
-        if (operation === "new") clientSystemPromptText(request.systemPrompt);
+        if (operation === "new" && !this.sharedAppServer) clientSystemPromptText(request.systemPrompt);
         const existingSessionRequest = request as WithAcpMcpServers<acp.ResumeSessionRequest> | WithAcpMcpServers<acp.ForkSessionRequest>;
         const pendingTitle = operation === "resume" ? this.pendingTitleGenerator(existingSessionRequest.sessionId) : null;
         const requestedSessionGeneration = operation === "resume"
             ? await this.beginSessionOpen(existingSessionRequest.sessionId, true)
             : null;
         const knownAccount = await this.checkAuthorization();
-        const requestedMcpServers = request.mcpServers ?? [];
+        const requestedMcpServers = this.sharedAppServer ? [] : request.mcpServers ?? [];
 
         let opened;
         let forkMode: AgentMode | undefined;
@@ -1904,8 +1915,9 @@ export class CodexAcpServer {
                 sessionState.sessionTitle = previous.sessionTitle;
                 sessionState.sessionTitleSource = previous.sessionTitleSource;
             }
-        } else if (!sessionState.ephemeral) {
-            // Codex cannot save a thread name for an ephemeral session. Use the first prompt as its preview.
+        } else if (!sessionState.ephemeral && !this.sharedAppServer) {
+            // Shared sessions use the first prompt as a preview without starting a separate thread.
+            // Codex cannot save a thread name for an ephemeral session.
             sessionState.titleGen = this.createTitleGenerator(sessionState);
         }
         this.sessions.set(sessionState.sessionId, sessionState);
@@ -1934,7 +1946,8 @@ export class CodexAcpServer {
      * the first time a prompt runs, and that subscription's own leftover-rendering path takes over
      * from then on. A resume or load of an active session installs this baseline again, even while
      * a prompt runs. It then uses the `interactions` of the latest prompt, so Codex can still ask
-     * the client. Before the first prompt, it denies every request.
+     * the client in standalone mode. Before the first prompt, it denies every request. The shared
+     * transport leaves approval and elicitation requests to the paired client.
      *
      * `ready` lets a resume/load caller register this *before* `thread/resume`/`thread/load` is
      * even sent, so a goal turn Codex auto-starts on the resumed thread within a few ms of the
@@ -1946,7 +1959,8 @@ export class CodexAcpServer {
      */
     private startCodexTurnTracker(sessionId: string, ready: Promise<SessionState | null>): void {
         let baselineEventHandler: CodexEventHandler | null = null;
-        const {approvals, elicitations, observe} = this.sessions.get(sessionId)?.interactions ?? DENY_ALL_INTERACTIONS;
+        const {approvals, elicitations, observe, isLocalPromptMessage} =
+            this.sessions.get(sessionId)?.interactions ?? DENY_ALL_INTERACTIONS;
         void this.codexAcpClient.subscribeToSessionEvents(
             sessionId,
             async (event) => {
@@ -1966,13 +1980,15 @@ export class CodexAcpServer {
                     );
                 }
                 await this.trackCodexForegroundWork(sessionState, event);
-                await this.trackSteerLanding(sessionState, event);
+                const ownSteer = await this.trackSteerLanding(sessionState, event);
                 this.handleSkillsChanged(sessionState, event);
                 await observe(event);
-                // Codex-started turns carry no `userMessage` item; `handleSessionScopedNotification`
-                // already drops that item type, so nothing is synthesized here.
+                if (this.sharedAppServer) {
+                    // A resume retains the local prompt observer, so its reply is not a peer prompt.
+                    await this.reportSharedUserMessage(sessionState, event, ownSteer || isLocalPromptMessage(event));
+                }
                 await baselineEventHandler.handleSessionScopedNotification(event);
-                this.handleAsyncQuestion(sessionState, event);
+                if (!this.sharedAppServer) this.handleAsyncQuestion(sessionState, event);
                 await this.trackCodexTurnCompletion(sessionState, event, baselineEventHandler);
             },
             this.routeChildApprovals(approvals),
@@ -2141,10 +2157,10 @@ export class CodexAcpServer {
      * (the baseline one and each prompt's own), so it works whether the steer lands inside a
      * v2-prompt-owned turn or an unowned one.
      */
-    private async trackSteerLanding(sessionState: SessionState, event: ServerNotification): Promise<void> {
+    private async trackSteerLanding(sessionState: SessionState, event: ServerNotification): Promise<boolean> {
         if (event.method === "turn/completed" && event.params.threadId === sessionState.sessionId) {
             this.finishSteerLandings(sessionState.sessionId, event.params.turn.status === "interrupted", event.params.turn.id);
-            return;
+            return false;
         }
         for (const [clientUserMessageId, entry] of this.pendingSteerLandings) {
             if (entry.sessionId === sessionState.sessionId
@@ -2157,8 +2173,31 @@ export class CodexAcpServer {
                     this.pendingSteerLandings.delete(clientUserMessageId);
                     await this.publishTitleForUserMessage(sessionState, entry.prompt);
                 }
-                return;
+                return true;
             }
+        }
+        return false;
+    }
+
+    private async reportSharedUserMessage(sessionState: SessionState, event: ServerNotification, handledLocally: boolean): Promise<void> {
+        // The regular event renderer skips user input already shown by the prompting client.
+        // A second client needs the completed item once, with the same message ID as replay.
+        if (event.method !== "item/completed" || event.params.item.type !== "userMessage") return;
+        const {sessionId, codexReportedRunningTurnId} = sessionState;
+        const {threadId, turnId, item} = event.params;
+        if (threadId !== sessionId || turnId !== codexReportedRunningTurnId || this.sessionIsClosing(sessionId)) return;
+        let reported = this.sharedUserMessages.get(sessionState);
+        if (reported?.turnId !== turnId) {
+            reported = {turnId, itemIds: new Set<string>()};
+            this.sharedUserMessages.set(sessionState, reported);
+        }
+        if (reported.itemIds.has(item.id)) return;
+        // Remember local items too: a repeated completion for a finished steer is still local.
+        reported.itemIds.add(item.id);
+        if (handledLocally) return;
+        const session = new ACPSessionConnection(this.connection, sessionId);
+        for (const update of this.replayedUserMessageUpdates(item, sessionState.clientCapabilities)) {
+            await session.update(update);
         }
     }
 
@@ -2746,7 +2785,7 @@ export class CodexAcpServer {
         if (params.cursorId != null && this.isRestrictedChild(params.sessionId)) {
             throw RequestError.invalidParams(undefined, "Subagent sessions have no cursors to fork at");
         }
-        clientSystemPromptText(params.systemPrompt);
+        if (!this.sharedAppServer) clientSystemPromptText(params.systemPrompt);
         this.assertSessionNotReloading(params.sessionId);
         return this.sessionIndex.forking(params.sessionId, () => this.createFork(params));
     }
@@ -2810,7 +2849,7 @@ export class CodexAcpServer {
 
     async closeSession(params: acp.CloseSessionRequest): Promise<acp.CloseSessionResponse> {
         const activePrompt = this.activePrompts.get(params.sessionId);
-        if (activePrompt?.pendingInsertion) {
+        if (!this.sharedAppServer && activePrompt?.pendingInsertion) {
             // Codex can still record the user message, but a close stops listening to the turn.
             // Cancel the prompt and let it end first, so that its response matches what Codex kept.
             await settledWithin(this.cancel(params).then(() => activePrompt.completion), CLOSE_INSERTION_TIMEOUT_MS);
@@ -2828,7 +2867,7 @@ export class CodexAcpServer {
         let closeGeneration: number | null = null;
         const sessionState = this.sessions.get(params.sessionId);
         const setupPending = this.clientDelivery.sessionSetupReady(params.sessionId) !== null;
-        const cancellingWork = !setupPending && this.hasTurnWork(params.sessionId);
+        const cancellingWork = !this.sharedAppServer && !setupPending && this.hasTurnWork(params.sessionId);
         const childSessions = [
             ...this.subagentAssociations.forRoot(params.sessionId).map(child => child.sessionId),
             ...this.codexAcpClient.subagentThreadIds(params.sessionId),
@@ -2843,7 +2882,8 @@ export class CodexAcpServer {
             // Same as `session/cancel`: drop every v2 prompt still queued for this session first.
             this.cancelQueuedV2Prompts(params.sessionId);
             if (sessionState) {
-                await this.interruptSessionTurn(sessionState, "Close");
+                if (this.sharedAppServer) delete sessionState.pendingGoalStart;
+                else await this.interruptSessionTurn(sessionState, "Close");
                 sessionState.promptSuggestions?.invalidate();
             } else {
                 logger.log("Close request received for unknown local session", {sessionId: params.sessionId});
@@ -2851,6 +2891,10 @@ export class CodexAcpServer {
 
             const activePrompt = this.activePrompts.get(params.sessionId);
             if (activePrompt) {
+                if (activePrompt.sharedInsertion) {
+                    // Resolve a concurrent prompt when its input lands, without cancelling shared work.
+                    await settledWithin(Promise.race([activePrompt.sharedInsertion, activePrompt.completion]), CLOSE_INSERTION_TIMEOUT_MS);
+                }
                 activePrompt.requestClose();
                 await activePrompt.completion;
             }
@@ -2861,7 +2905,14 @@ export class CodexAcpServer {
             if (disconnected) {
                 disconnected.discardSessionSubscription(params.sessionId);
             } else if (this.recovery === null || this.recovery.isReady() && (!sessionState || this.recovery.sessionIsLive(sessionState))) {
-                await this.runWithProcessCheck(() => this.codexAcpClient.closeSession(params.sessionId));
+                const client = this.codexAcpClient;
+                if (this.sharedAppServer) {
+                    // Closing one IDE view must leave work and terminals available to the other client.
+                    await this.runWithProcessCheck(() => client.appServerClient.threadUnsubscribe({threadId: params.sessionId}), client);
+                    client.discardSessionSubscription(params.sessionId);
+                } else {
+                    await this.runWithProcessCheck(() => this.codexAcpClient.closeSession(params.sessionId));
+                }
             } else {
                 // The thread is not loaded in a running app-server: nothing to close there, and no restart for it.
                 logger.log("Session closed without an app-server call: its app-server is gone", {sessionId: params.sessionId});
@@ -2871,7 +2922,8 @@ export class CodexAcpServer {
                 if (sessionState.subagents instanceof StandardSubagentEventRouter) await sessionState.subagents.finishOutstanding("disconnected");
                 await sessionState.asyncTasks.finishAll("stopped");
             }
-            await this.reportCodexTurnState(params.sessionId, {state: "idle", stopReason: "cancelled"});
+            if (this.sharedAppServer) this.finishSteerLandings(params.sessionId, true);
+            else await this.reportCodexTurnState(params.sessionId, {state: "idle", stopReason: "cancelled"});
             logger.log("Session closed", {sessionId: params.sessionId});
         } finally {
             // Discard an unfinished setup locally even if Codex failed to unsubscribe.
@@ -3062,6 +3114,7 @@ export class CodexAcpServer {
         requestId?: acp.JsonRpcId,
         signal?: AbortSignal,
     ): Promise<acp.AuthenticateResponse> {
+        this.requireStandaloneAccount();
         throwIfRequestCancelled(signal);
         const appServer = this.ensureAppServer();
         if (appServer) await withRequestCancellation(appServer, signal);
@@ -3121,6 +3174,7 @@ export class CodexAcpServer {
     }
 
     async logout(_params: acp.LogoutRequest): Promise<void> {
+        this.requireStandaloneAccount();
         logger.log("Logout request received");
         const appServer = this.ensureAppServer();
         if (appServer) await appServer;
@@ -3152,6 +3206,7 @@ export class CodexAcpServer {
     }
 
     async setProvider(params: acp.SetProviderRequest): Promise<acp.SetProviderResponse> {
+        this.requireStandaloneAccount();
         const request = ++this.providerRequests;
         // A provider restart can replace the client while the models are listed, so the routing goes to the current one.
         const gatewayConfig = await this.codexAcpClient.prepareProvider(params);
@@ -3208,6 +3263,7 @@ export class CodexAcpServer {
     }
 
     async disableProvider(params: acp.DisableProviderRequest): Promise<acp.DisableProviderResponse> {
+        this.requireStandaloneAccount();
         this.codexAcpClient.disableProvider(params);
         if (params.providerId !== OPENAI_PROVIDER_ID) {
             return { };
@@ -3215,6 +3271,12 @@ export class CodexAcpServer {
         this.appliedProviderRequest = ++this.providerRequests;
         await this.enqueueProviderUpdate((client) => client.disableProvider(params));
         return { };
+    }
+
+    private requireStandaloneAccount(): void {
+        if (this.sharedAppServer) {
+            throw RequestError.invalidRequest("Manage authentication and providers in the shared Codex host");
+        }
     }
 
     /**
@@ -3460,7 +3522,9 @@ export class CodexAcpServer {
             currentClient: () => this.codexAcpClient,
             createClient: (connection) => {
                 this.captureStderr();
-                return this.codexAcpClient.withAppServer(new CodexAppServerClient(connection.connection));
+                return this.codexAcpClient.withAppServer(new CodexAppServerClient(
+                    connection.connection, this.codexAcpClient.appServerClient.sharedSessions,
+                ));
             },
             handshake: (client) => this.initializeRequest !== null && this.codexAcpClient.initialized
                 ? client.initialize(this.initializeRequest)
@@ -3777,6 +3841,10 @@ export class CodexAcpServer {
         if (params.configId !== MODE_CONFIG_ID) {
             return this.updateSessionConfig(state, () => this.changeConfigOption(state, params));
         }
+        if (this.sharedAppServer) {
+            if (params.value === AgentMode.SharedHost.id) return;
+            throw RequestError.invalidParams(undefined, "Change permissions on the shared Codex host.");
+        }
 
         // Prompts use the latest choice immediately. Publish it only after Codex accepts it.
         const pending = {mode: this.modeConfigValue(state, params)};
@@ -3805,6 +3873,8 @@ export class CodexAcpServer {
         const client = this.codexAcpClient;
         let options = this.createSessionConfigOptions(state);
         for (const entry of entries) {
+            // Older Air defaults can still contain a locally managed mode.
+            if (this.sharedAppServer && entry.configId === MODE_CONFIG_ID) continue;
             const option = options.find(option => option.id === entry.configId);
             if (!option || typeof option.currentValue !== typeof entry.value) continue;
             try {
@@ -4388,13 +4458,15 @@ export class CodexAcpServer {
 
     private createSessionOptionState(metadata: SessionOptionMetadata, previous?: SessionState): SessionOptionState {
         const model = this.findCurrentModel(metadata.models, metadata.currentModelId);
-        const availableAgentModes = AgentMode.all(metadata);
+        const availableAgentModes = this.sharedAppServer ? [AgentMode.SharedHost] : AgentMode.all(metadata);
+        const modeSelection = this.sharedAppServer ? {agentMode: AgentMode.SharedHost}
+            : AgentMode.initialSelection(availableAgentModes, metadata.activePermissionProfileId, metadata.restoredPermissions);
         const state: SessionOptionState = {
             currentModelId: metadata.currentModelId,
             availableModels: metadata.models,
             supportedReasoningEfforts: model?.supportedReasoningEfforts ?? [],
             supportedInputModalities: model?.inputModalities ?? ["text", "image"],
-            ...AgentMode.initialSelection(availableAgentModes, metadata.activePermissionProfileId, metadata.restoredPermissions),
+            ...modeSelection,
             availableAgentModes,
             collaborationMode: metadata.collaborationMode,
             speedTier: speedTierFromServiceTier(metadata.currentServiceTier),
@@ -4411,6 +4483,7 @@ export class CodexAcpServer {
                 {configId: MODE_CONFIG_ID, value: previous.agentMode.id},
             ];
             for (const entry of selections) {
+                if (this.sharedAppServer && entry.configId === MODE_CONFIG_ID) continue;
                 if (!previous.localConfigOverrides.has(entry.configId)) continue;
                 try {
                     this.changeLocalConfigOption(state, entry, effort);
@@ -4628,7 +4701,7 @@ export class CodexAcpServer {
             : this.checkAuthorization();
         // The load awaits the result below. This stops an unhandled rejection while `thread/resume` runs.
         authorization.catch(() => {});
-        const requestedMcpServers = request.mcpServers ?? [];
+        const requestedMcpServers = this.sharedAppServer ? [] : request.mcpServers ?? [];
 
         logger.log(`Load existing session: ${request.sessionId}...`);
         let subscribed = false;
@@ -4766,6 +4839,7 @@ export class CodexAcpServer {
                 session,
                 itemsOfEntries(entries),
                 sessionState,
+                thread.id,
                 new Set([sessionId]),
                 new Set(),
                 checkOpen,
@@ -4793,6 +4867,7 @@ export class CodexAcpServer {
         session: ACPSessionConnection,
         itemPages: AsyncIterable<ThreadItem[]>,
         sessionState: HistoryReplayState,
+        threadId: string,
         ancestry: Set<string>,
         unreadableChildren: Set<string>,
         isOpen: () => boolean,
@@ -4826,6 +4901,7 @@ export class CodexAcpServer {
                         if (!ancestry.has(item.agentThreadId) && !unreadableChildren.has(item.agentThreadId)) {
                             try {
                                 const childThreadId = item.agentThreadId;
+                                await this.codexAcpClient.appServerClient.admitSharedReplayChild(threadId, childThreadId);
                                 await sessionState.storage?.probeChild(childThreadId, () => this.probeSessionReadChild(childThreadId));
                                 childItems = await this.codexAcpClient.readSessionTurnItems(childThreadId, generation - 1);
                                 if (childItems && sessionState.storage) childItems = sessionState.storage.observeChild(childItems);
@@ -4861,6 +4937,7 @@ export class CodexAcpServer {
                                     session.forSession(childSessionId),
                                     withCommandIds(untilSessionClose(childItems, isOpen), commandIds),
                                     sessionState,
+                                    item.agentThreadId,
                                     new Set([...ancestry, item.agentThreadId]),
                                     unreadableChildren,
                                     isOpen,
@@ -4953,6 +5030,8 @@ export class CodexAcpServer {
             if (ancestry.has(childThreadId)) { gaps.add(childThreadId); return; }
             replayed.add(childThreadId);
             try {
+                const parent = router.parentThreadId(childThreadId);
+                await this.codexAcpClient.appServerClient.admitSharedReplayChild(parent ?? threadId, childThreadId);
                 await state.storage?.probeChild(childThreadId, () => this.probeSessionReadChild(childThreadId));
                 const history = await this.codexAcpClient.readSubagentHistory(childThreadId, state.strictChildHistory);
                 const items = state.storage
@@ -4964,7 +5043,6 @@ export class CodexAcpServer {
                     await childSession.update({sessionUpdate: "session_info_update", title: normalizeSessionTitle(history.thread.name)});
                 }
                 await router.observeRole(childThreadId, history.thread.agentRole);
-                const parent = router.parentThreadId(childThreadId);
                 if (state.asyncTasks && parent !== undefined) {
                     try {
                         const runtime = await this.codexAcpClient.restoreSubagentSubscription(state.sessionId, parent, history.thread);
@@ -5487,11 +5565,13 @@ export class CodexAcpServer {
         const [clientCancelSignal, resolveClientCancelSignal] = createDeferred<null>();
         const abortController = new AbortController();
         const interactionAbortController = new AbortController();
+        const closeWaitController = this.sharedAppServer ? new AbortController() : undefined;
 
         const activePrompt: ActivePrompt = {
             inputKind,
             completion,
             closeSignal,
+            ...(closeWaitController && {closeWaitSignal: closeWaitController.signal}),
             cancelSignal,
             signal: abortController.signal,
             interactionSignal: interactionAbortController.signal,
@@ -5506,6 +5586,7 @@ export class CodexAcpServer {
             requestClose: () => {
                 activePrompt.requestCancel();
                 resolveCloseSignal(null);
+                closeWaitController?.abort();
             },
             complete: () => {
                 if (this.activePrompts.get(sessionId) === activePrompt) {
@@ -5546,7 +5627,8 @@ export class CodexAcpServer {
         }
 
         const onAbort = () => {
-            if (this.activePrompts.get(sessionState.sessionId) !== activePrompt) {
+            if (this.activePrompts.get(sessionState.sessionId) !== activePrompt
+                || (this.sharedAppServer && this.sessionIsClosing(sessionState.sessionId))) {
                 return;
             }
             logger.log("Prompt request cancelled", {sessionId: sessionState.sessionId});
@@ -5619,6 +5701,8 @@ export class CodexAcpServer {
     }
 
     private async interruptLateStartedTurn(sessionState: SessionState, turn: TurnInterruptParams): Promise<void> {
+        if (this.sharedAppServer && (this.sessionIsClosing(sessionState.sessionId)
+            || this.sessions.get(sessionState.sessionId) !== sessionState)) return;
         const activePrompt = this.activePrompts.get(sessionState.sessionId);
         this.codexAcpClient.markTurnStale(turn);
         try {
@@ -6072,6 +6156,10 @@ export class CodexAcpServer {
             : lossAwareConnection(this.connection, appServerLost.signal);
         const subagentWaitSignal = AbortSignal.any([activePrompt.interactionSignal, appServerLost.signal]);
         activePrompt.pendingInsertion = insertion;
+        // Local commands acknowledge their input before prompt work. Only wait for a daemon insertion.
+        const sharedInsertion = this.sharedAppServer && insertion && activePrompt.inputKind.kind !== "localCommand"
+            ? createDeferred<void>() : undefined;
+        if (sharedInsertion) activePrompt.sharedInsertion = sharedInsertion[0];
         const clearRecoveredSessionFailure = async (handler: CodexEventHandler): Promise<void> => {
             await handler.completeSuccessfulTurn(sessionState.currentTurnId);
             const current = sessionState.sessionFailure;
@@ -6145,14 +6233,22 @@ export class CodexAcpServer {
             const protocol = this.subagentProtocol;
             const resolvePendingInsertion = async (): Promise<void> => {
                 const pendingInsertion = activePrompt.pendingInsertion;
+                if (!pendingInsertion) return;
                 activePrompt.pendingInsertion = undefined;
-                await pendingInsertion?.onInserted();
+                try {
+                    await pendingInsertion.onInserted();
+                } finally {
+                    sharedInsertion?.[1]();
+                }
             };
             const publishRecordedPromptTitle = async (turnId: string): Promise<void> => {
                 // V1 has no client message id, and the item can arrive before the turn/start response.
                 if (insertion === undefined && (await pendingTurnStart?.promise) !== turnId) return;
                 await this.publishTitleForUserMessage(this.getSessionState(params.sessionId), params.prompt);
             };
+            const isLocalPromptMessage = (event: ServerNotification): boolean =>
+                isInsertedUserMessage(event, params.sessionId, insertion?.clientUserMessageId ?? null)
+                && (insertion !== undefined || this.activePrompts.get(params.sessionId) === activePrompt);
             const observe = async (event: ServerNotification): Promise<void> => {
                 if (isInsertedUserMessage(event, params.sessionId, insertion?.clientUserMessageId ?? null)) {
                     await resolvePendingInsertion();
@@ -6176,7 +6272,7 @@ export class CodexAcpServer {
                 }
                 permissionContext.handleNotification(event);
             };
-            sessionState.interactions = {approvals: approvalHandler, elicitations: elicitationHandler, observe};
+            sessionState.interactions = {approvals: approvalHandler, elicitations: elicitationHandler, observe, isLocalPromptMessage};
             let notificationFailed = false;
             await promptClient.subscribeToSessionEvents(params.sessionId,
                 async (event) => {
@@ -6189,13 +6285,16 @@ export class CodexAcpServer {
                     try {
                         // The subscription also receives later turns, such as a `/goal` continuation.
                         await this.trackCodexForegroundWork(sessionState, event);
-                        await this.trackSteerLanding(sessionState, event);
+                        const ownSteer = await this.trackSteerLanding(sessionState, event);
                         this.handleSkillsChanged(sessionState, event);
                         await observe(event);
+                        if (this.sharedAppServer) {
+                            await this.reportSharedUserMessage(sessionState, event, ownSteer || isLocalPromptMessage(event));
+                        }
                         if (duringTurn) await promptEventHandler.handleNotification(event);
                         else await promptEventHandler.handleSessionScopedNotification(event);
-                        // Show the question before asking for a response.
-                        this.handleAsyncQuestion(sessionState, event);
+                        // Shared async questions keep their text here and use the paired client for replies.
+                        if (!this.sharedAppServer) this.handleAsyncQuestion(sessionState, event);
                     } catch (error) {
                         const {threadId, turnId} = extractTurnRouting(event);
                         // A review can use both the parent turn ID and the reviewer's interrupt ID.
@@ -6355,6 +6454,7 @@ export class CodexAcpServer {
                     () => this.promptShouldStop(params.sessionId, activePrompt),
                     insertion?.clientUserMessageId,
                     activePrompt.interactionSignal,
+                    activePrompt.closeWaitSignal,
                 ));
             void sendPromptPromise.catch((err) => {
                 if (this.activePrompts.get(params.sessionId) !== activePrompt) {
@@ -6446,6 +6546,7 @@ export class CodexAcpServer {
                             () => this.promptShouldStop(params.sessionId, activePrompt),
                             implementationClientUserMessageId,
                             activePrompt.interactionSignal,
+                            activePrompt.closeWaitSignal,
                         ),
                     );
                     void implementationPromise.catch((err) => {

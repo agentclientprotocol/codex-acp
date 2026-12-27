@@ -1,6 +1,33 @@
 import {PassThrough, Writable} from "node:stream";
 import {describe, expect, it, vi} from "vitest";
-import {createJsonStream, createJSONRPCReader, createLineWriter, settledWithin} from "../StdUtils";
+import {createJsonStream, createJSONRPCReader, createLineWriter, LineSplitter, settledWithin} from "../StdUtils";
+
+describe("bounded LineSplitter", () => {
+    it("accepts lines at the UTF-8 byte limit and resets the bound each line", () => {
+        const lines: string[] = [];
+        const splitter = new LineSplitter(line => lines.push(line), 4);
+        const bytes = Buffer.from("A€\nB€");
+
+        splitter.push(bytes.subarray(0, 3));
+        splitter.push(bytes.subarray(3));
+        splitter.end();
+
+        expect(lines).toEqual(["A€", "B€"]);
+    });
+
+    it.each([
+        {description: "complete line", first: Buffer.alloc(0), last: Buffer.from("A€\n")},
+        {description: "unfinished line with partial UTF-8", first: Buffer.from("AB"), last: Buffer.from([0xe2, 0x82])},
+    ])("refuses an oversized $description on input", ({first, last}) => {
+        const onLine = vi.fn();
+        const splitter = new LineSplitter(onLine, 3);
+
+        splitter.push(first);
+
+        expect(() => splitter.push(last)).toThrow("JSON-RPC line exceeds its byte limit");
+        expect(onLine).not.toHaveBeenCalled();
+    });
+});
 
 function read(chunks: Buffer[]): Promise<unknown[]> {
     const stream = new PassThrough();
