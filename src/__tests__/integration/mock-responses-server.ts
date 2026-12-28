@@ -35,7 +35,7 @@ function parseBody(body: string): unknown {
     }
 }
 
-function isTitleRequest(request: unknown): boolean {
+export function isTitleRequest(request: unknown): boolean {
     const body = request as {text?: {format?: {schema?: {properties?: {title?: unknown}}}}} | null;
     return body?.text?.format?.schema?.properties?.title !== undefined;
 }

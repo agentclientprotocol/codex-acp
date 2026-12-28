@@ -464,6 +464,7 @@ export class CodexAppServerClient {
         params: ThreadGoalSetParams,
         onTurnStarted?: (turnId: string) => void,
         onAccepted?: () => void,
+        onActiveWithoutTurn?: (goal: ThreadGoal) => Promise<TurnCompletedNotification | null>,
     ): Promise<TurnCompletedNotification | null> {
         let goalTurnId: string | null = null;
         const capturedCompletions: Array<TurnCompletedNotification> = [];
@@ -535,7 +536,7 @@ export class CodexAppServerClient {
             releaseStatusCapture();
             releaseGoalUpdateCapture();
             if (turnId === null) {
-                return null;
+                return onActiveWithoutTurn ? await onActiveWithoutTurn(expectedGoal) : null;
             }
             const earlyCompletion = capturedCompletions.find(event => event.turn.id === turnId);
             if (earlyCompletion) {
@@ -718,7 +719,7 @@ export class CodexAppServerClient {
         return await this.sendRequest({ method: "thread/resume", params: params });
     }
 
-    async threadFork(params: ThreadForkParams & ExperimentalPermissionParams): Promise<ExperimentalThreadForkResponse> {
+    async threadFork(params: ExperimentalThreadForkParams): Promise<ExperimentalThreadForkResponse> {
         return await this.sendRequest({ method: "thread/fork", params: params });
     }
 
@@ -1494,6 +1495,11 @@ type ExperimentalThreadPermissions = {
 export type ExperimentalThreadStartResponse = ThreadStartResponse & ExperimentalThreadPermissions;
 export type ExperimentalThreadResumeResponse = ThreadResumeResponse & ExperimentalThreadPermissions;
 export type ExperimentalThreadForkResponse = ThreadForkResponse & ExperimentalThreadPermissions;
+
+export type ExperimentalThreadForkParams = ThreadForkParams & ExperimentalPermissionParams & {
+    /** Inherit the current goal without starting automatic continuation until an explicit turn. */
+    deferGoalContinuation?: boolean;
+};
 
 export type ExperimentalConfigRequirements = ConfigRequirements & {
     allowedApprovalsReviewers?: ApprovalsReviewer[] | null;
