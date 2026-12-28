@@ -5753,9 +5753,12 @@ export class CodexAcpServer {
             logger.log(`${requestName} - turnInterrupt skipped: the app-server of the turn is gone`, {sessionId, threadId});
             return false;
         }
-        const promptTurn = this.activePrompts.get(sessionId)?.currentTurn;
+        const activePrompt = this.activePrompts.get(sessionId);
+        const promptTurn = activePrompt?.currentTurn;
         const isPromptTurn = promptTurn?.threadId === threadId && promptTurn.turnId === completionTurnId;
         const isChildTurn = threadId !== sessionId && !isPromptTurn;
+        const exactTurn = requestName === "Cancel" && this.usesOwnedTurnForCancel(activePrompt?.inputKind);
+        const followReviewTurn = isPromptTurn && !exactTurn;
         const isTurnCurrent = () => {
             if (!isChildTurn) return isPromptTurn && this.activePrompts.get(sessionId)?.currentTurn === promptTurn;
             if (this.sessions.get(sessionId) !== session) return false;
@@ -5764,7 +5767,7 @@ export class CodexAcpServer {
                 : this.codexAcpClient.appServerClient.runningTurnId(threadId);
             return currentTurnId === completionTurnId;
         };
-        let nextTurnId = isPromptTurn ? codexRunningTurnId(session, completionTurnId) : completionTurnId;
+        let nextTurnId = followReviewTurn ? codexRunningTurnId(session, completionTurnId) : completionTurnId;
         for (let attempt = 0; ; attempt++) {
             // A thread opened as its own session is outside the parent's control.
             if (isChildTurn && this.sessions.has(threadId)) return false;
@@ -5778,7 +5781,7 @@ export class CodexAcpServer {
             } catch (error) {
                 const delay = TURN_INTERRUPT_RETRY_DELAYS_MS[attempt];
                 const mismatch = parseExpectedActiveTurnMismatch(error);
-                const expectedTurnId = isChildTurn ? completionTurnId : session.currentTurnId;
+                const expectedTurnId = isChildTurn || exactTurn ? completionTurnId : session.currentTurnId;
                 const retryable = isNoActiveTurnError(error) || mismatch?.expected === expectedTurnId;
                 if (!retryable || delay === undefined || !isTurnCurrent()) {
                     if (isChildTurn) throw error;
@@ -5788,7 +5791,7 @@ export class CodexAcpServer {
                 await new Promise(resolve => setTimeout(resolve, delay));
                 if (!isTurnCurrent()) return false;
                 // A review can switch to the reviewer's turn. Never follow a child into its next turn.
-                if (isPromptTurn) nextTurnId = session.interruptTurnId ?? mismatch?.found ?? completionTurnId;
+                if (followReviewTurn) nextTurnId = session.interruptTurnId ?? mismatch?.found ?? completionTurnId;
                 logger.log(`${requestName} - turn not interruptible yet, retrying`, {sessionId, threadId, currentTurnId: nextTurnId, attempt});
             }
         }
@@ -5796,6 +5799,10 @@ export class CodexAcpServer {
 
     private promptShouldStop(sessionId: string, activePrompt: ActivePrompt): boolean {
         return activePrompt.signal.aborted || this.activePrompts.get(sessionId) !== activePrompt || this.sessionIsClosing(sessionId);
+    }
+
+    private usesOwnedTurnForCancel(inputKind: PromptKind | undefined): boolean {
+        return this.sharedAppServer && this.protocolVersion === 1 && inputKind?.kind === "prompt";
     }
 
     private async interruptSessionTurn(
@@ -5806,6 +5813,9 @@ export class CodexAcpServer {
         const {sessionId} = sessionState;
         const activePrompt = this.activePrompts.get(sessionId);
         const closing = requestName === "Close";
+        const cancelOwnedTurn = !closing && activePrompt !== undefined && this.usesOwnedTurnForCancel(activePrompt.inputKind);
+        const ownedTurn = cancelOwnedTurn ? activePrompt.currentTurn : null;
+        const pendingOwnedTurn = cancelOwnedTurn && !ownedTurn ? this.pendingTurnStarts.get(sessionId) : undefined;
         if (this.protocolVersion === 2 || closing) delete sessionState.pendingGoalStart;
         const runtimeTurn = this.protocolVersion === 2 && !activePrompt ? sessionState.codexReportedRunningTurnId : null;
         if (runtimeTurn != null && !closing) {
@@ -5815,16 +5825,25 @@ export class CodexAcpServer {
         }
         await this.interruptChildren(sessionState, this.protocolVersion === 2 && closing);
         if (this.activePrompts.get(sessionId) !== activePrompt) return;
-        let turnId = runtimeTurn ?? sessionState.currentTurnId;
-        if (!turnId) {
+        let turnId: string | null;
+        if (cancelOwnedTurn) {
+            // A shared notification can name a peer's turn while our turn/start reply is pending.
+            // Stop only the turn acknowledged for this prompt, including on registration retries.
+            turnId = ownedTurn?.turnId ?? await pendingOwnedTurn?.promise ?? null;
+            if (this.activePrompts.get(sessionId) !== activePrompt
+                || (turnId !== null && activePrompt.currentTurn?.turnId !== turnId)) return;
+        } else {
+            turnId = runtimeTurn ?? sessionState.currentTurnId;
+        }
+        if (!turnId && !cancelOwnedTurn) {
             const pending = this.pendingTurnStarts.get(sessionId);
             if (closing && pending) return pending.resolve(null);
             turnId = await pending?.promise ?? null;
-            if (!turnId) {
-                logger.log(`${requestName} request rejected: no current turn`, {sessionId});
-                return;
-            }
             if (this.activePrompts.get(sessionId) !== activePrompt) return;
+        }
+        if (!turnId) {
+            logger.log(`${requestName} request rejected: no current turn`, {sessionId});
+            return;
         }
 
         logger.log(`${requestName} session requested`, {sessionId, currentTurnId: turnId});
@@ -6159,12 +6178,16 @@ export class CodexAcpServer {
         sessionState.interruptTurnId = null;
         const activePrompt = this.trackActivePrompt(params.sessionId, this.availableCommands.classifyPrompt(params.prompt));
         let pendingTurnStart: PendingTurnStart | null = null;
-        const onTurnStartPending = () => {
-            sessionState.lastTokenUsage = null;
-            sessionState.promptTokenUsage = new PromptTokenUsage();
+        const registerPendingTurnStart = () => {
             const [promise, resolve] = createDeferred<string | null>();
             pendingTurnStart = {promise, resolve};
             this.pendingTurnStarts.set(params.sessionId, pendingTurnStart);
+            return pendingTurnStart;
+        };
+        const onTurnStartPending = () => {
+            sessionState.lastTokenUsage = null;
+            sessionState.promptTokenUsage = new PromptTokenUsage();
+            registerPendingTurnStart();
         };
         const disposePromptRequestCancellation = this.observePromptRequestCancellation(signal, sessionState, activePrompt);
         let eventHandler: CodexEventHandler | null = null;
@@ -6543,6 +6566,8 @@ export class CodexAcpServer {
                     activePrompt.currentTurn = null;
                     sessionState.currentTurnId = null;
                     sessionState.interruptTurnId = null;
+                    const implementationTurnStart = this.usesOwnedTurnForCancel(activePrompt.inputKind)
+                        ? registerPendingTurnStart() : null;
                     const implementationClientUserMessageId = `${PLAN_IMPLEMENTATION_MESSAGE_ID_PREFIX}${randomUUID()}`;
                     const implementationPromise = this.runOnAppServer(promptGeneration, promptClient,
                         () => promptClient.sendPrompt(
@@ -6561,6 +6586,7 @@ export class CodexAcpServer {
                                     return;
                                 }
                                 sessionState.currentTurnId = turnId;
+                                implementationTurnStart?.resolve(turnId);
                                 // Keep the approval-to-turn-start gap session-scoped. Once the new turn has
                                 // an identity, snapshot any unchanged session failure as its recovery baseline.
                                 recoverableSessionFailure = sessionState.sessionFailure;
