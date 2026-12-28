@@ -152,53 +152,65 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         await client.waitForNotifications();
     });
 
-    it('closes only the answered form when a peer submits a choice in a shared turn', async () => {
+    it.each([
+        {origin: "peer", sharedTurn: "external-turn"},
+        {origin: "IDE", sharedTurn: turnId},
+    ] as const)('closes only the answered form when a peer replies in a shared turn started by the $origin', async ({origin, sharedTurn}) => {
         vi.stubEnv("CODEX_ACP_SHARED_SOCKET", "/tmp/shared-codex-test.sock");
         const pending: Array<{
             signal: AbortSignal,
             answer: (response: acpV2.CreateElicitationResponse) => void,
         }> = [];
-        const externalTurn = "external-turn";
         const {client, steers} = await connect((_, signal) => new Promise(answer => {
             pending.push({signal, answer});
-        }), {steer: async () => ({turnId: externalTurn})});
+        }), {steer: async () => ({turnId: sharedTurn})});
         const independentQuestion = {...questionItem, id: "independent-question"};
-        const peerAnswer = userMessageItem("peer-message", formatAsyncQuestionReply([{
+        const peerAnswer = {...userMessageItem(origin === "IDE" ? null : "peer-message", formatAsyncQuestionReply([{
             questionItemId: asyncQuestionItemId(questionItem.id, 0),
             question: "Which environment?",
             answer: "Production",
-        }]));
+        }])), id: "item-peer-answer"};
 
-        client.emit(turnStarted(externalTurn));
-        client.emit(itemCompleted(questionItem, externalTurn));
-        client.emit(itemCompleted(independentQuestion, externalTurn));
+        // A native client can omit clientId even when an IDE prompt owns the turn.
+        if (origin === "IDE") {
+            await askDuringTurn(client);
+        } else {
+            client.emit(turnStarted(sharedTurn));
+            client.emit(itemCompleted(questionItem, sharedTurn));
+        }
+        client.emit(itemCompleted(independentQuestion, sharedTurn));
         await vi.waitFor(() => expect(pending).toHaveLength(2));
+        const [firstFormId] = client.wireMessages.flatMap(frame =>
+            "method" in frame && frame.method === "elicitation/create" && "id" in frame ? [frame.id] : []);
 
-        client.emit(itemStarted(peerAnswer, externalTurn));
+        client.emit(itemStarted(peerAnswer, sharedTurn));
         await client.waitForNotifications();
         expect(pending[0]!.signal.aborted).toBe(false);
 
-        client.emit(itemCompleted(peerAnswer, externalTurn));
+        client.emit(itemCompleted(peerAnswer, sharedTurn));
         await vi.waitFor(() => expect(pending[0]!.signal.aborted).toBe(true));
         expect(pending[1]!.signal.aborted).toBe(false);
 
         // A delayed response or repeated notification must not answer or reopen a resolved form.
         pending[0]!.answer({action: "accept", content: {question_0: "Staging"}});
-        client.emit(itemCompleted(questionItem, externalTurn));
+        client.emit(itemCompleted(peerAnswer, sharedTurn));
+        client.emit(itemCompleted(questionItem, sharedTurn));
         await client.waitForNotifications();
         await settle();
         expect(elicitationRequests(client)).toHaveLength(2);
+        expect(client.wireMessages.filter(frame => "method" in frame && frame.method === "$/cancel_request"))
+            .toEqual([expect.objectContaining({params: {requestId: firstFormId}})]);
         expect(steers).toEqual([]);
-        expect(client.turnStartParams).toHaveLength(0);
+        expect(client.turnStartParams).toHaveLength(origin === "IDE" ? 1 : 0);
 
         pending[1]!.answer({action: "accept", content: {question_0: "Staging"}});
         await vi.waitFor(() => expect(steers).toHaveLength(1));
         expect(steers[0]).toMatchObject({
             threadId: sessionId,
-            expectedTurnId: externalTurn,
+            expectedTurnId: sharedTurn,
             input: [{text: expect.stringContaining(independentQuestion.id)}],
         });
-        client.emit(turnCompleted(externalTurn));
+        client.emit(turnCompleted(sharedTurn));
         await client.waitForNotifications();
     });
 

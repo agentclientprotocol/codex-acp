@@ -2189,9 +2189,11 @@ export class CodexAcpServer {
         const {sessionId, codexReportedRunningTurnId} = sessionState;
         const {threadId, turnId, item} = event.params;
         if (threadId !== sessionId || this.sessionIsClosing(sessionId)) return;
-        // A peer may answer after the question's turn ends. Close its local form even if
-        // that answer is already rendered or out of scope for the live transcript.
-        if (!handledLocally) this.asyncQuestions.get(sessionId)?.closePeerAnsweredForms(item);
+        // A native reply can lack a client ID and be mistaken for the original v1 prompt.
+        // Its recorded question ID can settle the form even after the asking turn ends.
+        if (!handledLocally || item.clientId == null) {
+            this.asyncQuestions.get(sessionId)?.closePeerAnsweredForms(item);
+        }
         if (turnId !== codexReportedRunningTurnId) return;
         let reported = this.sharedUserMessages.get(sessionState);
         if (reported?.turnId !== turnId) {
