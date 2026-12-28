@@ -29,6 +29,7 @@ const REPLY_START = "<send_user_message_question_reply>";
 const REPLY_END = "</send_user_message_question_reply>";
 // Codex bounds the model-authored parts of a reply, and falls back to plain text for a longer question id.
 const MAX_REPLY_FIELD_LENGTH = 512;
+const MAX_RECENT_SHARED_FORMS = 256;
 
 export type AsyncQuestionReply = {questionItemId: string, question: string, answer: string};
 
@@ -120,7 +121,9 @@ function isReply(value: unknown): value is AsyncQuestionReply {
 
 /** Sends input through the session's shared steering and turn-start queue. */
 export interface AsyncQuestionSteering {
-    executeOrQueueSteeringRequest(params: SessionSteerRequest): Promise<SessionSteeringResponse>;
+    executeOrQueueSteeringRequest(
+        params: SessionSteerRequest, insertion?: undefined, signal?: AbortSignal,
+    ): Promise<SessionSteeringResponse>;
 }
 
 /** Reaches the ACP client and Codex on behalf of the async questions of one session. */
@@ -147,12 +150,12 @@ export class AsyncQuestionClient {
     }
 
     /** Sends a reply through the shared queue. Only an accepted answer can start a turn. */
-    async sendReply(text: string, startTurnWhenIdle: boolean): Promise<void> {
+    async sendReply(text: string, startTurnWhenIdle: boolean, signal?: AbortSignal): Promise<void> {
         const response = await this.steering.executeOrQueueSteeringRequest({
             sessionId: this.sessionId,
             prompt: [{type: "text", text}],
             ...(startTurnWhenIdle ? {} : {_meta: {steering: {idleBehavior: "promptRequired"}}}),
-        });
+        }, undefined, signal);
         if (response.outcome === "failed") throw new Error("Codex did not accept the answer");
     }
 
@@ -170,28 +173,65 @@ export class AsyncQuestionClient {
     }
 }
 
+type PendingForm = {
+    controller: AbortController;
+    questionIds: string[];
+    answeredByPeer: boolean;
+};
+
 /** Keeps the session's async questions answerable between turns. */
 export class AsyncQuestionElicitations {
-    private readonly requests = new Map<string, AbortController>();
+    private readonly requests = new Map<string, PendingForm>();
+    private readonly recentSharedForms = new Set<string>();
 
     constructor(
         private readonly sessionId: string,
         private readonly clientCapabilities: acp.ClientCapabilities | null,
         private readonly client: AsyncQuestionClient,
+        private readonly shared = false,
     ) {}
 
     /** Cancels every open question, when the session closes or its app-server is gone. */
     dispose(): void {
-        for (const request of this.requests.values()) request.abort();
+        for (const request of this.requests.values()) request.controller.abort();
         this.requests.clear();
+        this.recentSharedForms.clear();
+    }
+
+    /** A recorded peer reply closes the matching form without submitting a second answer. */
+    closePeerAnsweredForms(item: ThreadItem & {type: "userMessage"}): void {
+        if (this.requests.size === 0 || item.content.length !== 1) return;
+        const input = item.content[0];
+        if (input?.type !== "text") return;
+        const replies = parseAsyncQuestionReply(input.text);
+        if (replies === null) return;
+        const answered = new Set(replies.filter(reply => reply.answer.trim()).map(reply => reply.questionItemId));
+        for (const [messageId, form] of this.requests) {
+            if (!form.questionIds.some(id => answered.has(id))) continue;
+            form.answeredByPeer = true;
+            this.requests.delete(messageId);
+            form.controller.abort();
+        }
     }
 
     /** Opens the questions of a completed async message without waiting for an answer. */
     ask(message: AsyncQuestionMessage): void {
-        if (this.requests.has(message.id)) return;
-        const pending = new AbortController();
-        this.requests.set(message.id, pending);
+        if (this.requests.has(message.id) || this.recentSharedForms.has(message.id)) return;
+        if (this.shared) {
+            // Shared notifications can repeat after another client answered the form.
+            this.recentSharedForms.add(message.id);
+            if (this.recentSharedForms.size > MAX_RECENT_SHARED_FORMS) {
+                const oldest = this.recentSharedForms.values().next();
+                if (!oldest.done) this.recentSharedForms.delete(oldest.value);
+            }
+        }
         const questions = formQuestions(message);
+        const pending: PendingForm = {
+            controller: new AbortController(),
+            questionIds: questions.map((_, index) => asyncQuestionItemId(message.id, index)),
+            answeredByPeer: false,
+        };
+        this.requests.set(message.id, pending);
         const request: acp.CreateElicitationRequest = {
             sessionId: this.sessionId,
             mode: "form",
@@ -202,8 +242,8 @@ export class AsyncQuestionElicitations {
             },
             _meta: {codex: {delivery: "async"}},
         };
-        void this.client.createElicitation(request, pending.signal).then(
-            response => this.answer(message, questions, response)
+        void this.client.createElicitation(request, pending.controller.signal).then(
+            response => this.answer(message, questions, response, pending)
                 .catch(error => logger.error("Failed to deliver an async question answer", error)),
             error => logger.log("Async question closed without an answer", {sessionId: this.sessionId, error}),
         ).finally(() => {
@@ -215,24 +255,29 @@ export class AsyncQuestionElicitations {
         message: AsyncQuestionMessage,
         questions: readonly ToolRequestUserInputQuestion[],
         response: acp.CreateElicitationResponse,
+        pending: PendingForm,
     ): Promise<void> {
+        if (pending.answeredByPeer) return;
         const answers = userInputAnswers(response, questions, this.clientCapabilities);
         const replies = questions.flatMap((question, index): AsyncQuestionReply[] => {
             const answer = asyncQuestionAnswerText(response.action, answers[question.id]?.answers ?? []);
             return answer.length === 0 ? [] : [{
-                questionItemId: asyncQuestionItemId(message.id, index),
+                questionItemId: pending.questionIds[index]!,
                 question: question.question,
                 answer,
             }];
         });
         if (replies.length === 0) return;
-        if (!this.requests.has(message.id)) {
+        if (this.requests.get(message.id) !== pending) {
             if (response.action === "accept") await this.client.reportDroppedAnswer();
             return;
         }
         try {
-            await this.client.sendReply(formatAsyncQuestionReply(replies), response.action === "accept");
+            await this.client.sendReply(
+                formatAsyncQuestionReply(replies), response.action === "accept", this.shared ? pending.controller.signal : undefined,
+            );
         } catch (error) {
+            if (pending.answeredByPeer) return;
             logger.log("Async question answer was not delivered", {sessionId: this.sessionId, error});
             await this.client.reportDroppedAnswer();
         }

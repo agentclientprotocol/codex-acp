@@ -2,6 +2,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import {RequestError} from '@agentclientprotocol/sdk/unstable';
 import type * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type {ThreadItem} from '../../app-server/v2';
+import {asyncQuestionItemId, formatAsyncQuestionReply} from '../../CodexAsyncQuestions';
 import {
     agentMessageDelta,
     codexResponse,
@@ -151,18 +152,54 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         await client.waitForNotifications();
     });
 
-    it('does not open a second question form for a turn owned by another shared client', async () => {
+    it('closes only the answered form when a peer submits a choice in a shared turn', async () => {
         vi.stubEnv("CODEX_ACP_SHARED_SOCKET", "/tmp/shared-codex-test.sock");
-        const answer = vi.fn(async () => ({action: "decline" as const}));
-        const {client, steers} = await connect(answer);
+        const pending: Array<{
+            signal: AbortSignal,
+            answer: (response: acpV2.CreateElicitationResponse) => void,
+        }> = [];
+        const externalTurn = "external-turn";
+        const {client, steers} = await connect((_, signal) => new Promise(answer => {
+            pending.push({signal, answer});
+        }), {steer: async () => ({turnId: externalTurn})});
+        const independentQuestion = {...questionItem, id: "independent-question"};
+        const peerAnswer = userMessageItem("peer-message", formatAsyncQuestionReply([{
+            questionItemId: asyncQuestionItemId(questionItem.id, 0),
+            question: "Which environment?",
+            answer: "Production",
+        }]));
 
-        client.emit(turnStarted("external-turn"));
-        client.emit(itemCompleted(questionItem, "external-turn"));
+        client.emit(turnStarted(externalTurn));
+        client.emit(itemCompleted(questionItem, externalTurn));
+        client.emit(itemCompleted(independentQuestion, externalTurn));
+        await vi.waitFor(() => expect(pending).toHaveLength(2));
+
+        client.emit(itemStarted(peerAnswer, externalTurn));
+        await client.waitForNotifications();
+        expect(pending[0]!.signal.aborted).toBe(false);
+
+        client.emit(itemCompleted(peerAnswer, externalTurn));
+        await vi.waitFor(() => expect(pending[0]!.signal.aborted).toBe(true));
+        expect(pending[1]!.signal.aborted).toBe(false);
+
+        // A delayed response or repeated notification must not answer or reopen a resolved form.
+        pending[0]!.answer({action: "accept", content: {question_0: "Staging"}});
+        client.emit(itemCompleted(questionItem, externalTurn));
         await client.waitForNotifications();
         await settle();
-
-        expect(answer).not.toHaveBeenCalled();
+        expect(elicitationRequests(client)).toHaveLength(2);
         expect(steers).toEqual([]);
+        expect(client.turnStartParams).toHaveLength(0);
+
+        pending[1]!.answer({action: "accept", content: {question_0: "Staging"}});
+        await vi.waitFor(() => expect(steers).toHaveLength(1));
+        expect(steers[0]).toMatchObject({
+            threadId: sessionId,
+            expectedTurnId: externalTurn,
+            input: [{text: expect.stringContaining(independentQuestion.id)}],
+        });
+        client.emit(turnCompleted(externalTurn));
+        await client.waitForNotifications();
     });
 
     it.each([

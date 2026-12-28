@@ -35,6 +35,17 @@ the questions were accepted, and the turn goes on.
 - On ACP v2, request metadata lists Air's companion field IDs under
   `_meta.jetbrains.air.customAnswerFields`. The note stays part of its choice.
 
+## Shared sessions
+
+Attached ACP clients that support forms show new async questions from the shared thread.
+When Codex broadcasts a recorded reply from another client, the adapter closes the form
+that contains its question ID. Unrelated forms stay open. Replies from a closed form
+are discarded. A reply already sent before the peer's reply arrives may reach the shared
+host too.
+
+This works through the ordinary thread events described below. Daemon-initiated tool
+questions and permission requests continue through the shared host's native clients.
+
 ## Reply format and replay
 
 Answers use the envelope that the Codex TUI and desktop app send, so Codex reads them the same way:

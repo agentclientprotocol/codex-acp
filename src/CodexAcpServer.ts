@@ -1990,7 +1990,7 @@ export class CodexAcpServer {
                     await this.reportSharedUserMessage(sessionState, event, ownSteer || isLocalPromptMessage(event));
                 }
                 await baselineEventHandler.handleSessionScopedNotification(event);
-                if (!this.sharedAppServer) this.handleAsyncQuestion(sessionState, event);
+                this.handleAsyncQuestion(sessionState, event);
                 await this.trackCodexTurnCompletion(sessionState, event, baselineEventHandler);
             },
             this.routeChildApprovals(approvals),
@@ -2187,7 +2187,11 @@ export class CodexAcpServer {
         if (event.method !== "item/completed" || event.params.item.type !== "userMessage") return;
         const {sessionId, codexReportedRunningTurnId} = sessionState;
         const {threadId, turnId, item} = event.params;
-        if (threadId !== sessionId || turnId !== codexReportedRunningTurnId || this.sessionIsClosing(sessionId)) return;
+        if (threadId !== sessionId || this.sessionIsClosing(sessionId)) return;
+        // A peer may answer after the question's turn ends. Close its local form even if
+        // that answer is already rendered or out of scope for the live transcript.
+        if (!handledLocally) this.asyncQuestions.get(sessionId)?.closePeerAnsweredForms(item);
+        if (turnId !== codexReportedRunningTurnId) return;
         let reported = this.sharedUserMessages.get(sessionState);
         if (reported?.turnId !== turnId) {
             reported = {turnId, itemIds: new Set<string>()};
@@ -4207,7 +4211,7 @@ export class CodexAcpServer {
             if (result !== null) return result;
             const startReservation = reservation;
             reservation = undefined;
-            return await this.startNewTurnFromSteering(params, clientUserMessageId, startReservation);
+            return await this.startNewTurnFromSteering(params, clientUserMessageId, startReservation, signal);
         } finally {
             const unusedReservation = reservation;
             if (unusedReservation !== undefined) {
@@ -4331,14 +4335,18 @@ export class CodexAcpServer {
         params: SessionSteerRequest,
         clientUserMessageId: string,
         reservation?: TurnStartReservation,
+        signal?: AbortSignal,
     ): Promise<SessionSteeringResponse> {
-        await this.startNewTurnFromExternalPrompt(params, "Steering", undefined, {
+        // A peer can answer a shared question while this reply waits for its turn-start slot.
+        const canStart = signal === undefined ? undefined : async () => !signal.aborted;
+        const started = await this.startNewTurnFromExternalPrompt(params, "Steering", canStart, {
             clientUserMessageId,
+            ...(signal !== undefined && {cancelBeforeDispatch: signal}),
             onInserted: async () => {
                 await this.emitLiveSteerUserMessage(params.sessionId, clientUserMessageId, params.prompt);
             },
         }, reservation);
-        return {outcome: "startedNewTurn"};
+        return {outcome: !started && signal?.aborted ? "failed" : "startedNewTurn"};
     }
 
     private async startNewTurnFromExternalPrompt(
@@ -6309,8 +6317,7 @@ export class CodexAcpServer {
                         }
                         if (duringTurn) await promptEventHandler.handleNotification(event);
                         else await promptEventHandler.handleSessionScopedNotification(event);
-                        // Shared async questions keep their text here and use the paired client for replies.
-                        if (!this.sharedAppServer) this.handleAsyncQuestion(sessionState, event);
+                        this.handleAsyncQuestion(sessionState, event);
                     } catch (error) {
                         const {threadId, turnId} = extractTurnRouting(event);
                         // A review can use both the parent turn ID and the reviewer's interrupt ID.
@@ -6408,7 +6415,7 @@ export class CodexAcpServer {
                 return this.promptResponse(sessionState);
             }
 
-            if (this.sessionIsClosing(params.sessionId)) {
+            if (this.sessionIsClosing(params.sessionId) || insertion?.cancelBeforeDispatch?.aborted) {
                 return cancelledPromptResponse();
             }
 
@@ -6467,7 +6474,7 @@ export class CodexAcpServer {
                         }
                         onTurnStarted?.();
                     },
-                    () => this.promptShouldStop(params.sessionId, activePrompt),
+                    () => this.promptShouldStop(params.sessionId, activePrompt) || insertion?.cancelBeforeDispatch?.aborted === true,
                     insertion?.clientUserMessageId,
                     activePrompt.interactionSignal,
                     activePrompt.closeWaitSignal,
@@ -6743,13 +6750,19 @@ export class CodexAcpServer {
         if (item.type !== "agentMessage" || item.delivery !== "async" || !item.questions?.length
             || !clientSupportsFormElicitation(this.clientCapabilities)) return;
 
-        // A client that resumes mid-turn can receive the question without seeing turn/started.
-        sessionState.currentTurnId ??= turnId;
+        // The shared host tracks running turns independently. A peer question must not
+        // set the turn ID that the adapter uses to track its own local prompt.
+        if (this.sharedAppServer) {
+            if (this.sessions.get(sessionId) !== sessionState || this.sessionIsClosing(sessionId)) return;
+        } else {
+            // A client that resumes mid-turn can receive the question without seeing turn/started.
+            sessionState.currentTurnId ??= turnId;
+        }
         let questions = this.asyncQuestions.get(sessionId);
         if (questions === undefined) {
             questions = new AsyncQuestionElicitations(sessionId, this.clientCapabilities, new AsyncQuestionClient(
                 sessionId, this.connection, this.clientCapabilities, this,
-            ));
+            ), this.sharedAppServer);
             this.asyncQuestions.set(sessionId, questions);
         }
         questions.ask(item);
