@@ -6,7 +6,7 @@ import {attachmentFileUri, desktopAttachmentHistory} from "./DesktopAttachmentHi
 import {CodexApprovalHandler} from "./permissions/CodexApprovalHandler";
 import {isRecord} from "./permissions/json";
 import {validateInitialConfigOptions} from "./SessionConfigOptions";
-import {PermissionLifecycleContext, type PermissionPromptContext} from "./permissions/lifecycle";
+import {PermissionLifecycleContext} from "./permissions/lifecycle";
 import {CodexElicitationHandler} from "./CodexElicitationHandler";
 import {renderAgentMessageText} from "./agent-message-text/AgentMessageText";
 import {type CodexAuthRequest, getCodexAuthMethods, getCodexAuthMethodsV2, isCodexAuthRequest} from "./CodexAuthMethod";
@@ -261,6 +261,7 @@ import {
     AIR_AGENT_FILE_CHANGE_REPORT_KEY,
     AIR_CUSTOM_INSTRUCTIONS_KEY,
     AIR_ASYNC_TASKS_KEY,
+    AIR_BACKGROUND_SUBAGENTS_KEY,
     AIR_CODEX_HOOKS_KEY,
     AIR_DIFF_PATCH_KEY,
     AIR_NATIVE_SUBAGENT_SESSIONS_KEY,
@@ -558,7 +559,8 @@ interface ActivePrompt {
     signal: AbortSignal;
     /** Cancels client interactions while a Codex turn waits for its interrupt to complete. */
     interactionSignal: AbortSignal;
-    followUp: AbortController;
+    /** Ends the wait for subagents after a completed turn. They go on in the background. */
+    subagentRelease: AbortController;
     /** Set by plain `session/cancel` so the plan-review branch can detect cancellation without `signal` being aborted. */
     cancelRequested: boolean;
     currentTurn: TurnInterruptParams | null;
@@ -632,7 +634,8 @@ export class CodexAcpServer {
     private readonly sessions: Map<string, SessionState>;
     private readonly modeWrites = new SessionWriteQueue();
     private readonly subagentAssociations = new SubagentAssociations();
-    private readonly subagentInteractionHandlers = new WeakMap<StandardSubagentEventRouter, SubagentInteractionHandlers>();
+    private readonly subagentInteractionHandlers =
+        new WeakMap<StandardSubagentEventRouter | CodexSubagentEventRouter, SubagentInteractionHandlers>();
     private readonly pendingTurnStarts: Map<string, PendingTurnStart>;
     private readonly activePrompts: Map<string, ActivePrompt>;
     /** Tail of the per-session turn-start FIFO; see `acquireTurnStartReservation`. */
@@ -791,11 +794,7 @@ export class CodexAcpServer {
         const existing = this.sessions.get(sessionId)?.subagents;
         if (this.usesStandardSubagents() && existing instanceof StandardSubagentEventRouter && !existing.isRetired()) return existing;
         const session = new ACPSessionConnection(this.connection, sessionId);
-        const release = (id: string) => {
-            this.clientDelivery.reports.releaseOpen(id);
-            const state = this.sessions.get(sessionId);
-            if (state !== undefined) this.permissionLifecycleContexts.get(state)?.finishLegacyChild(id);
-        };
+        const release = (id: string) => this.clientDelivery.reports.releaseOpen(id);
         const models = () => {
             const state = this.sessions.get(sessionId);
             return state ? this.subagentModels(state) : null;
@@ -812,10 +811,8 @@ export class CodexAcpServer {
                     enqueuePublication: publish => this.codexAcpClient.enqueueSessionTransition(sessionId, publish),
                 }, item => this.userMessageContent(item))
             : new CodexSubagentEventRouter(sessionId, this.supportsNativeSubagents(), session, release, models);
-        if (router instanceof StandardSubagentEventRouter) {
-            router.observeTranscript({id: sessionId, path: rolloutPath ?? null});
-            this.getSubagentInteractionHandlers(router, sessionId);
-        }
+        if (router instanceof StandardSubagentEventRouter) router.observeTranscript({id: sessionId, path: rolloutPath ?? null});
+        this.getSubagentInteractionHandlers(router, sessionId);
         return router;
     }
 
@@ -825,7 +822,9 @@ export class CodexAcpServer {
         return thread;
     }
 
-    private getSubagentInteractionHandlers(router: StandardSubagentEventRouter, rootSessionId: string): SubagentInteractionHandlers {
+    private getSubagentInteractionHandlers(
+        router: StandardSubagentEventRouter | CodexSubagentEventRouter, rootSessionId: string,
+    ): SubagentInteractionHandlers {
         const existing = this.subagentInteractionHandlers.get(router);
         if (existing) return existing;
         const handlers = new SubagentInteractionHandlers(this.connection, rootSessionId, this.clientCapabilities,
@@ -837,37 +836,35 @@ export class CodexAcpServer {
 
     private childInteractions(sessionId: string): {approvals: ApprovalHandler; elicitations: ElicitationHandler} | undefined {
         const association = this.subagentAssociations.get(sessionId);
-        if (!association) return undefined;
+        if (!association) return this.backgroundChildInteractions(sessionId);
         const router = this.sessions.get(association.rootSessionId)?.subagents;
         return router instanceof StandardSubagentEventRouter && !router.isRetired()
             ? this.getSubagentInteractionHandlers(router, association.rootSessionId)
             : DENY_ALL_INTERACTIONS;
     }
 
-    private promptInteractions(
-        connection: AcpClientConnection,
-        context: PermissionPromptContext,
-        renderer: AcpToolCallRenderer,
-        signal?: AbortSignal,
-    ): {approvals: ApprovalHandler; elicitations: ElicitationHandler} {
+    /** An AIR child that outlived its prompt asks outside the handlers of any later prompt. */
+    private backgroundChildInteractions(sessionId: string): SubagentInteractionHandlers | undefined {
+        for (const [rootSessionId, {subagents}] of this.sessions) {
+            if (subagents instanceof CodexSubagentEventRouter && subagents.backgroundSessionIds().has(sessionId)) {
+                return this.getSubagentInteractionHandlers(subagents, rootSessionId);
+            }
+        }
+        return undefined;
+    }
+
+    private routeChildApprovals(fallback: ApprovalHandler): ApprovalHandler {
         return {
-            approvals: new CodexApprovalHandler(connection, context, signal, renderer),
-            elicitations: new CodexElicitationHandler(connection, context, this.clientCapabilities, signal, renderer),
+            handleCommandExecution: params => (this.childInteractions(params.threadId)?.approvals ?? fallback).handleCommandExecution(params),
+            handleFileChange: params => (this.childInteractions(params.threadId)?.approvals ?? fallback).handleFileChange(params),
+            handlePermissionsRequest: params => (this.childInteractions(params.threadId)?.approvals ?? fallback).handlePermissionsRequest(params),
         };
     }
 
-    private routeChildApprovals(fallback: (sessionId: string) => ApprovalHandler): ApprovalHandler {
+    private routeChildElicitations(fallback: ElicitationHandler): ElicitationHandler {
         return {
-            handleCommandExecution: params => (this.childInteractions(params.threadId)?.approvals ?? fallback(params.threadId)).handleCommandExecution(params),
-            handleFileChange: params => (this.childInteractions(params.threadId)?.approvals ?? fallback(params.threadId)).handleFileChange(params),
-            handlePermissionsRequest: params => (this.childInteractions(params.threadId)?.approvals ?? fallback(params.threadId)).handlePermissionsRequest(params),
-        };
-    }
-
-    private routeChildElicitations(fallback: (sessionId: string) => ElicitationHandler): ElicitationHandler {
-        return {
-            handleElicitation: params => (this.childInteractions(params.threadId)?.elicitations ?? fallback(params.threadId)).handleElicitation(params),
-            handleUserInput: params => (this.childInteractions(params.threadId)?.elicitations ?? fallback(params.threadId)).handleUserInput(params),
+            handleElicitation: params => (this.childInteractions(params.threadId)?.elicitations ?? fallback).handleElicitation(params),
+            handleUserInput: params => (this.childInteractions(params.threadId)?.elicitations ?? fallback).handleUserInput(params),
         };
     }
 
@@ -1168,6 +1165,7 @@ export class CodexAcpServer {
                 AIR_AGENT_FILE_CHANGE_REPORT_KEY,
                 AIR_CUSTOM_INSTRUCTIONS_KEY,
                 AIR_NATIVE_SUBAGENT_SESSIONS_KEY,
+                AIR_BACKGROUND_SUBAGENTS_KEY,
                 AIR_ASYNC_TASKS_KEY,
                 AIR_RECOMMENDED_CONFIG_VALUE_KEY,
                 AIR_RAW_INPUT_RENDERING_KEY,
@@ -1992,8 +1990,8 @@ export class CodexAcpServer {
                 this.handleAsyncQuestion(sessionState, event);
                 await this.trackCodexTurnCompletion(sessionState, event, baselineEventHandler);
             },
-            this.routeChildApprovals(() => approvals),
-            this.routeChildElicitations(() => elicitations),
+            this.routeChildApprovals(approvals),
+            this.routeChildElicitations(elicitations),
             this.subagentProtocol,
             observe,
             async childThreadId => {
@@ -3266,12 +3264,10 @@ export class CodexAcpServer {
                 await Promise.all([...this.sessionRewinds]);
             }
 
-            const drained = await Promise.all([...this.sessions.values()].map(({subagents}) =>
-                subagents instanceof CodexSubagentEventRouter ? subagents.waitForOutstanding() : true,
+            // A child that outlives this wait is reported as failed after the restart, as after a prompt's wait.
+            await Promise.all([...this.sessions.values()].map(({subagents}) =>
+                subagents instanceof CodexSubagentEventRouter ? subagents.waitForOutstanding() : undefined,
             ));
-            if (drained.includes(false)) {
-                throw RequestError.invalidRequest(undefined, "Cannot restart Codex while subagents are still running");
-            }
 
             logger.log("Restarting Codex app-server for provider update", {sessionCount: this.sessions.size});
             for (const session of this.sessions.values()) {
@@ -3285,9 +3281,11 @@ export class CodexAcpServer {
             // `turn/completed` ever arrives for it.
             const previousClient = this.codexAcpClient;
             for (const session of this.sessions.values()) {
-                await session.subagents.finishOutstanding(
-                    session.subagents instanceof StandardSubagentEventRouter ? "disconnected" : "failed",
-                );
+                if (session.subagents instanceof StandardSubagentEventRouter) {
+                    await session.subagents.finishOutstanding("disconnected");
+                } else if (session.subagents instanceof CodexSubagentEventRouter) {
+                    await this.finishLostSubagents(session, session.subagents, "all");
+                }
             }
             apply(replacement);
             if (this.initializeRequest === null) {
@@ -3509,8 +3507,8 @@ export class CodexAcpServer {
                         session.subagentTransition = session.subagents.finishOutstanding("disconnected")
                             .catch(error => logger.error("Failed to report child observability loss", error));
                         session.subagents = this.createSubagentRouter(session.sessionId);
-                    } else if (this.subagentProtocol === "air") {
-                        session.subagentTransition = session.subagents.finishOutstanding("failed", "background")
+                    } else if (session.subagents instanceof CodexSubagentEventRouter) {
+                        session.subagentTransition = this.finishLostSubagents(session, session.subagents, "background")
                             .catch(error => logger.error("Failed to report background subagent loss", error));
                     }
                     session.asyncTasks.finishAll("failed").catch(error => {
@@ -4285,7 +4283,7 @@ export class CodexAcpServer {
         clientUserMessageId: string,
         reservation?: TurnStartReservation,
     ): Promise<SessionSteeringResponse> {
-        this.releaseSubagentWaitForFollowUp(params.sessionId);
+        this.releaseSubagentWait(params.sessionId);
         await this.startNewTurnFromExternalPrompt(params, "Steering", undefined, {
             clientUserMessageId,
             onInserted: async () => {
@@ -5528,7 +5526,7 @@ export class CodexAcpServer {
             cancelSignal,
             signal: abortController.signal,
             interactionSignal: interactionAbortController.signal,
-            followUp: new AbortController(),
+            subagentRelease: new AbortController(),
             cancelRequested: false,
             currentTurn: null,
             pendingInsertion: undefined,
@@ -5561,9 +5559,13 @@ export class CodexAcpServer {
         return activePrompt;
     }
 
-    private releaseSubagentWaitForFollowUp(sessionId: string): void {
+    private endsTurnsWithLiveSubagents(): boolean {
+        return clientSupportsAirCapability(this.clientCapabilities, AIR_BACKGROUND_SUBAGENTS_KEY);
+    }
+
+    private releaseSubagentWait(sessionId: string): void {
         if (this.subagentProtocol === "air" && !this.sessionIsClosing(sessionId)) {
-            this.activePrompts.get(sessionId)?.followUp.abort();
+            this.activePrompts.get(sessionId)?.subagentRelease.abort();
         }
     }
 
@@ -6039,7 +6041,7 @@ export class CodexAcpServer {
         const ownsReservation = reservation === undefined;
         const activeReservation = reservation ?? this.acquireTurnStartReservation(params.sessionId);
         if (activeReservation.needsWait) {
-            if (!signal?.aborted) this.releaseSubagentWaitForFollowUp(params.sessionId);
+            if (!signal?.aborted) this.releaseSubagentWait(params.sessionId);
             await activeReservation.wait;
         }
         try {
@@ -6112,7 +6114,7 @@ export class CodexAcpServer {
         const interactionConnection = this.recovery === null
             ? this.connection
             : lossAwareConnection(this.connection, appServerLost.signal);
-        const subagentWaitSignal = AbortSignal.any([activePrompt.interactionSignal, appServerLost.signal, activePrompt.followUp.signal]);
+        const subagentWaitSignal = AbortSignal.any([activePrompt.interactionSignal, appServerLost.signal, activePrompt.subagentRelease.signal]);
         activePrompt.pendingInsertion = insertion;
         const clearRecoveredSessionFailure = async (handler: CodexEventHandler): Promise<void> => {
             await handler.completeSuccessfulTurn(sessionState.currentTurnId);
@@ -6169,15 +6171,21 @@ export class CodexAcpServer {
             );
             eventHandler = promptEventHandler;
             const permissionLifecycle = this.permissionLifecycleContext(sessionState);
-            const permissionContext = this.subagentProtocol === "air"
-                ? permissionLifecycle.beginLegacyPrompt() : permissionLifecycle.beginPrompt();
+            const permissionContext = permissionLifecycle.beginPrompt();
             const toolCallRenderer = new AcpToolCallRenderer(this.capabilities);
-            const promptInteractions = this.promptInteractions(interactionConnection, permissionContext, toolCallRenderer,
-                activePrompt.interactionSignal);
-            const backgroundInteractions = this.promptInteractions(interactionConnection, permissionContext, toolCallRenderer);
-            const interactionsFor = (sessionId: string) => sessionState.subagents instanceof CodexSubagentEventRouter
-                && sessionState.subagents.backgroundSessionIds().has(sessionId) ? backgroundInteractions : promptInteractions;
-            const {approvals: approvalHandler, elicitations: elicitationHandler} = promptInteractions;
+            const approvalHandler = new CodexApprovalHandler(
+                interactionConnection,
+                permissionContext,
+                activePrompt.interactionSignal,
+                toolCallRenderer,
+            );
+            const elicitationHandler = new CodexElicitationHandler(
+                interactionConnection,
+                permissionContext,
+                this.clientCapabilities,
+                activePrompt.interactionSignal,
+                toolCallRenderer,
+            );
             const protocol = this.subagentProtocol;
             const resolvePendingInsertion = async (): Promise<void> => {
                 const pendingInsertion = activePrompt.pendingInsertion;
@@ -6208,11 +6216,6 @@ export class CodexAcpServer {
                     }
                     if (protocol === "hidden") {
                         event = {...event, params: {...event.params, threadId: params.sessionId}} as ServerNotification;
-                    } else {
-                        const childSessionId = subagents.notificationSessionId(event);
-                        if (childSessionId !== params.sessionId && childSessionId !== threadId) {
-                            event = {...event, params: {...event.params, threadId: childSessionId}} as ServerNotification;
-                        }
                     }
                 }
                 permissionContext.handleNotification(event);
@@ -6248,8 +6251,8 @@ export class CodexAcpServer {
                         await this.trackCodexTurnCompletion(sessionState, event, promptEventHandler);
                     }
                 },
-                this.routeChildApprovals(sessionId => interactionsFor(sessionId).approvals),
-                this.routeChildElicitations(sessionId => interactionsFor(sessionId).elicitations),
+                this.routeChildApprovals(approvalHandler),
+                this.routeChildElicitations(elicitationHandler),
                 protocol,
                 observe,
                 childThreadId => promptEventHandler.waitForNativeSubagentSession(childThreadId),
@@ -6415,6 +6418,7 @@ export class CodexAcpServer {
             const finishModelTurn = async (turn: Turn) => {
                 await promptClient.waitForSessionNotifications(params.sessionId);
                 if (turn.status === "completed") {
+                    if (this.endsTurnsWithLiveSubagents()) this.releaseSubagentWait(params.sessionId);
                     await promptEventHandler.waitForNativeSubagents(subagentWaitSignal);
                     if (activePrompt.interactionSignal.aborted) return cancelledPromptResponse();
                     this.throwIfSubagentWaitLost(appServerLost.signal, sessionState, promptGeneration);
@@ -6527,7 +6531,7 @@ export class CodexAcpServer {
             // A predicted follow-up comes after the answer and is skipped in plan mode.
             if (turnCompleted.turn.status === "completed" && sessionState.collaborationMode !== PLAN_COLLABORATION_MODE) sessionState.promptSuggestions?.onTurnCompleted(sessionState.sessionId, turnCompleted.turn.id);
 
-            preserveSubagents = activePrompt.followUp.signal.aborted;
+            preserveSubagents = activePrompt.subagentRelease.signal.aborted;
             return this.promptResponse(sessionState);
         } catch (caught) {
             const err = this.accountQuota.requestFailure(this.recovery?.mapError(caught, promptClient) ?? caught, sessionState.currentModelId);
@@ -6655,8 +6659,9 @@ export class CodexAcpServer {
     }
 
     /**
-     * The wait for native subagents ended because the app-server died while some still ran: the prompt fails with the
-     * exit. A turn that completed before the app-server died, with no subagent left, still ends normally.
+     * The wait for native subagents ended because the app-server died while foreground ones still ran: the prompt
+     * fails with the exit. A turn that completed before the app-server died, with no foreground subagent left, still
+     * ends normally. The app-server loss handler ends the background ones.
      */
     private throwIfSubagentWaitLost(lost: AbortSignal, sessionState: SessionState, generation: number): void {
         if (this.recovery === null || !lost.aborted) return;
@@ -6709,6 +6714,21 @@ export class CodexAcpServer {
         } catch (error) {
             logger.error("Failed to finish the tool calls of a prompt whose app-server died", error);
         }
+    }
+
+    /** Ends AIR child sessions whose app-server is gone, and everything that they show as running. */
+    private async finishLostSubagents(
+        session: SessionState, subagents: CodexSubagentEventRouter, scope: "background" | "all",
+    ): Promise<void> {
+        const background = subagents.backgroundSessionIds();
+        const sessionIds = subagents.childSessionIds().filter(id => scope === "all" || background.has(id));
+        for (const sessionId of sessionIds) this.clientDelivery.cancelSessionRequests(sessionId);
+        const compactions = sessionIds.flatMap(id => session.compactions.finishOutstanding("failed", id));
+        await this.failUnfinishedToolCalls(sessionIds);
+        for (const {sessionId, update} of compactions) {
+            await new ACPSessionConnection(this.connection, sessionId).update(update);
+        }
+        await subagents.finishOutstanding("failed", scope);
     }
 
     private async failUnfinishedToolCalls(sessionIds: Iterable<string>): Promise<void> {

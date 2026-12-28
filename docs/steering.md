@@ -76,6 +76,10 @@ When legacy AIR subagents are still running after the parent turn ends, the clie
 can submit that prompt before the original response. The adapter completes the
 original prompt and starts the next parent turn while the child sessions continue.
 
+A client that declares the AIR `backgroundSubagents` capability does not get this wait: the
+original response arrives when the parent turn completes. See
+[Turn end](subagent-sessions.md#turn-end).
+
 ## Examples
 
 `examples/steering.ts` drives a multi-step turn and injects a steer part-way through it.

@@ -8,23 +8,11 @@ type FileChangeItem = ThreadItem & {type: "fileChange"};
 /** Session-scoped permission state shared across prompt generations. */
 export class PermissionLifecycleContext {
     private permissionRequestSequence = 0;
-    private legacyContext?: PermissionPromptContext;
 
     constructor(private readonly session: Pick<SessionState, "sessionId">) {}
 
     beginPrompt(): PermissionPromptContext {
         return new PermissionPromptContext(serverName => this.nextStandaloneMcpToolCallId(serverName));
-    }
-
-    /** Legacy child tools can span two parent prompts. Clear only the parent's old items. */
-    beginLegacyPrompt(): PermissionPromptContext {
-        this.legacyContext ??= this.beginPrompt();
-        this.legacyContext.clearThread(this.session.sessionId);
-        return this.legacyContext;
-    }
-
-    finishLegacyChild(sessionId: string): void {
-        this.legacyContext?.clearThread(sessionId);
     }
 
     private nextStandaloneMcpToolCallId(serverName: string): string {
@@ -33,7 +21,7 @@ export class PermissionLifecycleContext {
     }
 }
 
-/** Tool presentation and MCP correlation state, grouped by ACP session. */
+/** Prompt-scoped permission presentation and MCP correlation state. */
 export class PermissionPromptContext {
     private readonly commandNames = new Map<string, Map<string, string>>();
     private readonly startedCommands = new Map<string, Set<string>>();
@@ -51,7 +39,7 @@ export class PermissionPromptContext {
                 this.handleItemCompleted(notification.params.threadId, notification.params.item);
                 return;
             case "turn/completed":
-                this.clearThread(notification.params.threadId);
+                this.clearTransientState(notification.params.threadId);
                 return;
             case "serverRequest/resolved":
                 this.pendingMcpApprovals.delete(notification.params.threadId);
@@ -143,7 +131,7 @@ export class PermissionPromptContext {
         if (byServer.size === 0) this.pendingMcpApprovals.delete(threadId);
     }
 
-    clearThread(threadId: string): void {
+    private clearTransientState(threadId: string): void {
         this.commandNames.delete(threadId);
         this.startedCommands.delete(threadId);
         this.fileChanges.delete(threadId);

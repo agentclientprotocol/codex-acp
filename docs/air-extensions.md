@@ -143,6 +143,7 @@ The `initialize` response carries the agent side of the extension only when the 
           "diffPatch",
           "agentFileChangeReport",
           "nativeSubagentSessions",
+          "backgroundSubagents",
           "asyncTasks",
           "recommendedValue",
           "rawInputRendering",
@@ -177,6 +178,7 @@ A client that is not AIR gets no `jetbrains` key and no `goal` key in the `initi
 | `agentFileChangeReport` | Accepts a report request on `session/prompt` and sends the changed file list. | [Agent file-change report](#agent-file-change-report) |
 | `sessionFailure` | Sends warnings and errors as typed transcript records. | [Session failure](#session-failure) |
 | `nativeSubagentSessions` | Reports a Codex subagent as a native ACP child session. | [Native subagent sessions](#native-subagent-sessions) |
+| `backgroundSubagents` | Answers `session/prompt` when the turn ends, while AIR native child sessions still run. | [Native subagent sessions](#native-subagent-sessions) |
 | `codexHooks` | Lets AIR review and trust startup hooks before it opens a session. | [Hook trust](#hook-trust) |
 | `sessionIndex` | Serves `session/list` as the session index of AIR, as the ACP session list extensions RFD and RFD #2161 describe, adds rename and archive requests, and pushes the changed rows of a cwd to a subscription. | [Session index](#session-index) |
 | `sessionRewind` | Accepts `_session/rewind`, and announces its session cursors with the `rewind` capability. ACP v1 only. | [Session rewind](#session-rewind) |
@@ -1111,6 +1113,9 @@ It sends `subagent_spawned` and `subagent_state_update`.
 - Only that bridge advertises `agentCapabilities.sessionCapabilities.subagents` and `nativeSubagentSessions`.
 - Without either signal, a Codex subagent stays an ordinary tool call.
   Air v1 gets `_meta.jetbrains.air.subagent: true` on a spawn. Another client gets the tool call without `_meta`.
+- By default the adapter answers `session/prompt` only after the child sessions of the turn end.
+  A client that declares `backgroundSubagents` gets the answer as soon as the parent turn completes.
+  The child sessions go on in the background and keep sending updates, permission requests and elicitations.
 
 ## Session index
 

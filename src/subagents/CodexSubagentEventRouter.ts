@@ -100,6 +100,7 @@ export class CodexSubagentEventRouter {
 
     private readonly children = new Map<string, NativeSubagent>();
     private readonly backgroundThreads = new Set<string>();
+    private interactionObserver?: (event: ServerNotification, sessionId: string) => Promise<void>;
     private readonly pendingSpawns = new Map<string, PendingSubagent>();
     private readonly terminalPendingSpawns = new Map<string, EndedSpawn>();
     private readonly waiters = new Set<() => void>();
@@ -133,7 +134,14 @@ export class CodexSubagentEventRouter {
         private readonly rootModels: () => SubagentModels | null,
     ) {}
 
+    setInteractionObserver(observer: (event: ServerNotification, sessionId: string) => Promise<void>): void {
+        this.interactionObserver = observer;
+    }
+
     async handle(notification: ServerNotification): Promise<boolean> {
+        const eventThreadId = (notification.params as {threadId?: unknown}).threadId;
+        const eventChild = typeof eventThreadId === "string" ? this.children.get(eventThreadId) : undefined;
+        if (eventChild) await this.interactionObserver?.(notification, eventChild.sessionId);
         if (notification.method === "thread/started") {
             const thread = notification.params.thread;
             // Every session gets the thread starts of the app-server, so a thread that is not known yet must name
@@ -378,8 +386,8 @@ export class CodexSubagentEventRouter {
     }
 
     /** Wait before replacing the app-server, which would stop all of its children. */
-    async waitForOutstanding(timeoutMs = CodexSubagentEventRouter.DEFAULT_WAIT_TIMEOUT_MS): Promise<boolean> {
-        return await this.waitForChildren("all", timeoutMs) === "settled";
+    async waitForOutstanding(timeoutMs = CodexSubagentEventRouter.DEFAULT_WAIT_TIMEOUT_MS): Promise<void> {
+        await this.waitForChildren("all", timeoutMs);
     }
 
     private async waitForChildren(
