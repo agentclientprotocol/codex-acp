@@ -2,8 +2,7 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import type {AcpClientConnection} from "../ACPSessionConnection";
 import type {CodexAcpClient} from "../CodexAcpClient";
 import {logger} from "../Logger";
-import {sanitizeMcpServerName} from "../McpServerName";
-import {type AcpMcpServer, getMcpServerName} from "../McpServerConfig";
+import {type AcpMcpServer, codexMcpServerName} from "../McpServerConfig";
 import {settledWithin} from "../StdUtils";
 import {AcpToolCallRenderer} from "../tool-calls/AcpToolCallRenderer";
 import type {ClientCapabilities} from "../tool-calls/ClientCapabilities";
@@ -131,7 +130,7 @@ export class McpSessionStartup {
         skippedServers: Array<string>,
         failures: McpStartupResult["failed"],
     ): PendingMcpStartupSession {
-        const requestedServers = new Set(getRequestedMcpServerNames(mcpServers)
+        const requestedServers = new Set(mcpServers.map(codexMcpServerName)
             .filter(server => !skippedServers.includes(server)));
         const failedNames = new Set(failures.map(failure => failure.server));
         const abort = new AbortController();
@@ -212,10 +211,6 @@ export class McpSessionStartup {
             });
         }
     }
-}
-
-export function getRequestedMcpServerNames(mcpServers: Array<AcpMcpServer>): Array<string> {
-    return Array.from(new Set(mcpServers.map(server => sanitizeMcpServerName(getMcpServerName(server)))));
 }
 
 const MCP_STARTUP_AWAIT_TIMEOUT_META_KEY = "mcpStartupAwaitTimeoutMs";

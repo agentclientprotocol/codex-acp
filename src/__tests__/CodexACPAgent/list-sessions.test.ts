@@ -1,335 +1,99 @@
-import { describe, expect, it, vi } from "vitest";
-import type * as acp from "@agentclientprotocol/sdk/unstable";
-import { createCodexMockTestFixture } from "../acp-test-utils";
-import type { Thread } from "../../app-server/v2";
+import {mkdir, mkdtemp, realpath, rm, symlink, unlink} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {describe, expect, it, onTestFinished, vi} from "vitest";
+import {ResponseError} from "vscode-jsonrpc";
+import {connectSession, createThread, cwd, sessionId} from "./v2-prompt-harness";
 
-describe("CodexACPAgent - list sessions", () => {
-    it("should list sessions filtered by cwd", async () => {
-        const fixture = createCodexMockTestFixture();
-        const codexAcpAgent = fixture.getCodexAcpAgent();
-        const codexAcpClient = fixture.getCodexAcpClient();
-        const codexAppServerClient = fixture.getCodexAppServerClient();
+describe("session/list", () => {
+    const project = {...createThread(), id: "sess-1", sessionId: "sess-1", cwd: "/repo/project", preview: "First session"};
 
-        codexAcpClient.readAuthRequirement = vi.fn().mockResolvedValue({required: false, account: null});
+    async function connect(version: 1 | 2 = 1) {
+        const h = await connectSession(version, {openSession: false});
+        onTestFinished(() => h.connection.close());
+        return h;
+    }
 
-        const threadA: Thread = {
-            id: "sess-1",
-            sessionId: "sess-1",
-            parentThreadId: null,
-            threadSource: null,
-            originator: null,
-            forkedFromId: null,
-            preview: "First session",
-            ephemeral: false,
-            modelProvider: "openai",
-            model: null,
-            reasoningEffort: null,
-            createdAt: 100,
-            updatedAt: 200,
-            recencyAt: null,
-            status: { type: "idle" },
-            path: null,
-            cwd: "/repo/project",
-            cliVersion: "0.0.0",
-            section: null,
-            sectionEnteredAt: null,
-            projectId: null,
-            historyMode: "legacy",
-            source: "cli",
-            agentNickname: null,
-            agentRole: null,
-            gitInfo: null,
-            name: null,
-            turns: [],
-        };
-        const threadB: Thread = {
-            id: "sess-2",
-            sessionId: "sess-2",
-            parentThreadId: null,
-            threadSource: null,
-            originator: null,
-            forkedFromId: null,
-            preview: "Other session",
-            ephemeral: false,
-            modelProvider: "openai",
-            model: null,
-            reasoningEffort: null,
-            createdAt: 300,
-            updatedAt: 400,
-            recencyAt: null,
-            status: { type: "idle" },
-            path: null,
-            cwd: "/repo/other",
-            cliVersion: "0.0.0",
-            section: null,
-            sectionEnteredAt: null,
-            projectId: null,
-            historyMode: "legacy",
-            source: "cli",
-            agentNickname: null,
-            agentRole: null,
-            gitInfo: null,
-            name: null,
-            turns: [],
-        };
-
-        codexAppServerClient.threadList = vi.fn().mockResolvedValue({
-            data: [threadA, threadB],
+    it("filters by cwd and preserves the page cursor", async () => {
+        const h = await connect();
+        const list = vi.fn().mockResolvedValue({
+            data: [project, {...createThread(), cwd: "/repo/other"}],
             nextCursor: "next-cursor",
         });
-        codexAppServerClient.threadLoadedList = vi.fn().mockResolvedValue({
-            data: [],
-            nextCursor: null,
-        });
-        codexAppServerClient.threadRead = vi.fn();
+        h.setCodexResponse("thread/list", list);
 
-        const params: acp.ListSessionsRequest = {
-            cwd: "/repo/project",
-            cursor: null,
-        };
-        const response = await codexAcpAgent.listSessions(params);
-
-        expect(codexAppServerClient.threadList).toHaveBeenCalledWith(expect.objectContaining({
+        const response = await h.request("session/list", {cwd: project.cwd});
+        expect(list).toHaveBeenCalledWith(expect.objectContaining({
             sortKey: "recency_at",
-            sourceKinds: [
-                "cli",
-                "vscode",
-                "appServer",
-                "unknown",
-            ],
-            // Codex answers from the state DB instead of scanning every rollout file.
+            sourceKinds: ["cli", "vscode", "appServer", "unknown"],
             useStateDbOnly: true,
         }));
-        await expect(JSON.stringify(response, null, 2)).toMatchFileSnapshot(
-            "data/list-sessions.json"
-        );
+        await expect(JSON.stringify(response, null, 2)).toMatchFileSnapshot("data/list-sessions.json");
+    });
+
+    it.each([1, 2] as const)("lists sessions through a symlink on ACP v%s", async version => {
+        const root = await realpath(await mkdtemp(join(tmpdir(), "codex-acp-list-")));
+        onTestFinished(() => rm(root, {recursive: true, force: true}));
+        const workspace = join(root, "workspace");
+        const alias = join(root, "alias");
+        await mkdir(workspace);
+        await symlink(workspace, alias, "junction");
+
+        const h = await connect(version);
+        h.setCodexResponse("thread/list", async () => ({
+            data: [{...createThread(), cwd: workspace}], nextCursor: null,
+        }));
+        expect((await h.request("session/list", {cwd: alias})).sessions).toMatchObject([{sessionId, cwd: workspace}]);
+        await unlink(alias);
+        expect((await h.request("session/list", {cwd: alias})).sessions).toEqual([]);
+    });
+
+    it.each([1, 2] as const)("reports a rejected Codex cursor as invalid params on ACP v%s", async version => {
+        const h = await connect(version);
+        h.setCodexResponse("thread/list", async () => { throw new ResponseError(-32600, "invalid cursor: bad"); });
+        await expect(h.request("session/list", {cursor: "bad"})).rejects.toMatchObject({code: -32602});
+    });
+
+    it("passes empty cursors through and preserves unrelated list errors", async () => {
+        const h = await connect();
+        const list = vi.fn().mockRejectedValue(new ResponseError(-32600, "invalid sort key"));
+        h.setCodexResponse("thread/list", list);
+        await expect(h.request("session/list", {cursor: ""})).rejects.toMatchObject({code: -32603});
+        expect(list).toHaveBeenCalledWith(expect.objectContaining({cursor: ""}));
     });
 
     it("sends one thread/list request for an empty page", async () => {
-        const fixture = createCodexMockTestFixture();
-        const codexAppServerClient = fixture.getCodexAppServerClient();
-        fixture.getCodexAcpClient().readAuthRequirement = vi.fn().mockResolvedValue({required: false, account: null});
-        codexAppServerClient.threadList = vi.fn().mockResolvedValue({data: [], nextCursor: null});
-        codexAppServerClient.threadLoadedList = vi.fn().mockResolvedValue({data: [], nextCursor: null});
-
-        const response = await fixture.getCodexAcpAgent().listSessions({cwd: "/repo/project", cursor: null});
-
-        expect(response.sessions).toEqual([]);
-        expect(codexAppServerClient.threadList).toHaveBeenCalledTimes(1);
+        const h = await connect();
+        const list = vi.spyOn(h.appServer, "threadList");
+        expect((await h.request("session/list", {cwd: project.cwd})).sessions).toEqual([]);
+        expect(list).toHaveBeenCalledTimes(1);
     });
 
     it("normalizes Windows cwd filters before comparing absolute paths", async () => {
-        const fixture = createCodexMockTestFixture();
-        const codexAcpAgent = fixture.getCodexAcpAgent();
-        const codexAcpClient = fixture.getCodexAcpClient();
-        const codexAppServerClient = fixture.getCodexAppServerClient();
+        const h = await connect();
+        const windows = {...project, cwd: "D:\\workspace\\sample-project\\"};
+        h.setCodexResponse("thread/list", async () => ({
+            data: [windows, {...createThread(), cwd: "D:\\workspace\\other-project"}], nextCursor: null,
+        }));
 
-        codexAcpClient.readAuthRequirement = vi.fn().mockResolvedValue({required: false, account: null});
-
-        const matchingThread: Thread = {
-            id: "sess-win",
-            sessionId: "sess-win",
-            parentThreadId: null,
-            threadSource: null,
-            originator: null,
-            forkedFromId: null,
-            preview: "Windows session",
-            ephemeral: false,
-            modelProvider: "openai",
-            model: null,
-            reasoningEffort: null,
-            createdAt: 100,
-            updatedAt: 200,
-            recencyAt: null,
-            status: { type: "idle" },
-            path: null,
-            cwd: "D:\\workspace\\sample-project\\",
-            cliVersion: "0.0.0",
-            section: null,
-            sectionEnteredAt: null,
-            projectId: null,
-            historyMode: "legacy",
-            source: "cli",
-            agentNickname: null,
-            agentRole: null,
-            gitInfo: null,
-            name: null,
-            turns: [],
-        };
-        const otherThread: Thread = {
-            ...matchingThread,
-            id: "sess-other",
-            sessionId: "sess-other",
-            preview: "Other session",
-            cwd: "D:\\workspace\\other-project",
-        };
-
-        codexAppServerClient.threadList = vi.fn().mockResolvedValue({
-            data: [matchingThread, otherThread],
-            nextCursor: null,
-        });
-
-        const response = await codexAcpAgent.listSessions({
-            cwd: "d:/workspace/sample-project",
-            cursor: null,
-        });
-
-        expect(response.sessions).toEqual([{
-            sessionId: "sess-win",
-            cwd: "D:\\workspace\\sample-project\\",
-            title: "Windows session",
-            updatedAt: "1970-01-01T00:03:20.000Z",
-        }]);
-
-        const basenameResponse = await codexAcpAgent.listSessions({
-            cwd: "sample-project",
-            cursor: null,
-        });
-
-        expect(basenameResponse.sessions.map(session => session.sessionId)).toEqual(["sess-win"]);
+        const response = await h.request("session/list", {cwd: "d:/workspace/sample-project"});
+        expect(response.sessions).toMatchObject([{sessionId: windows.id, cwd: windows.cwd}]);
     });
 
-    it("should prefer the explicit thread name as the session title", async () => {
-        const fixture = createCodexMockTestFixture();
-        const codexAcpAgent = fixture.getCodexAcpAgent();
-        const codexAcpClient = fixture.getCodexAcpClient();
-        const codexAppServerClient = fixture.getCodexAppServerClient();
+    it("prefers the explicit thread name over its preview", async () => {
+        const h = await connect();
+        h.setCodexResponse("thread/list", async () => ({data: [{...project, name: "Saved title"}], nextCursor: null}));
 
-        codexAcpClient.readAuthRequirement = vi.fn().mockResolvedValue({required: false, account: null});
-
-        const thread: Thread = {
-            id: "sess-1",
-            sessionId: "sess-1",
-            parentThreadId: null,
-            threadSource: null,
-            originator: null,
-            forkedFromId: null,
-            preview: "Preview text",
-            ephemeral: false,
-            modelProvider: "openai",
-            model: null,
-            reasoningEffort: null,
-            createdAt: 100,
-            updatedAt: 200,
-            recencyAt: null,
-            status: { type: "idle" },
-            path: null,
-            cwd: "/repo/project",
-            cliVersion: "0.0.0",
-            section: null,
-            sectionEnteredAt: null,
-            projectId: null,
-            historyMode: "legacy",
-            source: "cli",
-            agentNickname: null,
-            agentRole: null,
-            gitInfo: null,
-            name: "Saved title",
-            turns: [],
-        };
-
-        codexAppServerClient.threadList = vi.fn().mockResolvedValue({
-            data: [thread],
-            nextCursor: null,
-        });
-
-        const response = await codexAcpAgent.listSessions({
-            cwd: null,
-            cursor: null,
-        });
-
-        await expect(`${JSON.stringify(response, null, 2)}\n`).toMatchFileSnapshot(
-            "data/list-sessions-thread-name.json"
-        );
+        const response = await h.request("session/list", {cwd: null});
+        await expect(JSON.stringify(response, null, 2) + "\n").toMatchFileSnapshot("data/list-sessions-thread-name.json");
     });
 
     it("includes tracked additional directories for active sessions", async () => {
-        const fixture = createCodexMockTestFixture();
-        const codexAcpAgent = fixture.getCodexAcpAgent();
-        const codexAcpClient = fixture.getCodexAcpClient();
-        const codexAppServerClient = fixture.getCodexAppServerClient();
+        const h = await connect();
+        h.setCodexResponse("thread/list", async () => ({data: [createThread()], nextCursor: null}));
+        await h.request("session/new", {cwd, additionalDirectories: ["/repo/extra"], mcpServers: []});
 
-        vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});
-        vi.spyOn(codexAcpClient, "getAccount").mockResolvedValue({
-            account: null,
-            userId: null,
-            requiresOpenaiAuth: false,
-        });
-        vi.spyOn(codexAcpClient, "newSession").mockResolvedValue({
-            sessionId: "sess-1",
-            currentModelId: "gpt-5[medium]",
-            models: [{
-                id: "gpt-5",
-                model: "gpt-5",
-                upgrade: null,
-                upgradeInfo: null,
-                availabilityNux: null,
-                modelSpecialty: null,
-                multiAgentVersion: null,
-                availableAccessPrograms: null,
-                displayName: "gpt-5",
-                description: "test model",
-                hidden: false,
-                supportedReasoningEfforts: [{reasoningEffort: "medium", description: "balanced"}],
-                defaultReasoningEffort: "medium",
-                inputModalities: ["text"],
-                supportsPersonality: false,
-                additionalSpeedTiers: [],
-                serviceTiers: [],
-                defaultServiceTier: null,
-                isDefault: true,
-            }],
-            collaborationMode: "default",
-            currentServiceTier: null,
-            additionalDirectories: ["/repo/extra"],
-        });
-        const thread: Thread = {
-            id: "sess-1",
-            sessionId: "sess-1",
-            parentThreadId: null,
-            threadSource: null,
-            originator: null,
-            forkedFromId: null,
-            preview: "First session",
-            ephemeral: false,
-            modelProvider: "openai",
-            model: null,
-            reasoningEffort: null,
-            createdAt: 100,
-            updatedAt: 200,
-            recencyAt: null,
-            status: { type: "idle" },
-            path: null,
-            cwd: "/repo/project",
-            cliVersion: "0.0.0",
-            section: null,
-            sectionEnteredAt: null,
-            projectId: null,
-            historyMode: "legacy",
-            source: "cli",
-            agentNickname: null,
-            agentRole: null,
-            gitInfo: null,
-            name: null,
-            turns: [],
-        };
-        vi.spyOn(codexAppServerClient, "threadList").mockResolvedValue({
-            data: [thread],
-            nextCursor: null,
-            backwardsCursor: null,
-        });
-
-        await codexAcpAgent.newSession({
-            cwd: "/repo/project",
-            additionalDirectories: ["/repo/extra"],
-            mcpServers: [],
-        });
-
-        const response = await codexAcpAgent.listSessions({
-            cwd: null,
-            cursor: null,
-        });
-
-        expect(response.sessions[0]?.additionalDirectories).toEqual(["/repo/extra"]);
+        const response = await h.request("session/list", {});
+        expect(response.sessions[0].additionalDirectories).toEqual(["/repo/extra"]);
     });
 });

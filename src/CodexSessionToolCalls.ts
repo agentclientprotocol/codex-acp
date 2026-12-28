@@ -4,7 +4,7 @@ import {commandUsesTerminal} from "./tool-calls/reporters/CommandReporter";
 
 /** Item types tracked as ordinary tool calls, without a separate lifecycle tracker. */
 export const PLAIN_TOOL_CALL_ITEM_TYPES = new Set<ThreadItem["type"]>([
-    "fileChange", "commandExecution", "mcpToolCall", "dynamicToolCall", "webSearch", "imageView", "imageGeneration",
+    "fileChange", "commandExecution", "mcpToolCall", "dynamicToolCall", "webSearch", "sleep", "imageView", "imageGeneration",
 ]);
 
 /**
@@ -24,6 +24,10 @@ export class CodexSessionToolCalls {
 
     complete(itemId: string): void {
         this.open.delete(itemId);
+    }
+
+    isOpen(itemId: string, turnId: string): boolean {
+        return this.open.get(itemId)?.turnId === turnId;
     }
 
     restore(item: ThreadItem, completed: boolean, turnId?: string): void {

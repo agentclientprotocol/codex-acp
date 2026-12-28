@@ -18,7 +18,7 @@ describe.each([1, 2] as const)("non-steerable command completion over ACP v%s", 
         client.emit(itemCompleted({type: "exitedReviewMode", id: "exit", review: "Missing bounds check."}, "review-turn"));
         if (reply !== null) client.emit(itemCompleted({
             type: "agentMessage", id: "reply", text: reply, phase: null,
-            moderation: null, memoryCitation: null, delivery: null, questions: null,
+            moderation: null, memoryCitation: null, fileEnvironment: null, delivery: null, questions: null,
         }, "review-turn"));
         client.emit(turnCompleted("review-turn"));
         await response;

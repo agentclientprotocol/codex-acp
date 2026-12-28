@@ -1,5 +1,4 @@
 import {afterEach, describe, expect, it, vi} from "vitest";
-import {keyedPromptId} from "../../AcpV2Prompt";
 import {
     connectSession, createThread, createTurn, cwd, itemCompleted, sessionId, turnCompleted, turnStarted, userMessageItem,
     type PromptSession,
@@ -84,7 +83,7 @@ describe("ACP v2 keyed prompts", () => {
 
             h.emit(turnCompleted());
             await h.promptRunFinished();
-            await expect(h.request("session/prompt", held)).resolves.toEqual({messageId: keyedPromptId(sessionId, key)});
+            await h.request("session/prompt", held);
             await h.promptRunFinished(1);
             expect(h.turnStartParams).toHaveLength(1);
         },
@@ -109,22 +108,29 @@ describe("ACP v2 keyed prompts", () => {
         await h.promptRunFinished(1);
     });
 
-    it("keeps local-command receipts across an active resume without rerunning the command", async () => {
+    it("reuses a local command's ID until the session closes", async () => {
         h = await connectSession();
         const command = {...params, prompt: [{type: "text", text: "/status"}]};
         const first = await h.request("session/prompt", command);
         await h.promptRunFinished();
         await h.request("session/resume", {sessionId, cwd});
         await expect(h.request("session/prompt", command)).resolves.toEqual(first);
-        expect(h.scopedUpdates.filter(({update}) => update.sessionUpdate === "user_message_chunk")).toHaveLength(1);
+        await h.request("session/close", {sessionId});
+        await h.request("session/resume", {sessionId, cwd});
+        const second = await h.request("session/prompt", command);
+        await h.promptRunFinished(1);
+        expect(second.messageId).not.toBe(first.messageId);
+        expect(h.scopedUpdates.filter(({update}) => update.sessionUpdate === "user_message_chunk"))
+            .toMatchObject([{update: first}, {update: second}]);
         expect(h.turnStartParams).toEqual([]);
     });
 
-    it("fails closed on an unreadable transcript and finds a retained ID when the read recovers", async () => {
+    it("retries a failed history read and finds an ID from an older adapter", async () => {
         h = await connectSession();
         await h.request("session/close", {sessionId});
         await h.request("session/resume", {sessionId, cwd});
-        const messageId = keyedPromptId(sessionId, key);
+        // Older adapters used the hash of the session ID and key without a random suffix.
+        const messageId = "acp-prompt-v1:274e0628c5dd1b2dc7c9bdad4ab98618532986528a95477caf6a4c3524c17d73";
         h.setCodexResponse("thread/read", async () => { throw new Error("History read failed"); });
         await expect(h.request("session/prompt", params)).rejects.toBeDefined();
         expect(h.turnStartParams).toEqual([]);

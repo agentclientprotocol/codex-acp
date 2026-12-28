@@ -133,13 +133,12 @@ describe("ACP v2 aggregate foreground state", () => {
         expect(updates).toEqual([{state: "running"}]);
     });
 
-    it("sends snapshots without replaying completion usage or metadata", async () => {
+    it("sends snapshots without replaying completion metadata", async () => {
         const {foreground, updates} = fixture();
         await foreground.start();
         await foreground.update({
             state: "idle",
             stopReason: "end_turn",
-            usage: {totalTokens: 3, inputTokens: 1, outputTokens: 2},
             _meta: {quota: {total: 3}},
         });
         await foreground.snapshot();

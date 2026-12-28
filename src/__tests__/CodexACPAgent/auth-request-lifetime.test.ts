@@ -29,6 +29,29 @@ describe.each([1, 2] as const)("ACP v%s auth request lifetime", version => {
     const method = version === 1 ? "authenticate" : "auth/login";
     const capabilities = {elicitation: {url: {}}};
 
+    it("sends a sign-out after the auth/status result that was already captured", async () => {
+        const h = await connectSession(version, {openSession: false, codexResponses: {
+            "account/read": async () => ({account: {type: "apiKey"}, userId: null, requiresOpenaiAuth: true}),
+        }});
+        try {
+            await h.request("auth/status", {});
+            const start = h.wireMessages.length;
+            const status = h.agent.authStatus.bind(h.agent);
+            vi.spyOn(h.agent, "authStatus").mockImplementationOnce(async (...args) => {
+                const snapshot = await status(...args);
+                h.emit({method: "account/updated", params: {authMode: null, planType: null, reason: null}});
+                return snapshot;
+            });
+            await h.request("auth/status", {});
+            await vi.waitFor(() => expect(h.wireMessages.slice(start).filter(frame =>
+                "result" in frame || ("method" in frame && frame.method === "auth/status_update"),
+            )).toMatchObject([
+                {result: {state: "authenticated"}},
+                {method: "auth/status_update", params: {state: "unauthenticated"}},
+            ]));
+        } finally { h.connection.close(); }
+    });
+
     it("holds initial auth publication and account events until initialize is written", async () => {
         const writing = deferred();
         const release = deferred();

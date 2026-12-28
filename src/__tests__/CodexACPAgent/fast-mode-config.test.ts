@@ -7,26 +7,21 @@ import {
     setupPromptTestSession,
 } from "../acp-test-utils";
 import {
-    createFastModeConfigOption,
-    FAST_MODE_CONFIG_ID,
-    FAST_MODE_OFF,
-    FAST_MODE_ON,
     type ModelSpeedTiers,
+    SPEED_CONFIG_ID,
+    SPEED_FAST,
+    SPEED_OFF,
+    SPEED_ULTRAFAST,
     type SpeedTier,
-    ULTRAFAST_MODE_CONFIG_ID,
 } from "../../FastModeConfig";
 import {MODEL_CONFIG_ID} from "../../ModelConfigOption";
 
 const ultrafastTier = {id: "ultrafast", name: "Ultrafast", description: "The fastest available responses for latency-sensitive work."};
 
-describe("Fast mode session config", () => {
-    const booleanConfigCapabilities: acp.ClientCapabilities = {
-        session: {
-            configOptions: {
-                boolean: {},
-            },
-        },
-    };
+describe("Speed session config", () => {
+    const speedOption = (options: acp.SessionConfigOption[] | null | undefined) =>
+        options?.find(option => option.id === SPEED_CONFIG_ID);
+    const speedValue = (options: acp.SessionConfigOption[] | null | undefined) => speedOption(options)?.currentValue;
 
     async function createSession(
         currentServiceTier: string | null = null,
@@ -78,57 +73,45 @@ describe("Fast mode session config", () => {
         return {codexAcpAgent: mockFixture.getCodexAcpAgent(), turnStartSpy};
     }
 
-    it("returns the Fast mode config option defaulted to Off for new sessions", async () => {
+    it("returns the Speed select defaulted to Standard for new sessions", async () => {
         const {response} = await createSession();
 
-        expect(response.configOptions).toContainEqual(createFastModeConfigOption(false));
-    });
-
-    it("returns the Fast mode config option as a boolean when the client supports it", async () => {
-        const {response} = await createSession(null, null, booleanConfigCapabilities);
-
-        expect(response.configOptions).toContainEqual(createFastModeConfigOption(false, true));
-        const option = response.configOptions?.find(option => option.id === FAST_MODE_CONFIG_ID);
-        expect(option).toMatchObject({
-            id: FAST_MODE_CONFIG_ID,
-            type: "boolean",
-            currentValue: false,
-        });
-        expect(option).not.toHaveProperty("options");
-    });
-
-    it("keeps the Fast mode select option when boolean support is explicitly absent", async () => {
-        const {response} = await createSession(null, null, {
-            session: {
-                configOptions: {
-                    boolean: null,
-                },
-            },
-        });
-
-        expect(response.configOptions).toContainEqual(createFastModeConfigOption(false));
+        await expect(JSON.stringify(speedOption(response.configOptions), null, 2))
+            .toMatchFileSnapshot("data/speed-select-fast-only.json");
     });
 
     it.each([
-        {serviceTier: "fast", enabled: true},
-        {serviceTier: "priority", enabled: true},
-        {serviceTier: "flex", enabled: false},
-        {serviceTier: null, enabled: false},
-        {serviceTier: "unknown", enabled: false},
-    ])("preserves Fast mode from the app-server tier $serviceTier through the first prompt", async ({serviceTier, enabled}) => {
+        {name: "no capabilities", capabilities: undefined},
+        {name: "boolean support", capabilities: {session: {configOptions: {boolean: {}}}}},
+        {name: "boolean support explicitly absent", capabilities: {session: {configOptions: {boolean: null}}}},
+    ] satisfies {name: string; capabilities: acp.ClientCapabilities | undefined}[])(
+        "returns the Speed option as a select with $name", async ({capabilities}) => {
+            const {response} = await createSession(null, null, capabilities);
+
+            expect(speedOption(response.configOptions)).toMatchObject({type: "select", currentValue: SPEED_OFF});
+            expect(response.configOptions?.some(option => option.id === "ultrafast-mode")).toBe(false);
+        });
+
+    it.each([
+        {serviceTier: "fast", expected: SPEED_FAST},
+        {serviceTier: "priority", expected: SPEED_FAST},
+        {serviceTier: "flex", expected: SPEED_OFF},
+        {serviceTier: null, expected: SPEED_OFF},
+        {serviceTier: "unknown", expected: SPEED_OFF},
+    ])("preserves the speed from the app-server tier $serviceTier through the first prompt", async ({serviceTier, expected}) => {
         const {fixture, response, codexAcpAgent} = await createSession(serviceTier);
         const turnStartSpy = mockPromptTurn(fixture, "session-id");
 
-        expect(response.configOptions).toContainEqual(createFastModeConfigOption(enabled));
+        expect(speedValue(response.configOptions)).toBe(expected);
 
         await codexAcpAgent.prompt({sessionId: "session-id", prompt: [{type: "text", text: "test"}]});
 
         expect(turnStartSpy).toHaveBeenCalledWith(expect.objectContaining({
-            serviceTier: enabled ? "fast" : null,
+            serviceTier: expected === SPEED_FAST ? "fast" : null,
         }));
     });
 
-    it("omits Fast mode config options for JetBrains 2026.1 IntelliJ clients", async () => {
+    it("omits Speed config options for JetBrains 2026.1 IntelliJ clients", async () => {
         const {response, fixture, codexAcpAgent} = await createSession(null, {
             name: "JetBrains.WebStorm",
             version: "2026.1.1",
@@ -139,12 +122,12 @@ describe("Fast mode session config", () => {
         });
 
         expect(response.configOptions).toBeUndefined();
-        await codexAcpAgent.setSessionConfigOption({sessionId: response.sessionId, configId: FAST_MODE_CONFIG_ID, value: FAST_MODE_ON});
+        await codexAcpAgent.setSessionConfigOption({sessionId: response.sessionId, configId: SPEED_CONFIG_ID, value: SPEED_FAST});
         expect(fixture.getAcpConnectionEvents([]).some(event =>
             event.method === "sessionUpdate" && event.args[0]?.update?.sessionUpdate === "config_option_update")).toBe(false);
     });
 
-    it("omits Fast mode config options for JetBrains 2026.1 clients by name", async () => {
+    it("omits Speed config options for JetBrains 2026.1 clients by name", async () => {
         const {response} = await createSession(null, {
             name: "JetBrains.IDE",
             version: "2026.1",
@@ -154,7 +137,7 @@ describe("Fast mode session config", () => {
         expect(response.configOptions).toBeUndefined();
     });
 
-    it("keeps Fast mode config options for JetBrains clients outside 2026.1", async () => {
+    it("keeps Speed config options for JetBrains clients outside 2026.1", async () => {
         const {response} = await createSession(null, {
             name: "JetBrains.WebStorm",
             version: "2026.2.0",
@@ -164,10 +147,10 @@ describe("Fast mode session config", () => {
             },
         });
 
-        expect(response.configOptions).toContainEqual(createFastModeConfigOption(false));
+        expect(speedValue(response.configOptions)).toBe(SPEED_OFF);
     });
 
-    it("keeps Fast mode config options for non-JetBrains 2026.1 clients", async () => {
+    it("keeps Speed config options for non-JetBrains 2026.1 clients", async () => {
         const {response} = await createSession(null, {
             name: "VSCode",
             version: "2026.1.1",
@@ -177,64 +160,51 @@ describe("Fast mode session config", () => {
             },
         });
 
-        expect(response.configOptions).toContainEqual(createFastModeConfigOption(false));
+        expect(speedValue(response.configOptions)).toBe(SPEED_OFF);
     });
 
-    it("toggles Fast mode through session config options", async () => {
-        const {codexAcpAgent} = await createSession();
+    it("switches between Standard, Fast and Ultrafast", async () => {
+        const {codexAcpAgent} = await createSession("fast", null, undefined, "ultrafast-model");
+        const select = (value: string) =>
+            codexAcpAgent.setSessionConfigOption({sessionId: "session-id", configId: SPEED_CONFIG_ID, value});
 
-        const onResponse = await codexAcpAgent.setSessionConfigOption({
-            sessionId: "session-id",
-            configId: FAST_MODE_CONFIG_ID,
-            value: FAST_MODE_ON,
-        });
-        expect(onResponse.configOptions).toContainEqual(createFastModeConfigOption(true));
+        expect(speedValue((await select(SPEED_ULTRAFAST)).configOptions)).toBe(SPEED_ULTRAFAST);
+        expect(codexAcpAgent.getSessionState("session-id").speedTier).toBe("ultrafast");
+
+        expect(speedValue((await select(SPEED_FAST)).configOptions)).toBe(SPEED_FAST);
         expect(codexAcpAgent.getSessionState("session-id").speedTier).toBe("fast");
 
-        const offResponse = await codexAcpAgent.setSessionConfigOption({
-            sessionId: "session-id",
-            configId: FAST_MODE_CONFIG_ID,
-            value: FAST_MODE_OFF,
-        });
-        expect(offResponse.configOptions).toContainEqual(createFastModeConfigOption(false));
+        expect(speedValue((await select(SPEED_OFF)).configOptions)).toBe(SPEED_OFF);
         expect(codexAcpAgent.getSessionState("session-id").speedTier).toBeNull();
     });
 
-    it("toggles Fast mode through boolean session config options", async () => {
-        const {codexAcpAgent} = await createSession(null, null, booleanConfigCapabilities);
+    it.each([
+        {value: "turbo"},
+        {value: "On"},
+        {value: 1},
+        {value: null},
+        // Values of the former Fast mode toggle.
+        {value: "on"},
+        {type: "boolean", value: true},
+        {type: "boolean", value: false},
+    ])("rejects the invalid speed value $value", async entry => {
+        const {codexAcpAgent} = await createSession("fast");
 
-        const onResponse = await codexAcpAgent.setSessionConfigOption({
+        await expect(codexAcpAgent.setSessionConfigOption({
             sessionId: "session-id",
-            configId: FAST_MODE_CONFIG_ID,
-            type: "boolean",
-            value: true,
-        });
-        expect(onResponse.configOptions).toContainEqual(createFastModeConfigOption(true, true));
+            configId: SPEED_CONFIG_ID,
+            ...entry,
+        } as acp.SetSessionConfigOptionRequest)).rejects.toMatchObject({code: -32602});
         expect(codexAcpAgent.getSessionState("session-id").speedTier).toBe("fast");
-
-        const offResponse = await codexAcpAgent.setSessionConfigOption({
-            sessionId: "session-id",
-            configId: FAST_MODE_CONFIG_ID,
-            type: "boolean",
-            value: false,
-        });
-        expect(offResponse.configOptions).toContainEqual(createFastModeConfigOption(false, true));
-        expect(codexAcpAgent.getSessionState("session-id").speedTier).toBeNull();
     });
 
-    it("rejects unknown Fast mode config ids and values", async () => {
+    it("rejects unknown config ids", async () => {
         const {codexAcpAgent} = await createSession();
 
         await expect(codexAcpAgent.setSessionConfigOption({
             sessionId: "session-id",
             configId: "unknown-config",
-            value: FAST_MODE_ON,
-        })).rejects.toThrow();
-
-        await expect(codexAcpAgent.setSessionConfigOption({
-            sessionId: "session-id",
-            configId: FAST_MODE_CONFIG_ID,
-            value: "turbo",
+            value: SPEED_FAST,
         })).rejects.toThrow();
     });
 
@@ -255,35 +225,29 @@ describe("Fast mode session config", () => {
         expect(turnStartSpy).toHaveBeenCalledWith(expect.objectContaining({serviceTier: sent}));
     });
 
-    it("lists Ultrafast next to Fast for a model whose catalog offers it", async () => {
+    it("lists Ultrafast in the Speed select for a model whose catalog offers it", async () => {
         const {response} = await createSession("ultrafast", null, undefined, "ultrafast-model");
 
         await expect(JSON.stringify(response.configOptions?.filter(option => option.category === "speed"), null, 2))
-            .toMatchFileSnapshot("data/ultrafast-mode-select.json");
+            .toMatchFileSnapshot("data/speed-select-ultrafast.json");
     });
 
     it.each([
-        {serviceTier: "ultrafast", fast: false, ultrafast: true},
-        {serviceTier: "priority", fast: true, ultrafast: false},
-        {serviceTier: null, fast: false, ultrafast: false},
-    ])("restores the $serviceTier tier of an Ultrafast-capable model through the first prompt", async ({serviceTier, fast, ultrafast}) => {
-        const {fixture, response, codexAcpAgent} = await createSession(
-            serviceTier, null, booleanConfigCapabilities, "ultrafast-model");
+        {serviceTier: "ultrafast", expected: SPEED_ULTRAFAST, sent: "ultrafast"},
+        {serviceTier: "priority", expected: SPEED_FAST, sent: "fast"},
+        {serviceTier: null, expected: SPEED_OFF, sent: null},
+    ])("restores the $serviceTier tier of an Ultrafast-capable model through the first prompt", async ({serviceTier, expected, sent}) => {
+        const {fixture, response, codexAcpAgent} = await createSession(serviceTier, null, undefined, "ultrafast-model");
         const turnStartSpy = mockPromptTurn(fixture, "session-id");
 
-        expect(response.configOptions).toEqual(expect.arrayContaining([
-            expect.objectContaining({id: FAST_MODE_CONFIG_ID, currentValue: fast}),
-            expect.objectContaining({id: ULTRAFAST_MODE_CONFIG_ID, currentValue: ultrafast}),
-        ]));
+        expect(speedValue(response.configOptions)).toBe(expected);
 
         await codexAcpAgent.prompt({sessionId: "session-id", prompt: [{type: "text", text: "test"}]});
 
-        expect(turnStartSpy).toHaveBeenCalledWith(expect.objectContaining({
-            serviceTier: ultrafast ? "ultrafast" : fast ? "fast" : null,
-        }));
+        expect(turnStartSpy).toHaveBeenCalledWith(expect.objectContaining({serviceTier: sent}));
     });
 
-    it("removes the Fast mode config option when switching to a non-fast model via session_config", async () => {
+    it("removes the Speed option when switching to a model without speeds via session_config", async () => {
         const {codexAcpAgent} = await createSession("fast");
 
         const fastResponse = await codexAcpAgent.setSessionConfigOption({
@@ -291,17 +255,34 @@ describe("Fast mode session config", () => {
             configId: MODEL_CONFIG_ID,
             value: "fast-model",
         });
-        expect(fastResponse.configOptions?.some(o => o.id === FAST_MODE_CONFIG_ID)).toBe(true);
+        expect(speedOption(fastResponse.configOptions)).toBeDefined();
 
         const slowResponse = await codexAcpAgent.setSessionConfigOption({
             sessionId: "session-id",
             configId: MODEL_CONFIG_ID,
             value: "slow-model",
         });
-        expect(slowResponse.configOptions?.some(o => o.id === FAST_MODE_CONFIG_ID)).toBe(false);
+        expect(speedOption(slowResponse.configOptions)).toBeUndefined();
     });
 
-    it("keeps Fast mode selected across model switches but stops applying it for non-fast models", async () => {
+    it("shows Standard while the model hides the selected speed and restores it on a model that offers it", async () => {
+        const {codexAcpAgent} = await createSession("ultrafast", null, undefined, "ultrafast-model");
+        const setModel = (value: string) =>
+            codexAcpAgent.setSessionConfigOption({sessionId: "session-id", configId: MODEL_CONFIG_ID, value});
+
+        const fastOnly = speedOption((await setModel("fast-model")).configOptions);
+        expect(fastOnly).toMatchObject({currentValue: SPEED_OFF});
+        expect(fastOnly).toHaveProperty("options", [
+            expect.objectContaining({value: SPEED_OFF}),
+            expect.objectContaining({value: SPEED_FAST}),
+        ]);
+        expect(codexAcpAgent.getSessionState("session-id").speedTier).toBe("ultrafast");
+
+        expect(speedValue((await setModel("slow-model")).configOptions)).toBeUndefined();
+        expect(speedValue((await setModel("ultrafast-model")).configOptions)).toBe(SPEED_ULTRAFAST);
+    });
+
+    it("keeps Fast selected across model switches but stops applying it for non-fast models", async () => {
         const {codexAcpAgent, codexAcpClient, fixture} = await createSession("fast");
         const slowModel = createTestModel({id: "slow-model"});
         vi.spyOn(codexAcpClient, "fetchAvailableModels").mockResolvedValue([slowModel]);

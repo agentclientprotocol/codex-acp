@@ -1,5 +1,5 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {CommandExecutionApprovalRequest} from '../../CodexAppServerClient';
+import {CommandExecutionApprovalRequest, FileChangeApprovalRequest} from '../../CodexAppServerClient';
 import type {CommandExecutionRequestApprovalParams} from '../../app-server/v2';
 import {
     sessionId,
@@ -7,11 +7,14 @@ import {
     cwd,
     codexResponse,
     connectSession,
+    createThread,
     userMessageItem,
+    itemStarted,
     itemCompleted,
     turnStarted,
     turnCompleted,
     agentMessageDelta,
+    runTurn,
     settle,
     stateUpdates,
     type PromptSession,
@@ -210,6 +213,39 @@ describe('agent-initiated Codex turns over ACP v2', () => {
         await expect(approval).resolves.toEqual({decision: "cancel"});
         await vi.waitFor(() => expect(signal.aborted).toBe(true));
         answer();
+    });
+
+    it.each([1, 2] as const)('still asks for approvals and cancels an unowned turn after two resumes on v%i', async version => {
+        const client = await connectSession(version, {
+            onRequestPermission: async () => ({outcome: {outcome: "selected", optionId: "allow_once"}}),
+        });
+        closeClient = () => client.connection.close();
+        await runTurn(client, turnId);
+        client.emit(turnStarted("goal"));
+        await client.waitForNotifications();
+        client.setCodexResponse("thread/resume", async () => ({
+            ...codexResponse("thread/resume") as object,
+            thread: {...createThread(), status: {type: "active", activeFlags: []}},
+        }));
+        for (let i = 0; i < 2; i++) await client.request("session/resume", {sessionId, cwd, mcpServers: []});
+        const start = client.transcript.length;
+
+        client.emit(itemStarted({
+            type: "fileChange", id: "edit-item-1", status: "inProgress",
+            changes: [{path: "/workspace/new.txt", kind: {type: "add"}, diff: "new"}],
+        }, "goal"));
+        const answer = await client.triggerApproval(FileChangeApprovalRequest.method, {
+            threadId: sessionId, turnId: "goal", itemId: "edit-item-1", startedAtMs: 0,
+        });
+
+        expect(answer).toEqual({decision: "accept"});
+        const transcript = client.transcript.slice(start);
+        const [request] = transcript.flatMap(entry => "permissionRequest" in entry ? [entry.permissionRequest] : []);
+        expect(JSON.stringify(request)).toContain("/workspace/new.txt");
+        expect(stateUpdates(transcript)).toEqual(version === 2 ? [{state: "requires_action"}] : []);
+
+        await client.cancel();
+        await vi.waitFor(() => expect(client.turnInterruptCalls()).toEqual([{threadId: sessionId, turnId: "goal"}]));
     });
 
     it('resumes an unowned turn only after the runtime confirms progress following a permission answer', async () => {

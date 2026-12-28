@@ -1,12 +1,12 @@
-import type {SessionConfigOption} from "@agentclientprotocol/sdk/unstable";
-import type * as acp from "@agentclientprotocol/sdk/unstable";
+import type {SessionConfigOption, SessionConfigSelectOption} from "@agentclientprotocol/sdk/unstable";
 import type {Model, ModelServiceTier} from "./app-server/v2";
 
-export const FAST_MODE_CONFIG_ID = "fast-mode";
-export const ULTRAFAST_MODE_CONFIG_ID = "ultrafast-mode";
-export const FAST_MODE_CATEGORY = "speed";
-export const FAST_MODE_ON = "on";
-export const FAST_MODE_OFF = "off";
+/** Keeps the id of the former Fast mode toggle. */
+export const SPEED_CONFIG_ID = "fast-mode";
+export const SPEED_CATEGORY = "speed";
+export const SPEED_OFF = "off";
+export const SPEED_FAST = "fast";
+export const SPEED_ULTRAFAST = "ultrafast";
 
 const FAST_MODE_DESCRIPTION = "1.5x speed, increased usage";
 const ULTRAFAST_MODE_DESCRIPTION = "The fastest available responses for latency-sensitive work.";
@@ -53,65 +53,45 @@ export function resolveServiceTier(speedTier: SpeedTier | null, supported: Model
     }
 }
 
-/** Turning a speed on replaces the other one. Turning it off only clears that speed. */
-export function changeSpeedTier(current: SpeedTier | null, tier: SpeedTier, enabled: boolean): SpeedTier | null {
-    if (enabled) return tier;
-    return current === tier ? null : current;
-}
-
-export function clientSupportsBooleanConfigOptions(clientCapabilities?: acp.ClientCapabilities | null): boolean {
-    return clientCapabilities?.session?.configOptions?.boolean != null;
-}
-
-export function createFastModeConfigOption(fastModeEnabled: boolean, useBooleanConfigOption = false): SessionConfigOption {
-    return createSpeedConfigOption(FAST_MODE_CONFIG_ID, "Fast mode", FAST_MODE_DESCRIPTION, fastModeEnabled, useBooleanConfigOption);
-}
-
-export function createUltrafastModeConfigOption(
-    enabled: boolean,
-    tier: ModelServiceTier,
-    useBooleanConfigOption = false,
-): SessionConfigOption {
-    const description = tier.description || ULTRAFAST_MODE_DESCRIPTION;
-    return createSpeedConfigOption(ULTRAFAST_MODE_CONFIG_ID, "Ultrafast mode", description, enabled, useBooleanConfigOption);
-}
-
-function createSpeedConfigOption(
-    id: string,
-    name: string,
-    description: string,
-    enabled: boolean,
-    useBooleanConfigOption: boolean,
-): SessionConfigOption {
-    if (useBooleanConfigOption) {
-        return {
-            id,
-            name,
-            description,
-            category: FAST_MODE_CATEGORY,
-            type: "boolean",
-            currentValue: enabled,
-        };
+/** Parses a value for the speed option. Returns undefined for a value that names no speed. */
+export function parseSpeedValue(value: unknown): SpeedTier | null | undefined {
+    switch (value) {
+        case SPEED_OFF:
+            return null;
+        case SPEED_FAST:
+            return "fast";
+        case SPEED_ULTRAFAST:
+            return "ultrafast";
+        default:
+            return undefined;
     }
+}
 
+/** The speed option, or null when the model offers no speed beyond the default. */
+export function createSpeedConfigOption(speedTier: SpeedTier | null, supported: ModelSpeedTiers): SessionConfigOption | null {
+    if (!supported.fast && !supported.ultrafast) return null;
+    const options: SessionConfigSelectOption[] = [
+        {value: SPEED_OFF, name: "Standard", description: "Default speed, normal usage"},
+    ];
+    if (supported.fast) {
+        options.push({value: SPEED_FAST, name: "Fast", description: FAST_MODE_DESCRIPTION});
+    }
+    if (supported.ultrafast) {
+        options.push({
+            value: SPEED_ULTRAFAST,
+            name: "Ultrafast",
+            description: supported.ultrafast.description || ULTRAFAST_MODE_DESCRIPTION,
+        });
+    }
+    // A selected speed that the model does not offer stays selected but is not sent, so it shows as the default.
+    const effective = speedTier !== null && supported[speedTier] ? speedTier : null;
     return {
-        id,
-        name,
-        description,
-        category: FAST_MODE_CATEGORY,
+        id: SPEED_CONFIG_ID,
+        name: "Speed",
+        description: "Response speed and usage",
+        category: SPEED_CATEGORY,
         type: "select",
-        currentValue: enabled ? FAST_MODE_ON : FAST_MODE_OFF,
-        options: [
-            {
-                value: FAST_MODE_OFF,
-                name: "Off",
-                description: "Default speed, normal usage",
-            },
-            {
-                value: FAST_MODE_ON,
-                name: "On",
-                description,
-            },
-        ],
+        currentValue: effective ?? SPEED_OFF,
+        options,
     };
 }

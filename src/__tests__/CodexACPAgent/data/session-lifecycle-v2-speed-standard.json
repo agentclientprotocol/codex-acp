@@ -1,0 +1,20 @@
+{
+  "currentValue": "off",
+  "options": [
+    {
+      "value": "off",
+      "name": "Standard",
+      "description": "Default speed, normal usage"
+    },
+    {
+      "value": "fast",
+      "name": "Fast",
+      "description": "1.5x speed, increased usage"
+    }
+  ],
+  "type": "select",
+  "configId": "fast-mode",
+  "name": "Speed",
+  "description": "Response speed and usage",
+  "category": "speed"
+}

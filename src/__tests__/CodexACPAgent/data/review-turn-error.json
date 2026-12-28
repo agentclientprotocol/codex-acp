@@ -9,13 +9,11 @@
     }
   ],
   "response": {
-    "stopReason": "end_turn",
-    "usage": null,
-    "_meta": {
-      "quota": {
-        "token_count": null,
-        "model_usage": []
-      }
-    }
+    "code": -32603,
+    "data": {
+      "message": "Codex turn failed.",
+      "codexErrorInfo": "serverOverloaded"
+    },
+    "name": "RequestError"
   }
 }

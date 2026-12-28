@@ -7,71 +7,57 @@ import {CommandReporter} from "../../tool-calls/reporters/CommandReporter";
 import {McpStartupReporter} from "../../tool-calls/reporters/McpStartupReporter";
 import {createCodexMockTestFixture, createTestSessionState, setupPromptAndSendNotifications} from "../acp-test-utils";
 
-type CommandItem = ThreadItem & {type: "commandExecution"};
+const runningCommand: Extract<ThreadItem, {type: "commandExecution"}> = {
+    type: "commandExecution",
+    id: "cmd-1",
+    pluginId: null,
+    scriptPath: null,
+    command: "ls",
+    cwd: "/workspace",
+    processId: null,
+    source: "agent",
+    status: "inProgress",
+    commandActions: [],
+    aggregatedOutput: null,
+    exitCode: null,
+    durationMs: null,
+};
+const finishedCommand = {
+    ...runningCommand,
+    status: "completed" as const,
+    aggregatedOutput: "a.txt\nb.txt\n",
+    exitCode: 0,
+    durationMs: 1,
+};
 
-function command(overrides: Partial<CommandItem> = {}): CommandItem {
-    return {
-        type: "commandExecution",
-        id: "cmd-1",
-        pluginId: null,
-        scriptPath: null,
-        command: "ls",
-        cwd: "/workspace",
-        processId: null,
-        source: "agent",
-        status: "completed",
-        commandActions: [],
-        aggregatedOutput: "a.txt\nb.txt\n",
-        exitCode: 0,
-        durationMs: 1,
-        ...overrides,
-    };
-}
+describe("command output at exit", () => {
+    it.each([
+        ["AIR", ClientCapabilities.from({_meta: {terminal_output_delta: true, jetbrains: {air: {version: 1}}}})],
+        ["the default client", ClientCapabilities.DEFAULT],
+    ] as const)("replaces partial output with the full text for %s", (_, capabilities) => {
+        const reporter = new CommandReporter();
+        const renderer = new AcpToolCallRenderer(capabilities);
+        reporter.started(runningCommand);
+        const chunk = renderer.render(reporter.outputDelta(runningCommand.id, "b.txt\n"));
 
-function occurrences(value: unknown, text: string): number {
-    const serialized = typeof value === "string" ? value : JSON.stringify(value);
-    return serialized.split(JSON.stringify(text).slice(1, -1)).length - 1;
-}
-
-const DELTA_CLIENT = ClientCapabilities.from({_meta: {terminal_output_delta: true, jetbrains: {air: {version: 1}}}});
-const ZED_CLIENT = ClientCapabilities.from({_meta: {terminal_output: true}});
-
-function completion(item: CommandItem, capabilities: ClientCapabilities) {
-    const reporter = new CommandReporter();
-    reporter.started({...item, status: "inProgress"});
-    return new AcpToolCallRenderer(capabilities).render(reporter.completed(item));
-}
-
-describe("command output is sent once", () => {
-    it("sends the output as terminal_output_delta to AIR", () => {
-        expect(completion(command(), DELTA_CLIENT)).toEqual({
+        expect(chunk._meta).toMatchObject({terminal_output_delta: {data: "b.txt\n"}});
+        expect(renderer.render(reporter.completed(finishedCommand))).toEqual({
             sessionUpdate: "tool_call_update",
             toolCallId: "cmd-1",
             status: "completed",
-            _meta: {
-                terminal_output_delta: {data: "a.txt\nb.txt\n", terminal_id: "cmd-1"},
-                terminal_exit: {exit_code: 0, signal: null, terminal_id: "cmd-1"},
-            },
+            content: [{type: "content", content: {type: "text", text: "a.txt\nb.txt\n"}}],
+            _meta: {terminal_exit: {exit_code: 0, signal: null, terminal_id: "cmd-1"}},
         });
     });
 
-    it("keeps the Zed terminal conventions for a client without output deltas", () => {
-        const renderer = new AcpToolCallRenderer(ZED_CLIENT);
+    it("omits both streamed and final output when AIR has not requested terminal output", () => {
+        const capabilities = ClientCapabilities.from({_meta: {jetbrains: {air: {version: 1}}}});
+        const renderer = new AcpToolCallRenderer(capabilities);
         const reporter = new CommandReporter();
-        const start = renderer.render(reporter.started(command({status: "inProgress", aggregatedOutput: null, exitCode: null})));
-        const chunk = renderer.render(reporter.outputDelta("cmd-1", "a.txt\nb.txt\n")!);
-        const end = renderer.render(reporter.completed(command()));
+        reporter.started(runningCommand);
 
-        expect(start).toMatchObject({
-            content: [{type: "terminal", terminalId: "cmd-1"}],
-            _meta: {terminal_info: {cwd: "/workspace", terminal_id: "cmd-1"}},
-        });
-        expect(chunk).toEqual({
-            sessionUpdate: "tool_call_update",
-            toolCallId: "cmd-1",
-            _meta: {terminal_output: {data: "a.txt\nb.txt\n", terminal_id: "cmd-1"}},
-        });
-        expect(end).toEqual({
+        expect(renderer.render(reporter.outputDelta(runningCommand.id, "b.txt\n"))._meta).toBeUndefined();
+        expect(renderer.render(reporter.completed(finishedCommand))).toEqual({
             sessionUpdate: "tool_call_update",
             toolCallId: "cmd-1",
             status: "completed",
@@ -79,137 +65,17 @@ describe("command output is sent once", () => {
         });
     });
 
-    it("sends no output of a file read to AIR, which shows the viewed file", () => {
-        const update = completion(command({
-            commandActions: [{type: "read", command: "cat a.txt", name: "a.txt", path: "/workspace/a.txt"}],
-        }), DELTA_CLIENT);
-
-        expect(update).toEqual({
-            sessionUpdate: "tool_call_update",
-            toolCallId: "cmd-1",
-            status: "completed",
-        });
-    });
-
-    it("sends the output of a list to AIR once in rawOutput", () => {
-        const update = completion(command({
-            commandActions: [{type: "listFiles", command: "ls", path: "/workspace"}],
-        }), DELTA_CLIENT);
-
-        expect(update).toEqual({
-            sessionUpdate: "tool_call_update",
-            toolCallId: "cmd-1",
-            status: "completed",
-            rawOutput: "a.txt\nb.txt\n",
-        });
-    });
-
-    it("sends the output of a read command to Zed once as content text, because Zed has no chunk channel for it", () => {
-        const update = completion(command({
-            commandActions: [{type: "read", command: "cat a.txt", name: "a.txt", path: "/workspace/a.txt"}],
-        }), ZED_CLIENT);
-
-        expect(update).toEqual({
-            sessionUpdate: "tool_call_update",
-            toolCallId: "cmd-1",
-            status: "completed",
-            content: [{type: "content", content: {type: "text", text: "a.txt\nb.txt\n"}}],
-            rawOutput: {exit_code: 0},
-        });
-    });
-
-    it("sends stdin as terminal_input and not as output", () => {
-        const renderer = new AcpToolCallRenderer(DELTA_CLIENT);
+    it("sends the final output to Zed when only stdin was streamed", () => {
+        const renderer = new AcpToolCallRenderer(ClientCapabilities.from({_meta: {terminal_output: true}}));
         const reporter = new CommandReporter();
-        reporter.started(command({status: "inProgress"}));
+        reporter.started(runningCommand);
+        reporter.terminalInput(runningCommand.id, "yes");
 
-        expect(renderer.render(reporter.terminalInput("cmd-1", "yes")!)).toEqual({
-            sessionUpdate: "tool_call_update",
-            toolCallId: "cmd-1",
-            _meta: {terminal_input: {data: "yes", terminal_id: "cmd-1"}},
-        });
-    });
-
-    it("sends the live output only as streamed deltas", async () => {
-        const fixture = createCodexMockTestFixture();
-        const sessionId = "command-once";
-        await setupPromptAndSendNotifications(
-            fixture,
-            sessionId,
-            createTestSessionState({sessionId, clientCapabilities: DELTA_CLIENT}),
-            liveCommand(sessionId),
-        );
-
-        const dump = fixture.getAcpConnectionDump([]);
-        expect(occurrences(dump, "a.txt\nb.txt\n")).toBe(1);
-        expect(dump).toContain("terminal_output_delta");
-        expect(dump).not.toContain("formatted_output");
-        expect(dump).not.toContain("exit_code\": 0,\n        \"formatted");
-    });
-
-    it("sends the live output of Zed only as terminal_output chunks", async () => {
-        const fixture = createCodexMockTestFixture();
-        const sessionId = "command-once-zed";
-        await setupPromptAndSendNotifications(
-            fixture,
-            sessionId,
-            createTestSessionState({sessionId, clientCapabilities: ZED_CLIENT}),
-            liveCommand(sessionId),
-        );
-
-        const dump = fixture.getAcpConnectionDump([]);
-        expect(occurrences(dump, "a.txt\nb.txt\n")).toBe(1);
-        expect(dump).toContain("\"terminal_output\"");
-        expect(dump).toContain("terminal_exit");
-        expect(dump).not.toContain("formatted_output");
-        expect(dump).not.toContain("terminal_output_delta");
-    });
-
-    it("sends no output of a live file read to AIR, neither as chunks nor at the end", async () => {
-        const fixture = createCodexMockTestFixture();
-        const sessionId = "read-once";
-        const read = {commandActions: [{type: "read" as const, command: "cat a.txt", name: "a.txt", path: "/workspace/a.txt"}]};
-        await setupPromptAndSendNotifications(
-            fixture,
-            sessionId,
-            createTestSessionState({sessionId, clientCapabilities: DELTA_CLIENT}),
-            liveCommand(sessionId, read),
-        );
-
-        const dump = fixture.getAcpConnectionDump([]);
-        expect(occurrences(dump, "a.txt\nb.txt\n")).toBe(0);
-        expect(dump).not.toContain("terminal_output_delta");
-        expect(dump).not.toContain("\"rawOutput\"");
-    });
-
-    it("sends the output of a command that got stdin and no output chunk at the end", () => {
-        const renderer = new AcpToolCallRenderer(ZED_CLIENT);
-        const reporter = new CommandReporter();
-        reporter.started(command({status: "inProgress", aggregatedOutput: null, exitCode: null}));
-        renderer.render(reporter.terminalInput("cmd-1", "yes"));
-
-        expect(renderer.render(reporter.completed(command()))._meta).toMatchObject({
+        expect(renderer.render(reporter.completed(finishedCommand))._meta).toMatchObject({
             terminal_output: {data: "a.txt\nb.txt\n", terminal_id: "cmd-1"},
         });
     });
 });
-
-function liveCommand(sessionId: string, overrides: Partial<CommandItem> = {}): ServerNotification[] {
-    return [
-        {
-            method: "item/started",
-            params: {threadId: sessionId, turnId: "turn-1", startedAtMs: 0, item: command({status: "inProgress", aggregatedOutput: null, exitCode: null, ...overrides})},
-        },
-        {
-            method: "item/commandExecution/outputDelta",
-            params: {threadId: sessionId, turnId: "turn-1", itemId: "cmd-1", delta: "a.txt\nb.txt\n"},
-        },
-        {
-            method: "item/completed",
-            params: {threadId: sessionId, turnId: "turn-1", completedAtMs: 1, item: command(overrides)},
-        },
-    ];
-}
 
 describe("late output deltas", () => {
     it("drops command and MCP output that arrives after completion", async () => {
@@ -218,11 +84,11 @@ describe("late output deltas", () => {
         const notifications: ServerNotification[] = [
             {
                 method: "item/started",
-                params: {threadId: sessionId, turnId: "turn-1", startedAtMs: 0, item: command({status: "inProgress", aggregatedOutput: null, exitCode: null})},
+                params: {threadId: sessionId, turnId: "turn-1", startedAtMs: 0, item: runningCommand},
             },
             {
                 method: "item/completed",
-                params: {threadId: sessionId, turnId: "turn-1", completedAtMs: 1, item: command()},
+                params: {threadId: sessionId, turnId: "turn-1", completedAtMs: 1, item: finishedCommand},
             },
             {
                 method: "item/commandExecution/outputDelta",

@@ -26,7 +26,7 @@ function createFixture(error: Error) {
     client.listSkills = vi.fn().mockResolvedValue({data: []});
     appServer.listModels = vi.fn().mockResolvedValue({data: [createTestModel()], nextCursor: null});
     appServer.threadResume = vi.fn().mockRejectedValue(error);
-    appServer.threadRead = vi.fn();
+    appServer.threadRead = vi.fn().mockResolvedValue({thread: {id: sessionId, modelProvider: "wire"}});
     return {agent: fixture.getCodexAcpAgent(), appServer};
 }
 
@@ -37,7 +37,7 @@ describe("a session that cannot continue on the current model provider", () => {
             const {agent, appServer} = createFixture(codexError);
             const error = await agent[method]({sessionId, cwd: "/test/cwd", mcpServers: []}).catch(e => e);
             results[name] = {code: error.code, message: error.message, data: error.data};
-            expect(appServer.threadRead).not.toHaveBeenCalled();
+            expect(appServer.threadResume).toHaveBeenCalledWith(expect.objectContaining({modelProvider: "openai"}));
             expect(() => agent.getSessionState(sessionId)).toThrow(`Session ${sessionId} not found`);
         }
         await expect(`${JSON.stringify(results, null, 2)}\n`)

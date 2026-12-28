@@ -11,6 +11,7 @@ import {
 import {logger} from "../../Logger";
 import type {AcpClientConnection} from "../../ACPSessionConnection";
 import {CodexCommands, type CommandHandleResult} from "../../CodexCommands";
+import {createTurn} from "./v2-prompt-harness";
 
 const configuredAuthFailureCases: Array<{
     name: string;
@@ -123,6 +124,16 @@ describe("CodexEventHandler - auth error events", () => {
         })]);
         expect(notification.params.error.message).toBe(modelRefusalEnvelope);
         expect(notification.params.error.additionalDetails).toBe("raw provider diagnostics");
+    });
+
+    it("keeps the transcript when an untyped v1 error precedes the turn/start response", async () => {
+        const {result, updates} = await runPromptWithError(createTestSessionState(), {
+            message: modelRefusalEnvelope, codexErrorInfo: "badRequest", additionalDetails: null, misalignment: null,
+        }, false, undefined, "turn-id", true);
+        expect(result).toMatchObject({code: -32603, data: {codexErrorInfo: "badRequest"}});
+        expect(updates).toEqual([expect.objectContaining({
+            sessionUpdate: "agent_message_chunk", content: {type: "text", text: `${modelRefusalMessage}\n\n`},
+        })]);
     });
 
     it("returns the readable quota error and sends it as agent text", async () => {
@@ -441,7 +452,7 @@ describe("CodexEventHandler - auth error events", () => {
             misalignment: null,
         }, false, {_meta: {jetbrains: {air: {version, capabilities: ["sessionFailure"]}}}} as acp.ClientCapabilities);
 
-        expect(result).toMatchObject({stopReason: "end_turn"});
+        expect(result).toMatchObject({code: -32603});
         expect(JSON.stringify(result)).not.toContain("sessionFailure");
         expect(updates).toEqual([expect.objectContaining({sessionUpdate: "agent_message_chunk"})]);
     });
@@ -994,7 +1005,7 @@ async function runPromptWithError(
         expect(turnStartSpy).toHaveBeenCalled();
     });
 
-    const errorNotification = {
+    mockFixture.sendServerNotification({
         method: "error",
         params: {
             threadId: sessionState.sessionId,
@@ -1002,16 +1013,13 @@ async function runPromptWithError(
             willRetry,
             error: turnError,
         },
-    } as const;
+    });
     if (errorBeforeTurnStarts) {
-        mockFixture.sendServerNotification(errorNotification);
         await new Promise(resolve => setImmediate(resolve));
         turnStarted.resolve({turn: createTurn("inProgress", activeTurnId)});
         await vi.waitFor(() => {
             expect(sessionState.currentTurnId).toBe(activeTurnId);
         });
-    } else {
-        mockFixture.sendServerNotification(errorNotification);
     }
 
     const completedNotification: TurnCompletedNotification = {
@@ -1023,14 +1031,8 @@ async function runPromptWithError(
     mockFixture.sendServerNotification({method: "turn/completed", params: completedNotification});
     turnCompleted.resolve(completedNotification);
 
-    let result: unknown;
-    try {
-        result = await promptPromise;
-    } catch (error) {
-        result = error;
-    }
     return {
-        result,
+        result: await promptPromise.catch((error: unknown) => error),
         updates: mockFixture.getAcpConnectionEvents([]).map(event => event.args[0].update),
     };
 }
@@ -1064,36 +1066,12 @@ async function runPromptWithCompletedTurn(
     });
     vi.spyOn(codexAcpAgent, "getSessionState").mockReturnValue(sessionState);
 
-    let result: unknown;
-    try {
-        result = await codexAcpAgent.prompt({
-            sessionId: sessionState.sessionId,
-            prompt: [{type: "text", text: "retry"}],
-        });
-    } catch (error) {
-        result = error;
-    }
+    const result = await codexAcpAgent.prompt({
+        sessionId: sessionState.sessionId,
+        prompt: [{type: "text", text: "retry"}],
+    }).catch((error: unknown) => error);
     return {
         result,
         updates: mockFixture.getAcpConnectionEvents([]).map(event => event.args[0].update),
-    };
-}
-
-function createTurn(
-    status: "inProgress" | "completed" | "failed",
-    id = "turn-id",
-    error: ErrorNotification["error"] | null = null,
-) {
-    return {
-        id,
-        items: [],
-        clientTurnId: null,
-        rootTurnId: null,
-        itemsView: "notLoaded" as const,
-        status,
-        error,
-        startedAt: null,
-        completedAt: null,
-        durationMs: null,
     };
 }

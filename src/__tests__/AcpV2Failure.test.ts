@@ -14,7 +14,6 @@ it("builds standard failures without exposing opaque diagnostics, and lets cance
     expect(JSON.stringify(failures)).not.toContain("secret diagnostics");
     const response: acp.PromptResponse = {
         stopReason: "end_turn",
-        usage: {inputTokens: 1, outputTokens: 2, totalTokens: 3},
         _meta: {quota: {total: 3}},
     };
     await expect(JSON.stringify({

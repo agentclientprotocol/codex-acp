@@ -38,7 +38,10 @@ generation already in flight. It does not stop later user-initiated renames.
 The existing AIR `_session/rename` extension uses the same implementation and
 keeps its empty result and capability gate.
 
-For a new, unnamed session, the first recorded prompt with nonblank text starts
+An active [ephemeral session](ephemeral-sessions.md) rejects `session/set_title`
+with `-32600`. Its first recorded text prompt supplies the display title directly.
+
+For a new, unnamed persistent session, the first recorded prompt with nonblank text starts
 title generation in a separate Codex thread. The adapter sends the generated
 title in a `session_info_update` as soon as Codex saves it, even if the main
 turn is still running. If generation or saving fails, the adapter sends the

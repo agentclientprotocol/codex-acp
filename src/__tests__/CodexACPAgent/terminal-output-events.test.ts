@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { SessionState } from '../../CodexAcpServer';
 import type { ServerNotification } from '../../app-server';
+import type { ThreadItem } from '../../app-server/v2';
 import { createCodexMockTestFixture, createTestSessionState, setupPromptAndSendNotifications, type CodexMockTestFixture } from '../acp-test-utils';
 import { AgentMode } from "../../AgentMode";
 import { ClientCapabilities } from '../../tool-calls/ClientCapabilities';
@@ -315,89 +316,56 @@ describe('CodexEventHandler - terminal output events', () => {
         );
     });
 
-    it('should use terminal_output meta when supported', async () => {
-        const terminalOutputSessionState = createTestSessionState({
+    it('replaces partial Zed terminal output even when stdin is longer than the missing text', async () => {
+        const state = createTestSessionState({
             sessionId,
-            currentModelId: 'model-id[effort]',
-            agentMode: AgentMode.DEFAULT_AGENT_MODE,
             clientCapabilities: ClientCapabilities.from({_meta: {terminal_output: true}}),
         });
-        const commandStartNotification: ServerNotification = {
-            method: 'item/started',
-            params: {
-                threadId: sessionId,
-                turnId: 'turn-1',
-                startedAtMs: 0,
-                item: {
-                    type: 'commandExecution',
-                    id: 'command-terminal-output',
-                    pluginId: null,
-                    scriptPath: null,
-                    command: 'python manage.py migrate',
-                    cwd: '/test/project',
-                    processId: null,
-                    source: 'agent',
-                    status: 'inProgress',
-                    commandActions: [],
-                    aggregatedOutput: null,
-                    exitCode: null,
-                    durationMs: null,
-                },
-            },
-        };
-        const outputDeltaNotification: ServerNotification = {
-            method: 'item/commandExecution/outputDelta',
-            params: {
-                threadId: sessionId,
-                turnId: 'turn-1',
-                itemId: 'command-terminal-output',
-                delta: 'Applying migrations\n',
-            },
-        };
-        const terminalInteractionNotification: ServerNotification = {
-            method: 'item/commandExecution/terminalInteraction',
-            params: {
-                threadId: sessionId,
-                turnId: 'turn-1',
-                itemId: 'command-terminal-output',
-                processId: 'pid-456',
-                stdin: 'yes',
-            },
-        };
-        const commandCompletedNotification: ServerNotification = {
-            method: 'item/completed',
-            params: {
-                threadId: sessionId,
-                turnId: 'turn-1',
-                completedAtMs: 0,
-                item: {
-                    type: 'commandExecution',
-                    id: 'command-terminal-output',
-                    pluginId: null,
-                    scriptPath: null,
-                    command: 'python manage.py migrate',
-                    cwd: '/test/project',
-                    processId: 'pid-456',
-                    source: 'agent',
-                    status: 'completed',
-                    commandActions: [],
-                    aggregatedOutput: 'Applying migrations\n\nyes\nDone\n',
-                    exitCode: 0,
-                    durationMs: 250,
-                },
-            },
-        };
+        const turn = {threadId: sessionId, turnId: 'turn-1'};
+        const item = {
+            type: 'commandExecution',
+            id: 'command-terminal-output',
+            pluginId: null,
+            scriptPath: null,
+            command: 'python manage.py migrate',
+            cwd: '/test/project',
+            processId: null,
+            source: 'agent',
+            status: 'inProgress',
+            commandActions: [],
+            aggregatedOutput: null,
+            exitCode: null,
+            durationMs: null,
+        } satisfies ThreadItem;
 
-        await setupPromptAndSendNotifications(mockFixture, sessionId, terminalOutputSessionState, [
-            commandStartNotification,
-            outputDeltaNotification,
-            terminalInteractionNotification,
-            commandCompletedNotification
+        await setupPromptAndSendNotifications(mockFixture, sessionId, state, [
+            {method: 'item/started', params: {...turn, startedAtMs: 0, item}},
+            {
+                method: 'item/commandExecution/outputDelta',
+                params: {...turn, itemId: item.id, delta: 'Applying migrations\n'},
+            },
+            {
+                method: 'item/commandExecution/terminalInteraction',
+                params: {...turn, itemId: item.id, processId: 'pid-456', stdin: 'continue'},
+            },
+            {
+                method: 'item/completed',
+                params: {
+                    ...turn,
+                    completedAtMs: 250,
+                    item: {
+                        ...item,
+                        status: 'completed',
+                        processId: 'pid-456',
+                        aggregatedOutput: 'Start\nApplying migrations\n',
+                        exitCode: 0,
+                        durationMs: 250,
+                    },
+                },
+            },
         ]);
 
-        await expect(mockFixture.getAcpConnectionDump([])).toMatchFileSnapshot(
-            'data/terminal-output-meta-flow.json'
-        );
+        await expect(mockFixture.getAcpConnectionDump([])).toMatchFileSnapshot('data/terminal-output-meta-flow.json');
     });
 
     it('should flush aggregated output when terminal_output command completes without deltas', async () => {

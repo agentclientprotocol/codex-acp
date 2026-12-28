@@ -204,6 +204,11 @@ export class AppServerRecovery<S extends RecoverableSession> {
         this.loadedGenerations.set(session, generation);
     }
 
+    /** Resume this session on its next use, even if the app-server is still running. */
+    markUnloaded(session: S): void {
+        this.loadedGenerations.delete(session);
+    }
+
     /** The end of a resume of `sessionId` that is in flight, ignoring its result; `undefined` without one. */
     settleResume(sessionId: string): Promise<void> | undefined {
         return this.resumesById.get(sessionId)?.catch(() => undefined);
@@ -376,8 +381,7 @@ export class AppServerRecovery<S extends RecoverableSession> {
                 });
                 // The attempt is over: a late answer of initialize must not install this app-server as ready.
                 pending.timedOut = true;
-                child.failing = true;
-                child.terminate();
+                child.terminate("failure");
             }, this.limits.handshakeTimeoutMs);
             this.pendingReplacement = {generation: child.generation, release, watchdog, timedOut: false};
             return client;
@@ -532,8 +536,7 @@ export class AppServerRecovery<S extends RecoverableSession> {
                 await this.withHandshakeTimeout(handshake, () => {
                     // The exit that this causes counts as the crash of the attempt.
                     timedOut = true;
-                    child.failing = true;
-                    child.terminate();
+                    child.terminate("failure");
                 });
             }
             if (child.dead) throw this.errorForGeneration(child.generation);

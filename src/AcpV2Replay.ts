@@ -8,6 +8,8 @@ type ReplaySession = {
     ready: Promise<boolean>;
     release: (success: boolean) => void;
     phase: "unannounced" | "awaitingAnnouncement" | "history" | "flushing" | "open";
+    /** The ids of the user messages that the history contains. */
+    replayedUserMessages: Set<string>;
 };
 
 type Replay = {
@@ -17,49 +19,75 @@ type Replay = {
 
 /** Keeps live traffic out of history, including the streams of announced children. */
 export class AcpV2Replay {
-    private readonly replays = new Map<string, Replay>();
+    private readonly replays = new Map<string, Replay[]>();
     private readonly history = new AsyncLocalStorage<Replay>();
 
     constructor(private readonly send: (params: acp.UpdateSessionNotification) => Promise<void>) {}
 
+    /** Setups run in request order. Live traffic already belongs behind the newest request.
+     * If setup fails, call the returned function after writing its error response. */
+    reserve(sessionId: string, knownSessions: Iterable<string>): (deliver: boolean) => Promise<void> {
+        const replay = this.create(sessionId, knownSessions);
+        return deliver => this.release(replay, deliver);
+    }
+
+    private create(sessionId: string, knownSessions: Iterable<string>): Replay {
+        const replay: Replay = {sessions: new Map(), reading: false};
+        this.hold(replay, sessionId);
+        for (const id of knownSessions) this.hold(replay, id);
+        return replay;
+    }
+
+    /**
+     * Sends the history that `operation` reads, then each session's `replay_complete` and what it held.
+     * On failure the reservation holds live updates until the error response is written.
+     */
     async run<T>(
         sessionId: string, operation: () => Promise<T>, signal?: AbortSignal,
         knownSessions: Iterable<string> = [], synchronize?: () => Promise<void>,
     ): Promise<T> {
-        if (this.replays.has(sessionId)) throw acp.RequestError.invalidRequest(undefined, "Session replay is already in progress");
-        const replay: Replay = {sessions: new Map(), reading: true};
-        this.hold(replay, sessionId).phase = "history";
+        const replay = this.replays.get(sessionId)?.[0] ?? this.create(sessionId, []);
+        if (replay.reading) throw acp.RequestError.invalidRequest(undefined, "Session replay is already in progress");
+        replay.reading = true;
+        replay.sessions.get(sessionId)!.phase = "history";
         // A live child can report before the history reader rediscovers its association.
         for (const id of knownSessions) this.hold(replay, id);
-        let finished = false;
-        try {
-            const result = await operation();
-            replay.reading = false;
-            if (signal?.aborted) throw acp.RequestError.requestCancelled(undefined, "Session replay was cancelled");
-            await Promise.all([...replay.sessions].filter(([, s]) => s.phase === "history").map(([id]) => this.open(replay, id)));
-            await synchronize?.();
-            // Previously known sessions not announced in this replay need no marker. Their
-            // buffered traffic can itself announce children, whose gates must remain closed.
-            for (;;) {
-                const writes: Promise<void>[] = [];
-                for (const session of replay.sessions.values()) {
-                    if (session.phase === "unannounced" && session.next < session.pending.length) {
-                        writes.push(this.sendLive(replay, session.pending[session.next++]!));
-                    }
+        const result = await operation();
+        replay.reading = false;
+        if (signal?.aborted) throw acp.RequestError.requestCancelled(undefined, "Session replay was cancelled");
+        await Promise.all([...replay.sessions].filter(([, s]) => s.phase === "history").map(([id]) => this.open(replay, id)));
+        await synchronize?.();
+        // Previously known sessions not announced in this replay need no marker. Their
+        // buffered traffic can itself announce children, whose gates must remain closed.
+        for (;;) {
+            const writes: Promise<void>[] = [];
+            for (const session of replay.sessions.values()) {
+                if (session.phase === "unannounced" && session.next < session.pending.length) {
+                    writes.push(this.sendLive(replay, session.pending[session.next++]!));
                 }
-                if (writes.length > 0) { await Promise.all(writes); continue; }
-                const opening = [...replay.sessions].filter(([, s]) => s.phase === "awaitingAnnouncement" || s.phase === "flushing");
-                if (opening.length === 0) break;
-                await Promise.all(opening.map(([id]) => this.wait(id)));
             }
-            finished = true;
-            return result;
-        } finally {
-            for (const [id, session] of replay.sessions) {
-                this.replays.delete(id);
-                session.release(finished);
-            }
+            if (writes.length > 0) { await Promise.all(writes); continue; }
+            const opening = [...replay.sessions].filter(([, s]) => s.phase === "awaitingAnnouncement" || s.phase === "flushing");
+            if (opening.length === 0) break;
+            await Promise.all(opening.map(([id]) => this.wait(id, undefined, replay)));
         }
+        await this.release(replay, true);
+        return result;
+    }
+
+    /** On failure only a session that was already open keeps the traffic still held. */
+    private async release(replay: Replay, deliver: boolean): Promise<void> {
+        const writes: Promise<void>[] = [];
+        for (const [id, session] of replay.sessions) {
+            const queue = this.replays.get(id)!;
+            queue.splice(queue.indexOf(replay), 1);
+            if (!queue.length) this.replays.delete(id);
+            // Start every write now, so a new live frame can't overtake a held one.
+            if (deliver) writes.push(...session.pending.slice(session.next).map(params => this.send(params)));
+            session.release(deliver);
+        }
+        replay.sessions.clear();
+        await Promise.all(writes);
     }
 
     private hold(replay: Replay, id: string): ReplaySession {
@@ -67,9 +95,11 @@ export class AcpV2Replay {
         if (existing) return existing;
         let release!: (success: boolean) => void;
         const ready = new Promise<boolean>(resolve => { release = resolve; });
-        const session: ReplaySession = {pending: [], next: 0, ready, release, phase: "unannounced"};
+        const session: ReplaySession = {pending: [], next: 0, ready, release, phase: "unannounced", replayedUserMessages: new Set()};
         replay.sessions.set(id, session);
-        this.replays.set(id, replay);
+        const queue = this.replays.get(id);
+        if (queue) queue.push(replay);
+        else this.replays.set(id, [replay]);
         return session;
     }
 
@@ -80,7 +110,7 @@ export class AcpV2Replay {
         await this.send({sessionId: id, update: {sessionUpdate: "replay_complete"}});
         // Keep buffering while draining, so a live frame can't overtake an older one for this session.
         while (session.next < session.pending.length) {
-            if (this.replays.get(id) !== replay) return;
+            if (!this.replays.get(id)?.includes(replay)) return;
             await this.sendLive(replay, session.pending[session.next++]!);
         }
         session.pending.length = 0;
@@ -89,6 +119,9 @@ export class AcpV2Replay {
     }
 
     private async sendLive(replay: Replay, params: acp.UpdateSessionNotification): Promise<void> {
+        // Codex can record a prompt before the history is read. The replay then already sent its message.
+        if (acp.SessionUpdate.isUserMessageChunk(params.update)
+            && replay.sessions.get(params.sessionId)!.replayedUserMessages.has(params.update.messageId)) return;
         if (!acp.SessionUpdate.isSubagentUpdate(params.update)) return this.send(params);
         const child = params.update.sessionId;
         if (replay.sessions.get(child)!.phase !== "awaitingAnnouncement") return this.send(params);
@@ -103,29 +136,33 @@ export class AcpV2Replay {
 
     /** Only the history reader runs in this context, never session startup or live dispatch. */
     withHistory<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
-        const replay = this.replays.get(sessionId);
+        const replay = this.replays.get(sessionId)?.[0];
         return replay ? this.history.run(replay, operation) : operation();
     }
 
     notify(params: acp.UpdateSessionNotification): Promise<void> {
-        const replay = this.replays.get(params.sessionId);
+        const reader = this.history.getStore();
+        const historical = reader?.reading && reader.sessions.has(params.sessionId) && isHistoryUpdate(params.update);
+        const replay = historical ? reader : this.replays.get(params.sessionId)?.at(-1);
         if (!replay) return this.send(params);
-        const historical = replay.reading && this.history.getStore() === replay && isHistoryUpdate(params.update);
         if (acp.SessionUpdate.isSubagentUpdate(params.update)) {
             const child = this.hold(replay, params.update.sessionId);
             if (historical) child.phase = "history";
             else if (child.phase === "unannounced") child.phase = "awaitingAnnouncement";
         }
-        if (historical) return this.send(params);
         const session = replay.sessions.get(params.sessionId)!;
+        if (historical) {
+            if (acp.SessionUpdate.isUserMessage(params.update)) session.replayedUserMessages.add(params.update.messageId);
+            return this.send(params);
+        }
         if (session.phase === "open") return this.sendLive(replay, params);
         session.pending.push(params);
         // Producers must not block the history reader or cancellation cleanup.
         return Promise.resolve();
     }
 
-    async wait(sessionId: string, signal?: AbortSignal): Promise<void> {
-        const session = this.replays.get(sessionId)?.sessions.get(sessionId);
+    async wait(sessionId: string, signal?: AbortSignal, replay = this.replays.get(sessionId)?.at(-1)): Promise<void> {
+        const session = replay?.sessions.get(sessionId);
         if (session && !await withRequestCancellation(session.ready, signal)) {
             throw acp.RequestError.requestCancelled(undefined, "Session replay did not complete");
         }
@@ -139,6 +176,8 @@ function isHistoryUpdate(update: acp.SessionUpdate): boolean {
         case "config_option_update":
         case "session_info_update":
         case "usage_update":
+        case "token_usage":
+        case "session_rewound":
         case "notice":
         case "prompt_suggestions_update":
             return false;

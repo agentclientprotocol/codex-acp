@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import type {McpServerStdio} from "@agentclientprotocol/sdk/unstable";
 import {startCodexConnection} from "../../CodexJsonRpcConnection";
-import {createBaseTestFixture, removeDirectoryWithRetry, type TestFixture} from "../acp-test-utils";
+import {createBaseTestFixture, DISABLE_PLUGINS_TOML, removeDirectoryWithRetry, type TestFixture} from "../acp-test-utils";
 import {startHttpMcpServer} from "../mock-http-mcp-server";
 
 describe('MCP config merge across configured MCP servers and ACP request', { timeout: 40_000 }, () => {
@@ -20,6 +20,7 @@ describe('MCP config merge across configured MCP servers and ACP request', { tim
         vi.clearAllMocks();
 
         const globalConfig = `
+${DISABLE_PLUGINS_TOML}
 [mcp_servers.shared-mcp]
 url = "https://example.com/mcp"
 
@@ -100,7 +101,7 @@ enabled = false
         const cwd = child ? path.join(projectPath, "child") : projectPath;
         if (child) fs.mkdirSync(cwd);
         const decision = trust ? `\n[projects.${JSON.stringify(projectPath)}]\ntrust_level = "${trust}"\n` : "";
-        fs.writeFileSync(path.join(codexHome, "config.toml"), `sandbox_mode = "${sandbox}"\n${decision}`);
+        fs.writeFileSync(path.join(codexHome, "config.toml"), `${DISABLE_PLUGINS_TOML}\nsandbox_mode = "${sandbox}"\n${decision}`);
         await fixture.getCodexAcpAgent().initialize({protocolVersion: 1});
         const session = await fixture.getCodexAcpClient().newSession({
             cwd,

@@ -2,11 +2,10 @@
 
 Status: Experimental
 
-`session/new`, `session/resume`, and `session/fork` do not wait for the requested MCP servers to reach a terminal
-startup state (`ready`, `failed`, or `cancelled`) before the request completes.
-`_meta.mcpStartupAwaitTimeoutMs` lets a client enable that wait per request.
+By default, `session/new`, `session/resume`, and `session/fork` return without waiting for MCP startup.
+Set `_meta.mcpStartupAwaitTimeoutMs` to wait for the requested servers to report `ready`, `failed`, or `cancelled`.
 
-`session/load` is unaffected: it never blocks on MCP startup and does not read this field.
+Requests that replay history ignore this field. This includes v1 `session/load` and v2 `session/resume` with `replayFrom`.
 
 ## Wire format
 
@@ -15,11 +14,10 @@ startup state (`ready`, `failed`, or `cancelled`) before the request completes.
   "cwd": "/workspace",
   "mcpServers": [
     {
+      "type": "stdio",
       "name": "docs",
-      "command": "npx",
-      "args": [
-        "docs-mcp"
-      ],
+      "command": "/usr/local/bin/docs-mcp",
+      "args": [],
       "env": []
     }
   ],
@@ -29,24 +27,20 @@ startup state (`ready`, `failed`, or `cancelled`) before the request completes.
 }
 ```
 
-| Value              | Behavior                                                                                                                              |
-|--------------------|---------------------------------------------------------------------------------------------------------------------------------------|
-| `<= 0` or omitted | Do not wait for the requested MCP servers to reach a terminal state. |
-| `> 0`              | Wait up to that many milliseconds for a terminal state. If the timeout elapses first, the request completes without waiting further.  |
+A positive value sets the maximum wait in milliseconds. Omit the field or send zero or a negative value to skip the wait.
+If the timeout expires first, the adapter returns and continues tracking startup in the background.
 
-There is no built-in default timeout: an omitted field means do not wait
+If Codex exits during the wait, the request fails. If the session was active before `session/resume`, the adapter restores
+it on the next prompt. If it was inactive, retry `session/resume` before sending a prompt.
 
 ## Behavior after the request completes
 
-Without the field, the adapter does not block `session/new` or `session/resume` on MCP startup. The request completes
-as soon as the session is created. With the field, the wait ends when the startup completes or at the timeout,
-whichever comes first. The adapter never cancels the startup.
-It keeps tracking every requested server in the background.
+By default, a server defined in Codex takes precedence over a requested server of the same name, even if it is
+disabled. The adapter reports the requested server as skipped and excludes it from the wait.
 
-A requested server whose name the Codex config already defines is not passed to Codex: Codex runs its own entry
-instead. The wait leaves such a server out, because its startup events, if any, belong to the entry of Codex. A disabled
-entry sends none. The adapter reports such a server with the other startup reports, in the same shape, with a text that
-says the server was not started.
+A `CODEX_CONFIG` entry without a `command` or `url` supplies settings for the requested server. For example,
+`mcp_servers.files.tools.echo.approval_mode` sets the approval policy for `echo` while the client supplies the
+`files` server's transport.
 
 An active project configuration takes precedence over a client server of the same name, including in an unmarked
 read-only workspace. When the project configuration is disabled, for example because the project is marked
@@ -80,5 +74,4 @@ restarts the servers that failed, stopped, or changed.
 
 ## Compatibility
 
-This is a request-scoped ACP `_meta` extension. Clients that omit it get the adapter's default behavior — no wait at
-all — so existing integrations are unaffected.
+The timeout applies only to the request that includes it. Clients that omit it keep the default behavior.

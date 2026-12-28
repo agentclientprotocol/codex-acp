@@ -33,6 +33,9 @@
         "text_elements": []
       }
     ],
+    "runtimeWorkspaceRoots": [
+      "/test/cwd"
+    ],
     "approvalPolicy": "on-request",
     "approvalsReviewer": "approvalsReviewer",
     "sandboxPolicy": {

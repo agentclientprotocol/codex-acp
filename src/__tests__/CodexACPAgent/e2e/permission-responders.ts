@@ -3,7 +3,7 @@ import {ApprovalOptionId} from "../../../permissions/option-ids";
 
 export type PermissionResponder = (
     params: acp.RequestPermissionRequest,
-) => acp.RequestPermissionResponse;
+) => acp.RequestPermissionResponse | Promise<acp.RequestPermissionResponse>;
 
 export function createPermissionResponder(
     expectedToolCallKind: acp.ToolKind,

@@ -110,6 +110,7 @@ const childTurns: Thread["turns"] = [
                 phase: null,
                 moderation: null,
                 memoryCitation: null,
+                fileEnvironment: null,
                 delivery: null,
                 questions: null,
             },
@@ -312,6 +313,7 @@ describe('ACP v2 resume replay: native subagent history (nativeSubagentSessions 
             phase: null,
             moderation: null,
             memoryCitation: null,
+            fileEnvironment: null,
             delivery: null,
             questions: null,
         });

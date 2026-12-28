@@ -3,31 +3,34 @@ import {RequestError} from "@agentclientprotocol/sdk/unstable";
 /** The JSON-RPC error code of every request that failed because the Codex app-server is gone. */
 export const CODEX_PROCESS_EXITED_ERROR_CODE = 1001;
 
-/** How one Codex app-server child ended. */
+/** The outcome of an app-server exit or a timed-out stop. */
 export interface AppServerExit {
     generation: number;
     pid: number | undefined;
     code: number | null;
     signal: NodeJS.Signals | null;
-    /** The spawn error, when the child never started (ENOENT, EACCES). */
+    /** The spawn error or the reason the supervisor stopped waiting for an exit. */
     error?: string;
-    /** The adapter stopped the child on purpose: shutdown or a provider restart. */
+    /** The adapter sent `SIGKILL` and the child exited with that signal. */
+    killedByAdapter?: true;
+    /** True for shutdown and provider changes. Stopping a failed child still counts as a crash. */
     intentional: boolean;
     at: number;
     uptimeMs: number;
     stderrTail: string;
 }
 
-/** `true` for an exit that the kernel's OOM killer causes: SIGKILL, or the shell form 128 + 9. */
-export function likelyOutOfMemory(exit: Pick<AppServerExit, "code" | "signal">): boolean {
-    return exit.signal === "SIGKILL" || exit.code === 137;
+/** An external `SIGKILL` or its shell exit code 137 can indicate an out-of-memory kill. */
+export function likelyOutOfMemory(exit: Pick<AppServerExit, "code" | "signal" | "killedByAdapter">): boolean {
+    return !exit.killedByAdapter && (exit.signal === "SIGKILL" || exit.code === 137);
 }
 
-/** "exited with code 1", "was killed by SIGKILL, which usually means it ran out of memory", ... */
-export function describeExit(exit: Pick<AppServerExit, "code" | "signal" | "error" | "pid">): string {
+/** Describes the exit in a phrase that follows "The Codex app-server". */
+export function describeExit(exit: Pick<AppServerExit, "code" | "signal" | "error" | "pid" | "killedByAdapter">): string {
     if (exit.error !== undefined) {
         return exit.pid === undefined ? `could not be started (${exit.error})` : `stopped responding (${exit.error})`;
     }
+    if (exit.killedByAdapter) return "was stopped by the adapter with SIGKILL after the SIGTERM timeout";
     const oom = likelyOutOfMemory(exit) ? ", which usually means it ran out of memory" : "";
     if (exit.signal !== null) return `was killed by ${exit.signal}${oom}`;
     return `exited with code ${exit.code ?? "unknown"}${oom}`;

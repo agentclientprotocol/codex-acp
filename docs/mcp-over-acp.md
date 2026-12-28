@@ -13,8 +13,10 @@ sending a session setup request: Codex can discover tools before the request ret
 }
 ```
 
-`name` is the server name in Codex. `serverId` is the provider's opaque registration ID; sessions on the same
-connection can share it. The same declaration works on new, resume, fork, and v1 load. The usual rules for
+`name` is the server name in Codex. The provider chooses the opaque `serverId`. Sessions on the same
+connection can share it if they share the same tools. Use a separate ID when tools depend on the session.
+Discovery can run before the session has an ID, and a shared server can have a cached tool list.
+The same declaration works on new, resume, fork, and v1 load. The usual rules for
 [name conflicts, startup failures, and `/mcp` status](mcp-startup-await-timeout.md) apply.
 
 Codex speaks HTTP to the ACP SDK's authenticated loopback bridge. The client does not need an HTTP listener.
@@ -24,6 +26,19 @@ outer ACP errors indicate binding failures. Request-scoped `mcp/message` notific
 The listener closes with the ACP connection, not with an individual session.
 
 An unregistered or released `serverId` gets ACP `-32002`. A provider at capacity returns `-32004`, and a backend failure without an MCP outcome gets `-32603`. The SDK bridge translates these to `-33001`, `-33000`, and `-33002` respectively on the HTTP connection to Codex. An inner MCP error keeps its original code.
+
+## Resuming a session
+
+Send the full set of client servers on `session/resume` or v1 `session/load`. An empty list or an omitted
+`mcpServers` removes the client servers. Servers configured in Codex remain available.
+
+If the session has client servers or the request supplies any, the adapter reloads an open thread
+under the same session ID. This lets Codex discover changed tools even when the declaration is identical.
+Keep the old registration until the request succeeds and no other session uses it.
+
+The adapter returns `-32602` if a turn, subagent, or background terminal is running, if Codex has yet to
+save the first user message, or if Codex keeps the old thread loaded. Retry when the session is idle
+and saved, or create a new session. The usual [startup reporting](mcp-startup-await-timeout.md) still applies.
 
 ## Session and tool call
 

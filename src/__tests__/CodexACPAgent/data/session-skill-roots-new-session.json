@@ -1,0 +1,54 @@
+{
+  "requests": [
+    {
+      "cwds": [
+        "/workspace",
+      ],
+    },
+    {
+      "cwds": [
+        "/repo/view",
+      ],
+    },
+  ],
+  "skills": {
+    "data": [
+      {
+        "cwd": "/workspace",
+        "errors": [],
+        "skills": [
+          {
+            "description": "cwd-skill",
+            "enabled": true,
+            "name": "cwd-skill",
+            "path": "/workspace/.agents/skills/cwd-skill/SKILL.md",
+            "pluginId": null,
+            "scope": "repo",
+          },
+          {
+            "description": "user-skill",
+            "enabled": true,
+            "name": "user-skill",
+            "path": "/home/user/.agents/skills/user-skill/SKILL.md",
+            "pluginId": null,
+            "scope": "user",
+          },
+        ],
+      },
+      {
+        "cwd": "/repo/view",
+        "errors": [],
+        "skills": [
+          {
+            "description": "view-skill",
+            "enabled": true,
+            "name": "view-skill",
+            "path": "/repo/view/.agents/skills/view-skill/SKILL.md",
+            "pluginId": null,
+            "scope": "repo",
+          },
+        ],
+      },
+    ],
+  },
+}

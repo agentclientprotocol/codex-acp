@@ -191,6 +191,7 @@
             }
           }
         },
+        "approvalsReviewer": "auto_review",
         "modelProvider": null,
         "cwd": "/workspace"
       }

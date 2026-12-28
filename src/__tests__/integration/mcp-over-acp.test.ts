@@ -22,14 +22,15 @@ import {functionCallResponse, startMockResponsesServer, textResponse} from "./mo
 async function connectClient(
     version: 1 | 2, stream: acp.Stream, provider: acp.McpOverAcpProvider, capabilities: Record<string, unknown> = {},
 ) {
-    if (version === 1) {
-        const {agent} = acp.client().onRequest(acp.methods.client.mcp.message, provider.handleRequest).connect(stream);
-        await agent.request(acp.methods.agent.initialize, {protocolVersion: 1, clientCapabilities: capabilities});
-        return {agent, closeSession: (sessionId: string) => agent.request(acp.methods.agent.session.close, {sessionId})};
-    }
-    const {agent} = acpV2.client().onRequest(acpV2.methods.client.mcp.message, provider.handleRequest).connect(stream);
-    await agent.request(acpV2.methods.agent.initialize, {protocolVersion: 2, info: {name: "test", version: "1"}, capabilities});
-    return {agent, closeSession: (sessionId: string) => agent.request(acpV2.methods.agent.session.close, {sessionId})};
+    const {agent} = version === 1
+        ? acp.client().onRequest(acp.methods.client.mcp.message, provider.handleRequest).connect(stream)
+        : acpV2.client().onRequest(acpV2.methods.client.mcp.message, provider.handleRequest).connect(stream);
+    const rpc: {request(method: string, params: unknown, options: acp.SendRequestOptions): Promise<unknown>} = agent;
+    const request = (method: string, params: unknown) =>
+        rpc.request(method, params, {cancellationSignal: AbortSignal.timeout(20_000)});
+    await request("initialize", version === 1 ? {protocolVersion: 1, clientCapabilities: capabilities}
+        : {protocolVersion: 2, info: {name: "test", version: "1"}, capabilities});
+    return {agent, request};
 }
 
 /** Passes the adapter's output on, and gives `observe` each JSON-RPC message in it, in the order the adapter wrote them. */
@@ -90,21 +91,23 @@ async function callMissingTool(http: acp.McpServerHttp) {
     return data.map(line => JSON.parse(line.slice(5)));
 }
 
-// Drive the bundled Codex MCP client directly; no model, API key, or external MCP server.
+// Drive the bundled Codex MCP client directly, with a local model for persisting the session.
 describeIntegration("integration: MCP-over-ACP", () => {
-    it.each([1, 2] as const)("calls an ACP v%i client tool alongside legacy HTTP and stdio servers", async version => {
+    it.each([1, 2] as const)("calls and replaces an ACP v%i client tool alongside legacy HTTP and stdio servers", async version => {
         const cwd = mkdtempSync(join(tmpdir(), "codex-acp-mcp-"));
+        const mock = await startMockResponsesServer();
         writeCodexHomeConfig(cwd, {
+            model: INTEGRATION_MODEL_ID.model, model_reasoning_effort: INTEGRATION_MODEL_ID.effort,
             model_provider: "offline",
             "model_providers.offline.name": "Offline test",
-            "model_providers.offline.base_url": "http://127.0.0.1:1/v1",
+            "model_providers.offline.base_url": mock.baseUrl,
             "model_providers.offline.wire_api": "responses",
         });
         const legacy = await startHttpMcpServer();
         const overrides = {mcp_servers: {legacy_stdio: {
             command: process.execPath, args: [fileURLToPath(import.meta.resolve("mcp-hello-world/build/stdio.js"))],
         }}};
-        const codex = startCodexConnection(undefined, {...process.env, CODEX_HOME: cwd});
+        const codex = startCodexConnection(process.env["CODEX_PATH"], {...process.env, CODEX_HOME: cwd});
         const exited = once(codex.process, "exit");
         const appServer = new CodexAppServerClient(codex.connection);
         const incoming = new TransformStream<Uint8Array, Uint8Array>();
@@ -140,15 +143,16 @@ describeIntegration("integration: MCP-over-ACP", () => {
                     writer.releaseLock();
                 }
             }
-            const {agent, closeSession} = await connectClient(version, stream, provider);
+            const {agent, request} = await connectClient(version, stream, provider);
             const registration = provider.registerServer(agent, {name: "client tools", handler: request => {
                 requests.push(request);
                 return serve(request);
             }});
             const {declaration} = registration;
+            const http = {type: "http" as const, name: "legacy_http", url: legacy.url, headers: []};
             const session = await agent.buildSession(cwd)
                 .withMcpServer(declaration)
-                .withMcpServer({type: "http", name: "legacy_http", url: legacy.url, headers: []})
+                .withMcpServer(http)
                 .start();
             const names = ["client_tools", "legacy_http", "legacy_stdio"];
             const startup = await appServer.mcpStartup.await(names, 0, {
@@ -156,10 +160,10 @@ describeIntegration("integration: MCP-over-ACP", () => {
             });
             expect(startup.ready).toEqual(names);
             expect(legacy.methods).toContain("initialize");
-            const result = await codex.connection.sendRequest("mcpServer/tool/call", {
+            const call = () => codex.connection.sendRequest("mcpServer/tool/call", {
                 threadId: session.sessionId, server: "client_tools", tool: "echo", arguments: {message: "hello"},
             });
-            expect(result).toMatchObject({content: [{type: "text", text: "hello from ACP"}]});
+            expect(await call()).toMatchObject({content: [{type: "text", text: "hello from ACP"}]});
             expect(requests[0]?.method).toBe("server/discover");
             expect(requests.map(r => r.method)).toContain("tools/list");
             // A call through the app-server API is no tool call of the session. Codex names only its thread.
@@ -170,14 +174,36 @@ describeIntegration("integration: MCP-over-ACP", () => {
             expect(requests.every(r => r.protocolVersion === acp.MCP_PROTOCOL_VERSION)).toBe(true);
             expect(new Set(requests.map(r => r.requestId)).size).toBe(requests.length);
 
-            await closeSession(session.sessionId);
+            const {sessionId} = session;
+            const resume = (mcpServers: acp.McpServer[]) => request("session/resume", {
+                sessionId, cwd, mcpServers, _meta: {mcpStartupAwaitTimeoutMs: 10_000},
+            });
+            // Before the first user message Codex has no saved thread to reopen.
+            await expect(resume([])).rejects.toMatchObject({code: -32602, message: expect.stringContaining("mcpServers")});
+            mock.enqueue(textResponse("OK"));
+            await session.prompt("Persist this session");
+            if ("readTextUntilIdle" in session) await session.readTextUntilIdle();
+            requests.length = 0;
+            await resume([declaration, http]);
+            expect(requests.map(r => r.method)).toContain("tools/list");
+
+            const replacement = provider.registerServer(agent, {name: declaration.name, handler: serve});
+            await resume([replacement.declaration]);
+            await registration.dispose();
+            expect(await call()).toMatchObject({content: [{type: "text", text: "hello from ACP"}]});
+            await request(version === 1 ? "session/load" : "session/resume", {
+                sessionId, cwd, ...(version === 1 ? {mcpServers: []} : {replayFrom: {type: "start"}}),
+            });
+            const status = await appServer.listMcpServerStatus({threadId: sessionId});
+            expect(status.data.map(server => server.name)).toEqual(["legacy_stdio"]);
+            await request("session/close", {sessionId});
             expect((await fetch(endpoint.url)).status).toBe(401);
             expect(await callMissingTool(endpoint)).toEqual([
                 {jsonrpc: "2.0", method: "notifications/progress", params: progress},
                 {jsonrpc: "2.0", id: 7, error},
             ]);
             expect(outerErrors).toEqual([]);
-            await registration.dispose();
+            await replacement.dispose();
             expect(await callMissingTool(endpoint)).toMatchObject([{id: 7, error: {code: -33001}}]);
             expect(outerErrors).toEqual([-32002]);
         } finally {
@@ -186,6 +212,7 @@ describeIntegration("integration: MCP-over-ACP", () => {
             await outgoing.writable.close();
             codex.process.stdin.end();
             await exited;
+            await mock.close();
             legacy.server.closeAllConnections();
             await new Promise<void>(done => legacy.server.close(() => done()));
             removeDirectoryWithRetry(cwd);
@@ -265,19 +292,16 @@ describeIntegration("integration: MCP-over-ACP", () => {
             }
         });
         try {
-            const {agent} = await connectClient(version, acp.ndJsonStream(Writable.toWeb(adapter.stdin), output), provider, {
+            const {agent, request} = await connectClient(version, acp.ndJsonStream(Writable.toWeb(adapter.stdin), output), provider, {
                 auth: {_meta: {gateway: true}},
                 ...(version === 1 && childSessions === "standard" ? {subagents: {}} : {}),
                 ...(childSessions === "air" ? {_meta: {jetbrains: {air: {version: 1, capabilities: ["nativeSubagentSessions"]}}}} : {}),
             });
-            const request = (method: string, params: unknown): Promise<any> =>
-                (agent as {request(method: string, params: unknown, options: {cancellationSignal: AbortSignal}): Promise<unknown>})
-                    .request(method, params, {cancellationSignal: AbortSignal.timeout(20_000)});
             await request(version === 1 ? "authenticate" : "auth/login", {
                 methodId: "gateway", _meta: {gateway: {baseUrl: mock.baseUrl, headers: {}}},
             });
             const {declaration} = provider.registerServer(agent, {name: "client tools", handler: serve});
-            const {sessionId} = await request("session/new", {cwd, mcpServers: [declaration]});
+            const {sessionId} = await agent.buildSession(cwd).withMcpServer(declaration).start();
             await request("session/prompt", {sessionId, prompt: [{type: "text", text: "Call echo, then delegate"}]});
             await vi.waitFor(() => expect(requests.filter(r => r["method"] === "tools/call"), stderr).toHaveLength(2), {timeout: 15_000});
 

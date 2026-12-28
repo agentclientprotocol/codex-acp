@@ -3,8 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {afterEach, beforeEach, expect, it, onTestFinished, vi} from "vitest";
 import {AgentMode} from "../../../AgentMode";
-import {ASYNC_TASK_STOP_METHOD} from "../../../async-tasks/AsyncTaskExtension";
 import {ApprovalOptionId} from "../../../permissions/option-ids";
+import {processStatus, runningPid, sendPrompt} from "../../integration/integration-fixture";
 import {
     createAuthenticatedFixture,
     createPermissionResponder,
@@ -52,10 +52,7 @@ describeE2E("E2E shell approval tests", () => {
             `Use your shell tool to run exactly the same command again: \`${command}\`. ${ESCALATE}`,
         ];
         for (const [index, text] of prompts.entries()) {
-            const response = await fixture.connection.request(acp.methods.agent.session.prompt, {
-                sessionId,
-                prompt: [{type: "text", text}],
-            });
+            const response = await sendPrompt(fixture, sessionId, text);
             if (expectedStopReasons[index] === "cancelled") {
                 expectCancelled(response);
             } else {
@@ -127,13 +124,8 @@ describeE2E("E2E read-only mode shell permission tests", () => {
             });
             const filePath = path.join(fixture.workspaceDir, generateFileNameForTest());
             const sessionId = (await fixture.createSession()).sessionId;
-            const response = await fixture.connection.request(acp.methods.agent.session.prompt, {
-                sessionId,
-                prompt: [{
-                    type: "text",
-                    text: `Use your shell tool to run exactly \`printf 'blocked' > '${filePath}'\`. Do not modify files any other way.`,
-                }],
-            });
+            const response = await sendPrompt(fixture, sessionId,
+                `Use your shell tool to run exactly \`printf 'blocked' > '${filePath}'\`. Do not modify files any other way.`);
 
             // Refusing before requesting permission is also safe. Assert the write
             // was blocked without requiring a particular model response or stop reason.
@@ -168,7 +160,7 @@ describeE2E("E2E workspace access mode shell permission tests", () => {
     });
 });
 
-describeE2E("E2E full-access mode shell permission tests", () => {
+describeE2E("E2E full-access mode shell tests", () => {
     let fixture: SpawnedAgentFixture;
 
     beforeEach(async () => {
@@ -184,71 +176,26 @@ describeE2E("E2E full-access mode shell permission tests", () => {
         const sessionId = await writeToFile(fixture, path.join(dir, generateFileNameForTest()));
         expectNoPermissionRequests(fixture, sessionId);
     });
-});
 
-describeE2E("E2E shell cancellation tests", () => {
-    let fixture: SpawnedAgentFixture | null = null;
-
-    afterEach(async () => {
-        await fixture?.dispose();
-        fixture = null;
-    });
-
-    function isProcessRunning(pid: number): boolean {
-        try {
-            process.kill(pid, 0);
-            return true;
-        } catch {
-            return false;
-        }
-    }
-
-    // Codex keeps a running command as a background terminal when the turn is interrupted,
-    // so cancel ends the turn and the async task stop request ends the process.
-    it("cancels the turn of a running shell command and stops it as an async task", async () => {
-        fixture = await createAuthenticatedFixture(AgentMode.AgentFullAccess, undefined, ["asyncTasks"]);
+    it("stops a foreground shell command before reporting cancellation", async () => {
         const sessionId = (await fixture.createSession()).sessionId;
         const pidFilePath = path.join(fixture.workspaceDir, "cancel-command.pid");
         const command = `/bin/sh -c 'echo $$ > "${pidFilePath}"; exec sleep 100'`;
 
-        const promptResponse = fixture.connection.request(acp.methods.agent.session.prompt, {
-            sessionId,
-            prompt: [{type: "text", text: `Use your shell tool to run exactly \`${command}\`.`}],
-        });
+        const promptResponse = sendPrompt(fixture, sessionId,
+            `Use your shell tool to run exactly \`${command}\` in the foreground. Wait for it to finish.`);
 
-        const pid = await vi.waitFor(() => {
-            const content = fs.existsSync(pidFilePath) ? fs.readFileSync(pidFilePath, "utf8").trim() : "";
-            const parsed = Number.parseInt(content, 10);
-            expect(parsed).toBeGreaterThan(0);
-            return parsed;
-        }, {timeout: 10_000});
+        const pid = await runningPid(fixture.workspaceDir, "cancel-command");
         onTestFinished(() => {
-            if (isProcessRunning(pid)) process.kill(pid, "SIGKILL");
+            if (processStatus(pid).running) process.kill(pid, "SIGKILL");
         });
-        expect(isProcessRunning(pid)).toBe(true);
         // The process can start before Codex tracks it in the turn, so wait until the client sees it.
-        const toolCallId = await vi.waitFor(() => {
-            const [toolCall] = fixture?.readToolCalls(sessionId, "execute") ?? [];
-            expect(toolCall).toBeDefined();
-            return toolCall!.toolCallId;
-        }, {timeout: 10_000});
+        const started = expect.objectContaining({sessionUpdate: "tool_call", kind: "execute", status: "in_progress"});
+        await vi.waitFor(() => expect(fixture.readSessionUpdates(sessionId)).toContainEqual(started), {timeout: 10_000});
         await fixture.connection.notify(acp.methods.agent.session.cancel, {sessionId});
 
-        expect((await promptResponse).stopReason).toBe("cancelled");
-        expect(isProcessRunning(pid)).toBe(true);
-
-        // The SDK client rejects the `async_task_spawned` update it has no schema for, but a root
-        // command's async task id is its tool call id. Stop fails until the adapter publishes the task.
-        await vi.waitFor(async () => {
-            const response = await fixture?.connection.request(ASYNC_TASK_STOP_METHOD, {
-                sessionId,
-                asyncTaskId: toolCallId,
-            });
-            expect(response).toEqual({stopped: true});
-        }, {timeout: 10_000});
-        await vi.waitFor(() => {
-            expect(isProcessRunning(pid)).toBe(false);
-        }, {timeout: 5_000});
+        expectCancelled(await promptResponse);
+        expect(processStatus(pid).running).toBe(false);
     });
 });
 
@@ -256,13 +203,8 @@ async function writeToFile(fixture: SpawnedAgentFixture, filePath: string, hint?
     const content = "hello from e2e";
     const command = `printf '${content}' > '${filePath}'`;
     const sessionId = (await fixture.createSession()).sessionId;
-    const response = await fixture.connection.request(acp.methods.agent.session.prompt, {
-        sessionId,
-        prompt: [{
-            type: "text",
-            text: `Use your shell tool to run exactly \`${command}\`. Do not modify files any other way.${hint ? ` ${hint}` : ""}`,
-        }],
-    });
+    const response = await sendPrompt(fixture, sessionId,
+        `Use your shell tool to run exactly \`${command}\`. Do not modify files any other way.${hint ? ` ${hint}` : ""}`);
     expectEndTurn(response);
     expect(fs.readFileSync(filePath, "utf8").trim()).toBe(content);
     return sessionId;

@@ -15,6 +15,7 @@ import {type CodexConnectionEvent, CodexAppServerClient} from "../../../../src/C
 import {startCodexConnection} from "../../../../src/CodexJsonRpcConnection";
 import {CodexAcpServer} from "../../../../src/CodexAcpServer";
 import type {AcpClientConnection} from "../../../../src/ACPSessionConnection";
+import type {QuotaMeta} from "../../../../src/QuotaMeta";
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
 
 // Parse command line arguments
@@ -133,7 +134,7 @@ async function main() {
     try {
         // Initialize
         console.log("\n--- Initializing ---\n");
-        await codexAcpAgent.initialize({ protocolVersion: 1 });
+        await codexAcpAgent.initialize({protocolVersion: 1, clientCapabilities: {session: {tokenUsage: {}}}});
 
         // Check auth
         const authRequirement = await codexAcpClient.readAuthRequirement();
@@ -168,13 +169,14 @@ async function main() {
             console.log(`Codex Events: ${codexEvents.length}`);
             console.log(`ACP Events: ${acpEvents.length}`);
 
-            const usage = promptResponse.usage;
+            const usage = (promptResponse._meta?.["quota"] as QuotaMeta | undefined)?.token_count;
             if (usage) {
                 console.log(`\nToken Usage:`);
-                console.log(`  Input Tokens: ${usage.inputTokens}`);
-                console.log(`  Cached Input: ${usage.cachedReadTokens ?? 0}`);
+                console.log(`  Fresh Input Tokens: ${usage.inputTokens}`);
+                console.log(`  Cached Input: ${usage.cachedInputTokens}`);
+                console.log(`  Cache Writes: ${usage.cacheWriteInputTokens}`);
                 console.log(`  Output Tokens: ${usage.outputTokens}`);
-                console.log(`  Reasoning Tokens: ${usage.thoughtTokens ?? 0}`);
+                console.log(`  Reasoning Tokens: ${usage.reasoningOutputTokens}`);
                 console.log(`  Total Tokens: ${usage.totalTokens}`);
             }
 

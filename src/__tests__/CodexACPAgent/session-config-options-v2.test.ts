@@ -7,7 +7,7 @@ import {AgentMode, MODE_CONFIG_ID} from '../../AgentMode';
 import {CodexAcpServer} from '../../CodexAcpServer';
 import {CodexAcpClient} from '../../CodexAcpClient';
 import {CodexAppServerClient} from '../../CodexAppServerClient';
-import {FAST_MODE_CONFIG_ID} from '../../FastModeConfig';
+import {SPEED_CONFIG_ID} from '../../FastModeConfig';
 import type {ReasoningEffortOption} from '../../app-server/v2';
 import {createTestModel, createTestSessionState} from '../acp-test-utils';
 import {createMockConnections} from './test-utils';
@@ -86,7 +86,7 @@ describe('Session config options over ACP v2', () => {
         vi.clearAllMocks();
     });
 
-    it('builds the v2 config option list with configId and a boolean fast-mode option', async () => {
+    it('builds the v2 config option list with configId and a select speed option', async () => {
         const {connection, agent, sessionState} = await connectV2Client();
         closeClient = () => connection.close();
 
@@ -136,9 +136,9 @@ describe('Session config options over ACP v2', () => {
 
         const fastModeResponse = await connection.agent.request(acpV2.methods.agent.session.setConfigOption, {
             sessionId: sessionState.sessionId,
-            configId: FAST_MODE_CONFIG_ID,
-            type: "boolean",
-            value: true,
+            configId: SPEED_CONFIG_ID,
+            type: "id",
+            value: "fast",
         });
         const modeResponse = await connection.agent.request(acpV2.methods.agent.session.setConfigOption, {
             sessionId: sessionState.sessionId,
@@ -156,11 +156,11 @@ describe('Session config options over ACP v2', () => {
     it('lists and selects allowed custom permission profiles over v2', async () => {
         const {connection, sessionState} = await connectV2Client();
         closeClient = () => connection.close();
-        sessionState.availableAgentModes = AgentMode.all([
+        sessionState.availableAgentModes = AgentMode.all({permissionProfiles: [
             {id: ":workspace", description: "Built-in workspace", allowed: true},
             {id: "blocked", description: "Blocked by requirements", allowed: false},
             {id: "team-default", description: "Team default permissions", allowed: true},
-        ], "never", "user");
+        ], approvalPolicy: "never"});
 
         const response = await connection.agent.request(acpV2.methods.agent.session.setConfigOption, {
             sessionId: sessionState.sessionId,
@@ -180,8 +180,8 @@ describe('Session config options over ACP v2', () => {
 
     it.each([
         {configId: MODE_CONFIG_ID, type: "boolean", value: true},
-        {configId: FAST_MODE_CONFIG_ID, type: "_custom", value: true},
-        {configId: FAST_MODE_CONFIG_ID, type: "id", value: "on"},
+        {configId: SPEED_CONFIG_ID, type: "_custom", value: true},
+        {configId: SPEED_CONFIG_ID, type: "boolean", value: true},
         {configId: "missing", type: "id", value: "anything"},
     ] as const)('rejects a value type that does not match the advertised option: $configId/$type', async params => {
         const {connection, sessionState} = await connectV2Client();

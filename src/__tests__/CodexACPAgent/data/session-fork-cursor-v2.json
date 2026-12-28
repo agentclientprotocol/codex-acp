@@ -23,9 +23,6 @@
     "runtimeWorkspaceRoots": [
       "/workspace"
     ],
-    "permissions": ":workspace",
-    "approvalPolicy": "on-request",
-    "approvalsReviewer": "auto_review",
     "lastTurnId": "turn-hidden",
     "modelProvider": "openai",
     "threadId": "thread-1"

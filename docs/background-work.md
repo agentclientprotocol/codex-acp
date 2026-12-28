@@ -18,7 +18,10 @@ check catches missed launches. If a listed process disappears before Codex repor
 its exit, the adapter reports an unknown exit status. Codex reports a later
 `write_stdin` wait when it returns, so the terminal can stay listed through that wait.
 
-`session/cancel` leaves listed work and its pending approvals running.
+On ACP v1 and v2, `session/cancel` stops foreground commands before reporting
+cancellation. A command that kept running after its tool call returned stays
+in the background. On v2, all listed work and its pending approvals continue.
+
 `session/close` stops the session's work, including background terminals and
 descendants. A listed child can also be stopped with `session/cancel` on the
 child if the parent has reported `capabilities.cancel` for it.

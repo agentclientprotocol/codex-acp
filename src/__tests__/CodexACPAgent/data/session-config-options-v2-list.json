@@ -42,11 +42,23 @@
     },
     {
       "configId": "fast-mode",
-      "name": "Fast mode",
-      "description": "1.5x speed, increased usage",
+      "name": "Speed",
+      "description": "Response speed and usage",
       "category": "speed",
-      "type": "boolean",
-      "currentValue": false
+      "type": "select",
+      "currentValue": "off",
+      "options": [
+        {
+          "value": "off",
+          "name": "Standard",
+          "description": "Default speed, normal usage"
+        },
+        {
+          "value": "fast",
+          "name": "Fast",
+          "description": "1.5x speed, increased usage"
+        }
+      ]
     },
     {
       "configId": "mode",

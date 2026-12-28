@@ -1,13 +1,5 @@
 {
   "stopReason": "end_turn",
-  "usage": {
-    "totalTokens": 1200,
-    "inputTokens": 600,
-    "outputTokens": 200,
-    "thoughtTokens": 50,
-    "cachedReadTokens": 400,
-    "cachedWriteTokens": 0
-  },
   "background": [],
   "_meta": {
     "quota": {

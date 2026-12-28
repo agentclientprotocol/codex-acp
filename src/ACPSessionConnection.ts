@@ -26,7 +26,8 @@ export class AcpV2Connection {
     private isTurnRunning: (sessionId: string) => boolean = () => true;
     private readonly foreground = new Map<string, AcpV2ForegroundState>();
     private readonly background = new Map<string, Map<string, BackgroundItem>>();
-    private readonly synchronizing = new Set<string>();
+    /** Sessions that a resume synchronizes. The value tells whether their background work is still to be reported. */
+    private readonly synchronizing = new Map<string, boolean>();
     private readonly unknownTerminalInventories = new Set<string>();
     private readonly sessionInfo = new Map<string, AcpV2SessionInfo>();
     private readonly terminalsEndingInCR = new Map<string, Set<string>>();
@@ -56,11 +57,14 @@ export class AcpV2Connection {
             },
             request: (method: string, params?: unknown, options?: acpV2.SendRequestOptions) => {
                 const sessionId = clientRequestSessionId(method, params);
-                if (sessionId !== null && this.sessionDelivery && !this.sessionDelivery.canRequestSession(sessionId)) {
-                    return Promise.reject(acp.RequestError.requestCancelled(undefined, `Session ${sessionId} is closing or closed`));
-                }
                 const send = async () => {
-                    if (sessionId !== null) await this.replay.wait(sessionId, options?.cancellationSignal);
+                    if (sessionId !== null) {
+                        await this.replay.wait(sessionId, options?.cancellationSignal);
+                        // Closing can release held updates while this request is waiting.
+                        if (this.sessionDelivery && !this.sessionDelivery.canRequestSession(sessionId)) {
+                            throw acp.RequestError.requestCancelled(undefined, `Session ${sessionId} is closing or closed`);
+                        }
+                    }
                     const request = () => client.request(method as `_${string}`, params, options);
                     return this.sessionDelivery?.withElicitationRequest(method, params, request) ?? request();
                 };
@@ -153,14 +157,27 @@ export class AcpV2Connection {
 
     private backgroundFor(sessionId: string): acpV2.BackgroundWork[] | null {
         // A resume must reannounce current entities before its snapshot lists them.
-        if (this.synchronizing.has(sessionId) || this.unknownTerminalInventories.has(sessionId)) return null;
+        if (this.synchronizing.has(sessionId)) {
+            this.synchronizing.set(sessionId, true);
+            return null;
+        }
+        if (this.unknownTerminalInventories.has(sessionId)) return null;
         return [...this.background.get(sessionId)?.values() ?? []];
     }
 
     setBackgroundSync(sessionIds: Iterable<string>, syncing: boolean): void {
         for (const id of sessionIds) {
-            if (syncing) this.synchronizing.add(id);
+            if (syncing) this.synchronizing.set(id, false);
             else this.synchronizing.delete(id);
+        }
+    }
+
+    /** Ends the sync, and reports the background work that no snapshot has reported, as after a failed resume. */
+    async flushBackgroundSync(sessionIds: Iterable<string>): Promise<void> {
+        for (const id of sessionIds) {
+            const unreported = this.synchronizing.get(id);
+            this.synchronizing.delete(id);
+            if (unreported) await this.foregroundFor(id).snapshot();
         }
     }
 
@@ -192,9 +209,7 @@ export class AcpV2Connection {
             items?.delete(key);
             if (items?.size === 0) this.background.delete(sessionId);
         }
-        if (!this.synchronizing.has(sessionId) && !this.unknownTerminalInventories.has(sessionId)) {
-            await this.foregroundFor(sessionId).snapshot();
-        }
+        if (this.backgroundFor(sessionId) !== null) await this.foregroundFor(sessionId).snapshot();
     }
 
     resetSessionInfo(sessionId: string, metadata: Record<string, unknown> | null): void {

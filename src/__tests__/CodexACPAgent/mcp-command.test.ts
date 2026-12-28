@@ -161,14 +161,15 @@ describe("/mcp command", () => {
     });
 
     it("adds the session MCP servers that the status list does not contain", async () => {
-        const {mockFixture} = setupPromptTestSession({sessionId, sessionMcpServers: ["fs", "client-mcp"]});
+        const mcpServers = ["fs", "client mcp"].map(name => ({name, command: "tools", args: [], env: []}));
+        const {mockFixture} = setupPromptTestSession({sessionId, mcpServers});
         mockStatusPages(mockFixture, {data: [server({name: "fs", tools: tools("a")})], nextCursor: null});
 
         await runMcp(mockFixture, "/mcp");
 
         const text = messageText(mockFixture);
         expect(text).toContain("**Connected**\n- `fs`: 1 tool");
-        expect(text).toContain("**Unknown**\n- `client-mcp`");
+        expect(text).toContain("**Unknown**\n- `client_mcp`");
     });
 
     it("rejects an unknown subcommand", async () => {

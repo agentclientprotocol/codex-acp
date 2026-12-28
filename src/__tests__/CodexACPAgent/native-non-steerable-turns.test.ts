@@ -74,7 +74,7 @@ describe.each([1, 2] as const)("native non-steerable turns over ACP v%s", versio
         client.emit(turnStarted());
         client.emit(itemCompleted(userMessageItem(client.turnStartParams[0]!["clientUserMessageId"] as string)));
         client.emit(itemCompleted({type: "agentMessage", id: "question", text: "Which option?", phase: "final_answer",
-            moderation: null, memoryCitation: null, delivery: "async", questions: [{title: "Which option?", options: null}]}));
+            moderation: null, memoryCitation: null, fileEnvironment: null, delivery: "async", questions: [{title: "Which option?", options: null}]}));
         await vi.waitFor(() => expect(answer).toBeDefined());
         client.emit(turnCompleted());
         await first;

@@ -4,64 +4,67 @@ import type {ServerNotification} from "./app-server";
 import {readableServiceErrorMessage, userFacingFailureMessage} from "./ServiceErrorMessage";
 import {ErrorCodes, ResponseError} from "vscode-jsonrpc";
 import {QuotaExceededError} from "./AccountQuota";
-import {createHash} from "node:crypto";
+import {createHash, randomUUID} from "node:crypto";
 
-// Keep the derivation stable: changing it would make stored receipts look unused.
 const KEYED_PROMPT_ID_PREFIX = "acp-prompt-v1:";
 
-/** Codex stores this ID alongside the user message. Neither replay nor logs need the raw key. */
-export function keyedPromptId(sessionId: string, key: acpV2.IdempotencyKey): string {
+/** Older adapters used this prefix as the entire ID. Keep it stable so retries find saved messages. */
+export function promptKeyPrefix(sessionId: string, key: acpV2.IdempotencyKey): string {
     return KEYED_PROMPT_ID_PREFIX + createHash("sha256").update(JSON.stringify([sessionId, key])).digest("hex");
 }
 
-export function isKeyedPromptId(id: string): boolean {
-    return id.startsWith(KEYED_PROMPT_ID_PREFIX);
+/** Read the key prefix from an ID saved with or without a random suffix. */
+export function storedPromptKeyPrefix(id: string): string | null {
+    if (!id.startsWith(KEYED_PROMPT_ID_PREFIX)) return null;
+    return id.split(":", 2).join(":");
 }
 
-/** Lives for one active session, including re-resumes on the same connection. */
+/** Shares pending requests and remembers insertions until the session closes or the connection ends. */
 export class AcpV2PromptKeys {
-    private readonly inserted = new Set<string>();
+    private inserted = new Map<string, string>();
     private readonly pending = new Map<string, {
         controller: AbortController;
         response: Promise<acpV2.PromptResponse>;
     }>();
     private historyRead: Promise<void> | null = null;
 
-    async hasRetainedMessage(messageId: string, read: () => Promise<Set<string>>): Promise<boolean> {
+    /** Concurrent prompts share the first history read. A failed read can be retried. */
+    async retainedMessageId(prefix: string, read: () => Promise<Map<string, string>>): Promise<string | null> {
         this.historyRead ??= read().then(ids => {
-            for (const id of ids) this.inserted.add(id);
+            this.inserted = ids;
         }, error => {
-            // A failed read isn't evidence that the prompt was never inserted.
             this.historyRead = null;
             throw error;
         });
         await this.historyRead;
-        return this.inserted.has(messageId);
+        return this.inserted.get(prefix) ?? null;
     }
 
+    /** A cancellation from any pending request withdraws the shared prompt while it is queued. */
     submit(
-        messageId: string,
+        prefix: string,
         signal: AbortSignal | undefined,
-        insert: (signal: AbortSignal) => Promise<acpV2.PromptResponse>,
+        insert: (messageId: string, signal: AbortSignal) => Promise<acpV2.PromptResponse>,
     ): Promise<acpV2.PromptResponse> {
-        if (this.inserted.has(messageId)) return Promise.resolve({messageId});
-        let entry = this.pending.get(messageId);
+        const messageId = this.inserted.get(prefix);
+        if (messageId !== undefined) return Promise.resolve({messageId});
+        let entry = this.pending.get(prefix);
+        const controller = entry?.controller ?? new AbortController();
+        const withdraw = () => controller.abort();
+        if (signal?.aborted) withdraw();
+        else signal?.addEventListener("abort", withdraw, {once: true});
+
         if (!entry) {
-            const controller = new AbortController();
-            if (signal?.aborted) controller.abort();
-            const response = insert(controller.signal).then(result => {
-                this.inserted.add(messageId);
+            // The suffix distinguishes new insertions after the adapter forgets a key.
+            const response = insert(`${prefix}:${randomUUID()}`, controller.signal).then(result => {
+                this.inserted.set(prefix, result.messageId);
                 return result;
-            }).finally(() => this.pending.delete(messageId));
+            }).finally(() => this.pending.delete(prefix));
             entry = {controller, response};
-            this.pending.set(messageId, entry);
+            this.pending.set(prefix, entry);
         }
         if (!signal) return entry.response;
-        const {controller, response} = entry;
-        if (signal.aborted) controller.abort();
-        const withdraw = () => controller.abort();
-        signal.addEventListener("abort", withdraw, {once: true});
-        return response.finally(() => signal.removeEventListener("abort", withdraw));
+        return entry.response.finally(() => signal.removeEventListener("abort", withdraw));
     }
 }
 
@@ -127,13 +130,12 @@ export function toV1PromptRequest(params: acpV2.PromptRequest): acp.PromptReques
 }
 
 /**
- * Carry v1 usage and metadata into v2, but report terminal failures through the standard error
+ * Carry v1 metadata into v2 and report terminal failures through the standard error
  * stop reason. Cancellation takes precedence over errors raised while aborting work.
  */
 export function toV2IdleState(response: acp.PromptResponse, failure?: acpV2.Error | null): acpV2.StateUpdate {
     const state = {
         state: "idle" as const,
-        ...(response.usage != null ? {usage: response.usage} : {}),
         ...(response._meta != null ? {_meta: response._meta} : {}),
     };
     if (failure != null && response.stopReason !== "cancelled") return {...state, stopReason: "error", error: failure};

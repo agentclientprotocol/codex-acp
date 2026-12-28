@@ -169,7 +169,7 @@ export class CodexSubagentSubscriptions {
             this.discover(session, event);
             session.current.observeWorkEnd?.(event);
             if (session.current.subagentProtocol !== "hidden") session.current.dispatch(event);
-            else session.current.enqueueInteraction(this.rootAttributed(event, session.current.rootSessionId));
+            else session.current.enqueueInteraction(event);
         });
         this.registerInteractiveHandlers(session, childSessionId);
         return true;
@@ -240,13 +240,5 @@ export class CodexSubagentSubscriptions {
         if (targetSessionId === subscription.rootSessionId) return targetSessionId;
         if (subscription.subagentProtocol === "hidden") return subscription.rootSessionId;
         return await subscription.waitForChildSession(targetSessionId);
-    }
-
-    private rootAttributed(event: ServerNotification, rootSessionId: string): ServerNotification {
-        if (typeof (event.params as {threadId?: unknown}).threadId !== "string") return event;
-        return {
-            ...event,
-            params: {...event.params, threadId: rootSessionId},
-        } as ServerNotification;
     }
 }

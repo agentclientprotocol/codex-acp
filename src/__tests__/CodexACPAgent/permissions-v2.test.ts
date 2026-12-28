@@ -203,7 +203,8 @@ describe('session/request_permission over ACP v2', () => {
         const {finishTurn} = await startRunningPrompt(client);
         const start = client.transcript.length;
 
-        const response = await client.triggerApproval(CommandExecutionApprovalRequest.method, commandApprovalParams());
+        const params = commandApprovalParams({command: "/bin/zsh -lc 'ls -la'"});
+        const response = await client.triggerApproval(CommandExecutionApprovalRequest.method, params);
 
         expect(response).toEqual({decision: "decline"});
         const transcript = client.transcript.slice(start);

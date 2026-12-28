@@ -1,0 +1,12 @@
+[
+  {
+    "toolCallId": "short",
+    "title": "Sleep 500ms",
+    "kind": "other",
+    "status": "completed",
+    "rawInput": {
+      "durationMs": 500
+    },
+    "sessionUpdate": "tool_call"
+  }
+]

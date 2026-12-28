@@ -567,15 +567,16 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         const previous = this.configurations.get(threadId);
         const cwd = observed.cwd !== undefined && isAbsoluteProtocolPath(observed.cwd) ? observed.cwd : null;
         if (this.retired || (!previous && !observed.model && observed.effort === null && cwd === null && source !== "settings")) return;
-        this.configurationRequests.delete(threadId);
+        // Activity omits the working directory, so keep the pending thread read.
+        if (source !== "activity") this.configurationRequests.delete(threadId);
         const next: Configuration = {...previous};
         if (observed.model) next.model = preferredModel(previous?.model, {model: observed.model, source});
         if (cwd !== null && (!previous?.cwd || MODEL_SOURCE_RANK[source] >= MODEL_SOURCE_RANK[previous.cwd.source])) {
             next.cwd = {value: cwd, source};
         }
-        const changedModel = next.model?.model !== previous?.model?.model;
-        // A new model cannot retain the old model's effort; null removes an unset or unavailable effort.
-        if (changedModel || !previous?.effort || MODEL_SOURCE_RANK[source] >= MODEL_SOURCE_RANK[previous.effort.source]) {
+        // A model switch resets the effort. The first model report can follow an effort-only update.
+        const modelChanged = previous?.model !== undefined && next.model?.model !== previous.model.model;
+        if (modelChanged || !previous?.effort || MODEL_SOURCE_RANK[source] >= MODEL_SOURCE_RANK[previous.effort.source]) {
             next.effort = {value: observed.effort, source};
         }
         this.configurations.set(threadId, next);
@@ -628,10 +629,11 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         }
     }
 
-    releaseReplay(): ServerNotification[] {
+    /** After a failed setup, the client cannot cancel a child until a later setup succeeds. */
+    releaseReplay(setupSucceeded: boolean): ServerNotification[] {
         this.snapshotting = this.deferLive;
         this.deferLive = false;
-        this.cancellationReady = true;
+        this.cancellationReady = setupSucceeded;
         return this.deferredLive.take();
     }
 
@@ -711,7 +713,7 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
                 // to describe an entity in this resume's background list.
                 await this.updateParentBackground(child, state);
                 if (!parent.hasBackgroundItem(item) && !hasBackgroundWork(state)) return;
-                const cancel = this.currentTurn(child) !== null ? {} : null;
+                const cancel = this.currentTurnId(child.threadId) !== null ? {} : null;
                 await this.session.updateSubagentState(child.sessionId, child.parentSessionId, state, {cancel});
                 child.cancelAdvertised = cancel !== null;
                 this.snapshots.delete(child.threadId);
@@ -836,12 +838,14 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         child.workRequests.clear();
     }
 
-    private currentTurn(child: Child): string | null {
-        if (this.retired || !child.live || this.unobservable.has(child.threadId)) return null;
-        const native = this.runningTurnId(child.threadId);
-        const turn = native ?? child.turnId ?? child.foregroundTurnId;
-        return turn === null || child.endedTurns.has(turn)
-            || this.receivedTurnEnds.get(child.threadId)?.has(turn) ? null : turn;
+    /** Returns the child's active turn ID, or `null` if there is no turn to interrupt. */
+    currentTurnId(threadId: string): string | null {
+        const child = this.children.get(threadId);
+        if (this.retired || this.unobservable.has(threadId) || child?.live === false) return null;
+        // Codex can send `turn/started` before the child is announced.
+        const turnId = this.runningTurnId(threadId) ?? child?.turnId ?? child?.foregroundTurnId;
+        if (turnId == null || child?.endedTurns.has(turnId) || this.receivedTurnEnds.get(threadId)?.has(turnId)) return null;
+        return turnId;
     }
 
     private async publishCancellation(child: Child, replayFlush = false): Promise<void> {
@@ -850,7 +854,7 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         await this.ensureAnnounced(child);
         if (!this.announced.has(child.threadId)) return;
         for (;;) {
-            const available = this.cancellationReady && this.currentTurn(child) !== null;
+            const available = this.cancellationReady && this.currentTurnId(child.threadId) !== null;
             if (available === child.cancelAdvertised) return;
             await this.session.update({sessionUpdate: "subagent_update", sessionId: child.sessionId,
                 capabilities: {cancel: available ? {} : null}}, child.parentSessionId);
@@ -859,12 +863,12 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         }
     }
 
-    /** Cancel the addressed foreground work. ACP v1 also cancels descendant work. */
+    /** Requests cancellation for the child and its descendants. ACP v2 leaves listed background work running. */
     async cancelChild(sessionId: string, interrupt: (threadId: string, turnId: string) => Promise<void>): Promise<void> {
         const child = [...this.children.values()].find(child => child.sessionId === sessionId);
-        if (!child || !this.cancellationReady || this.deferLive || !child.cancelAdvertised || this.currentTurn(child) === null) return;
-        const targets = this.interruptionTree(sessionId, false).map(target => ({child: target, turnId: this.currentTurn(target)}));
-        await Promise.all(targets.map(async ({child: target, turnId}) => {
+        if (!this.cancellationReady || this.deferLive || !child?.cancelAdvertised || this.currentTurnId(child.threadId) === null) return;
+        const targets = this.interruptionTree(sessionId, false).map(target => ({target, turnId: this.currentTurnId(target.threadId)}));
+        await Promise.all(targets.map(async ({target, turnId}) => {
             if (turnId === null || target.cancellingTurn === turnId) return;
             target.cancellingTurn = turnId;
             this.cancelChildInteractions(target);
@@ -916,9 +920,10 @@ export class StandardSubagentEventRouter implements SubagentEventRouter {
         return [...this.children.values()].filter(child => reachable.has(child.sessionId));
     }
 
+    /** Lists live child threads, including background work by default. A `null` turn ID means there is no turn to interrupt. */
     activeTurns(includeBackground = true): Array<{threadId: string; turnId: string | null}> {
         return this.interruptionTree(this.rootSessionId, includeBackground).filter(child => child.live)
-            .map(child => ({threadId: child.threadId, turnId: this.currentTurn(child)}));
+            .map(({threadId}) => ({threadId, turnId: this.currentTurnId(threadId)}));
     }
     setInteractionObserver(observer: (event: ServerNotification, sessionId: string) => Promise<void>): void { this.interactionObserver = observer; }
     isRetired(): boolean { return this.retired; }

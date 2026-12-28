@@ -180,6 +180,7 @@ describe('baseline tracker installed before thread/resume, so an auto-started go
                     phase: null,
                     moderation: null,
                     memoryCitation: null,
+                    fileEnvironment: null,
                     delivery: null,
                     questions: null,
                 },

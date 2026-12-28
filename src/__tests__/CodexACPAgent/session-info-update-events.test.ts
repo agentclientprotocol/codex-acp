@@ -69,7 +69,7 @@ describe("CodexEventHandler - session info updates", () => {
             client.emit({method: "turn/completed", params: {threadId: titleThreadId, turn: {
                 ...createTurn("completed", "title-turn"), items: [{
                     type: "agentMessage", id: "title", text: '{"title":"Stabilize CI tests"}',
-                    phase: null, memoryCitation: null, moderation: null, delivery: null, questions: null,
+                    phase: null, memoryCitation: null, fileEnvironment: null, moderation: null, delivery: null, questions: null,
                 }],
             }}});
             await vi.waitFor(() => expect(publishedTitles(client)).toEqual([save === "succeeds" ? "Stabilize CI tests" : "Fix the flaky test in CI"]));

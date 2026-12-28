@@ -61,7 +61,7 @@ function createFixture() {
     client.getAccount = vi.fn().mockResolvedValue({account: null, requiresOpenaiAuth: false});
     client.listSkills = vi.fn().mockResolvedValue({data: []});
     appServer.listModels = vi.fn().mockResolvedValue({data: [createTestModel()], nextCursor: null});
-    appServer.threadRead = vi.fn();
+    appServer.threadRead = vi.fn().mockResolvedValue({thread: createThread()});
     appServer.threadUnsubscribe = vi.fn().mockResolvedValue({});
     return {fixture, agent: fixture.getCodexAcpAgent(), appServer};
 }
@@ -78,27 +78,15 @@ function resumedThread() {
 }
 
 describe("a thread that another Codex client has loaded", () => {
-    it("fails session/load with a clear, typed error and installs no session", async () => {
+    it.each(["loadSession", "resumeSession"] as const)("fails %s with a typed error and installs no session", async method => {
         const {agent, appServer} = createFixture();
         appServer.threadResume = vi.fn().mockRejectedValue(ACTIVE_WRITER);
 
-        const load = agent.loadSession({sessionId: threadId, cwd: "/test/cwd", mcpServers: []});
+        const result = agent[method]({sessionId: threadId, cwd: "/test/cwd", mcpServers: []});
 
-        await expect(load).rejects.toBeInstanceOf(acp.RequestError);
-        await expect(load).rejects.toMatchObject(expectedError);
-        expect(appServer.threadRead).not.toHaveBeenCalled();
-        expect(() => agent.getSessionState(threadId)).toThrow(`Session ${threadId} not found`);
-    });
-
-    it("fails session/resume with the same error and installs no session", async () => {
-        const {agent, appServer} = createFixture();
-        appServer.threadResume = vi.fn().mockRejectedValue(ACTIVE_WRITER);
-
-        const resume = agent.resumeSession({sessionId: threadId, cwd: "/test/cwd", mcpServers: []});
-
-        await expect(resume).rejects.toBeInstanceOf(acp.RequestError);
-        await expect(resume).rejects.toMatchObject(expectedError);
-        expect(appServer.threadRead).not.toHaveBeenCalled();
+        await expect(result).rejects.toBeInstanceOf(acp.RequestError);
+        await expect(result).rejects.toMatchObject(expectedError);
+        expect(appServer.threadRead).toHaveBeenCalledExactlyOnceWith({threadId, includeTurns: false});
         expect(() => agent.getSessionState(threadId)).toThrow(`Session ${threadId} not found`);
     });
 

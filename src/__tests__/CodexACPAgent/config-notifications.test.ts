@@ -45,13 +45,13 @@ describe.each([1, 2] as const)("ACP v%s config notifications", version => {
         {configId: "collaboration_mode", value: "plan"},
         {configId: "model", value: "slow-model"},
         {configId: "reasoning_effort", value: "high"},
-        {configId: "fast-mode", value: "on"},
+        {configId: "fast-mode", value: "fast"},
     ])("publishes complete $configId state before its response, but not for a no-op", async ({configId, value}) => {
         const h = await connect(version);
         try {
             const params = {sessionId, configId,
-                ...(version === 2 ? {type: configId === "fast-mode" ? "boolean" : "id"} : {}),
-                value: version === 2 && configId === "fast-mode" ? true : value};
+                ...(version === 2 ? {type: "id"} : {}),
+                value};
             const start = h.wireMessages.length;
             const response = await h.request("session/set_config_option", params);
             assertBeforeResponse(h, start, response.configOptions);
@@ -73,6 +73,7 @@ describe.each([1, 2] as const)("ACP v%s config notifications", version => {
         {configId: "missing", value: "anything", nativeFailure: false, code: -32602},
         {configId: "mode", value: "missing", nativeFailure: false, code: -32602},
         {configId: "collaboration_mode", value: "plan", nativeFailure: true, code: -32603},
+        {configId: "mode", value: "read-only", nativeFailure: true, code: -32603},
     ])("does not publish a rejected $configId change (native failure: $nativeFailure)", async ({configId, value, nativeFailure, code}) => {
         const h = await connect(version);
         try {

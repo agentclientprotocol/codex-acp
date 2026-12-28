@@ -1066,7 +1066,7 @@ describe("CodexEventHandler - collab agent tool call events", () => {
                 };
                 mockFixture.sendServerNotification({method: "turn/completed", params: completion});
                 followUpCompleted.resolve(completion);
-                await expect(followUpPrompt.mock.results[0]?.value).resolves.toMatchObject({stopReason: "end_turn"});
+                await expect(followUpPrompt.mock.results[0]?.value).rejects.toMatchObject({data: {message: "Codex turn failed."}});
                 expect(mockFixture.getAcpConnectionEvents([])).not.toContainEqual(expect.objectContaining({
                     method: "sessionUpdate",
                     args: [{sessionId, update: expect.objectContaining({

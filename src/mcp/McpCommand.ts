@@ -3,6 +3,7 @@ import type {McpServerStatus} from "../app-server/v2";
 import type {SessionState} from "../CodexAcpServer";
 import {isThreadNotFoundError, isUnknownThreadError} from "../CodexThreadErrors";
 import {logger} from "../Logger";
+import {codexMcpServerName} from "../McpServerConfig";
 import {listMcpServerStatus} from "./McpServerStatusList";
 import type {McpServerSignIn} from "./McpServerSignIn";
 import type {McpStartupResult} from "./McpStartupTracker";
@@ -189,7 +190,8 @@ export class McpCommand {
     private async listServers(sessionState: SessionState): Promise<McpServerList> {
         const {servers, live} = await this.listServerStatus(sessionState.sessionId);
         const entries = servers.map(toEntry);
-        for (const name of sessionState.sessionMcpServers ?? []) {
+        for (const server of sessionState.mcpServers) {
+            const name = codexMcpServerName(server);
             if (!entries.some(entry => entry.name === name)) {
                 entries.push({name, status: null, toolCount: null, toolsError: null, authStatus: null, listedByCodex: false});
             }

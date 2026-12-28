@@ -44,6 +44,9 @@ npm run typecheck
 npm test
 ```
 
+6. Keep the minimum Codex version working.
+Clients can run the adapter with an older Codex, down to `minimumCodexVersion` in `package.json`. Do not raise it as part of a routine update. See "Codex Compatibility" in `AGENTS.md`.
+
 ## Non-Trivial Changes: Ask Before Finalizing
 
 When migration requires behavior decisions (not only schema fixes), ask the user first. Examples:
