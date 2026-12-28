@@ -52,4 +52,6 @@ The request fails with `-32602` for:
 
 To copy the session through a particular position, send the cursor that advertises `fork` there. To copy through the last completed turn, use its end cursor. If you have no cursor for the position, omit `cursorId` or send `null`. Codex then chooses the latest history it can copy. The response gives the new session ID and its settings.
 
+When goals are enabled, Codex copies the source's current goal, status, budget and usage independently of the history cursor. The copy belongs to the new session. Forking alone does not start work. Before the first turn, `/goal resume` or `_session/goal` with `action: "resume"` can start an explicit continuation for an idle fork if Codex has not started one.
+
 The new session is ready for prompts immediately. To display the copied history and its cursors, call `session/load` on v1 or `session/resume` with `replayFrom: {"type":"start"}` on v2. An unknown source session returns `-32002`.
