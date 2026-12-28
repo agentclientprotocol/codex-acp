@@ -198,20 +198,23 @@ export class AsyncQuestionElicitations {
         this.recentSharedForms.clear();
     }
 
-    /** A recorded peer reply closes the matching form without submitting a second answer. */
-    closePeerAnsweredForms(item: ThreadItem & {type: "userMessage"}): void {
-        if (this.requests.size === 0 || item.content.length !== 1) return;
+    /** Closes matching forms and reports whether the recorded reply answered a pending question. */
+    closePeerAnsweredForms(item: ThreadItem & {type: "userMessage"}): boolean {
+        if (this.requests.size === 0 || item.content.length !== 1) return false;
         const input = item.content[0];
-        if (input?.type !== "text") return;
+        if (input?.type !== "text") return false;
         const replies = parseAsyncQuestionReply(input.text);
-        if (replies === null) return;
+        if (replies === null) return false;
         const answered = new Set(replies.filter(reply => reply.answer.trim()).map(reply => reply.questionItemId));
+        let closed = false;
         for (const [messageId, form] of this.requests) {
             if (!form.questionIds.some(id => answered.has(id))) continue;
             form.answeredByPeer = true;
             this.requests.delete(messageId);
             form.controller.abort();
+            closed = true;
         }
+        return closed;
     }
 
     /** Opens the questions of a completed async message without waiting for an answer. */

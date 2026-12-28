@@ -200,6 +200,30 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         expect(elicitationRequests(client)).toHaveLength(2);
         expect(client.wireMessages.filter(frame => "method" in frame && frame.method === "$/cancel_request"))
             .toEqual([expect.objectContaining({params: {requestId: firstFormId}})]);
+        const answerText = "> Which environment?\n\nProduction";
+        const userMessages = client.scopedUpdates.filter(({update}) => update.sessionUpdate === "user_message_chunk");
+        if (protocolVersion === 1) {
+            expect(userMessages).toEqual([{sessionId, update: expect.objectContaining({
+                sessionUpdate: "user_message_chunk",
+                messageId: peerAnswer.id,
+                content: {type: "text", text: answerText},
+            })}]);
+        } else {
+            expect(userMessages).toEqual(origin === "IDE" ? [{sessionId, update: expect.objectContaining({
+                sessionUpdate: "user_message_chunk",
+                messageId: client.turnStartParams[0]!["clientUserMessageId"],
+                content: {type: "text", text: "Hello"},
+            })}] : []);
+            const answerToolCallId = `async-question-reply:${peerAnswer.id}`;
+            const answerUpdates = client.scopedUpdates.filter(({update}) =>
+                update.sessionUpdate === "tool_call_update" && update.toolCallId === answerToolCallId);
+            expect(answerUpdates).toEqual([{sessionId, update: expect.objectContaining({
+                sessionUpdate: "tool_call_update",
+                toolCallId: answerToolCallId,
+                status: "completed",
+                content: [{type: "content", content: {type: "text", text: answerText}}],
+            })}]);
+        }
         expect(steers).toEqual([]);
         expect(client.turnStartParams).toHaveLength(origin === "IDE" ? 1 : 0);
 

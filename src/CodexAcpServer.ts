@@ -2191,9 +2191,8 @@ export class CodexAcpServer {
         if (threadId !== sessionId || this.sessionIsClosing(sessionId)) return;
         // A native reply can lack a client ID and be mistaken for the original v1 prompt.
         // Its recorded question ID can settle the form even after the asking turn ends.
-        if (!handledLocally || item.clientId == null) {
-            this.asyncQuestions.get(sessionId)?.closePeerAnsweredForms(item);
-        }
+        const closedPeerForm = (!handledLocally || item.clientId == null)
+            && this.asyncQuestions.get(sessionId)?.closePeerAnsweredForms(item) === true;
         if (turnId !== codexReportedRunningTurnId) return;
         let reported = this.sharedUserMessages.get(sessionState);
         if (reported?.turnId !== turnId) {
@@ -2203,7 +2202,8 @@ export class CodexAcpServer {
         if (reported.itemIds.has(item.id)) return;
         // Remember local items too: a repeated completion for a finished steer is still local.
         reported.itemIds.add(item.id);
-        if (handledLocally) return;
+        // A matched peer answer must be visible even when the v1 fallback classified it as local.
+        if (handledLocally && !closedPeerForm) return;
         const session = new ACPSessionConnection(this.connection, sessionId);
         for (const update of this.replayedUserMessageUpdates(item, sessionState.clientCapabilities)) {
             await session.update(update);
