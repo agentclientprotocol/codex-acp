@@ -60,7 +60,6 @@ import type {
     ThreadItemsListResponse,
     Turn,
     TurnCompletedNotification,
-    TurnSteerResponse,
     UserInput,
 } from "./app-server/v2";
 import packageJson from "../package.json";
@@ -1884,12 +1883,16 @@ export class CodexAcpClient {
         });
     }
 
-    async steerTurn(params: { threadId: string, turnId: string, prompt: acp.ContentBlock[], clientUserMessageId: string }): Promise<TurnSteerResponse> {
+    async steerTurn(params: {
+        threadId: string, turnId: string, prompt: acp.ContentBlock[], clientUserMessageId: string,
+        cancelBlockedToolApproval?: true,
+    }): ReturnType<CodexAppServerClient["turnSteer"]> {
         return await this.codexClient.turnSteer({
             threadId: params.threadId,
             expectedTurnId: params.turnId,
             input: buildPromptItems(params.prompt),
             clientUserMessageId: params.clientUserMessageId,
+            ...(params.cancelBlockedToolApproval && {cancelBlockedToolApproval: true}),
         });
     }
 

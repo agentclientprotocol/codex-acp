@@ -1,5 +1,6 @@
 import {afterEach, describe, expect, it, onTestFinished, vi} from "vitest";
 import {SESSION_STEERING_METHOD} from "../../AcpExtensions";
+import {SHARED_STEER_CANCEL_TOOL_APPROVALS_ENV, SHARED_STEER_PAST_TOOL_APPROVAL_METHOD} from "../../SharedAppServerBridge";
 import {settledWithin} from "../../StdUtils";
 import {deferred} from "../acp-test-utils";
 import {connectSession, createTurn, sessionId, turnCompleted, turnStarted} from "./v2-prompt-harness";
@@ -7,9 +8,12 @@ import {connectSession, createTurn, sessionId, turnCompleted, turnStarted} from 
 const followUp = {sessionId, prompt: [{type: "text" as const, text: "Follow up"}]};
 const promptRequired = {outcome: "promptRequired", reason: "noRunningTurn"};
 
-async function openSharedSession(version: 1 | 2 = 1) {
+async function openSharedSession(version: 1 | 2 = 1, {optIn = true, notices = false} = {}) {
     vi.stubEnv("CODEX_ACP_SHARED_SOCKET", "/tmp/shared-codex-test.sock");
-    const client = await connectSession(version);
+    vi.stubEnv(SHARED_STEER_CANCEL_TOOL_APPROVALS_ENV, optIn ? "1" : undefined);
+    const client = await connectSession(version, {
+        ...(notices && {v1ClientCapabilities: {session: {notices: {}}}}),
+    });
     onTestFinished(() => client.connection.close());
     return client;
 }
@@ -41,7 +45,8 @@ describe("shared ACP steering", () => {
                 await expect(settledWithin(client.request(SESSION_STEERING_METHOD, followUp), 1_000)).resolves.toEqual(promptRequired);
             }
             expect(client.turnStartParams).toHaveLength(1);
-            expect(client.backend.mock.calls.filter(([method]: [string]) => method === "turn/steer")).toEqual([]);
+            expect(client.backend.mock.calls.filter(([method]: [string]) =>
+                method === "turn/steer" || method === SHARED_STEER_PAST_TOOL_APPROVAL_METHOD)).toEqual([]);
         } finally {
             finishPrompt.resolve();
             await response;
@@ -66,10 +71,14 @@ describe("shared ACP steering", () => {
         }
     });
 
-    it.each([1, 2] as const)("keeps steering an active shared turn over ACP v%i", async version => {
-        const client = await openSharedSession(version);
+    it.each([
+        {version: 1, optIn: true},
+        {version: 1, optIn: false},
+        {version: 2, optIn: true},
+    ] as const)("keeps steering an active shared turn over ACP v$version with opt-in $optIn", async ({version, optIn}) => {
+        const client = await openSharedSession(version, {optIn});
         const steerTurn = vi.fn(async () => ({turnId: "peer-turn"}));
-        client.setCodexResponse("turn/steer", steerTurn);
+        client.setCodexResponse(version === 1 && optIn ? SHARED_STEER_PAST_TOOL_APPROVAL_METHOD : "turn/steer", steerTurn);
         client.emit(turnStarted("peer-turn"));
         await client.waitForNotifications();
 
@@ -80,12 +89,27 @@ describe("shared ACP steering", () => {
         expect(client.turnStartParams).toEqual([]);
     });
 
+    it("reports an accepted steer that still needs a decision to a client with session notices", async () => {
+        const client = await openSharedSession(1, {notices: true});
+        client.setCodexResponse(SHARED_STEER_PAST_TOOL_APPROVAL_METHOD, async () => ({
+            turnId: "peer-turn", pendingApproval: true,
+        }));
+        client.emit(turnStarted("peer-turn"));
+        await client.waitForNotifications();
+
+        await expect(client.request(SESSION_STEERING_METHOD, followUp)).resolves.toEqual({outcome: "injected"});
+        await vi.waitFor(() => expect(client.scopedUpdates).toContainEqual({
+            sessionId,
+            update: expect.objectContaining({sessionUpdate: "notice", title: "Steer queued"}),
+        }));
+    });
+
     it("does not send an explicitly cancelled retry from the shared steering queue", async () => {
         const client = await openSharedSession();
         const dispatch = vi.spyOn(client.agent, "extMethod");
         const nativeReply = deferred<{turnId: string}>();
         const steerTurn = vi.fn(() => nativeReply.promise);
-        client.setCodexResponse("turn/steer", steerTurn);
+        client.setCodexResponse(SHARED_STEER_PAST_TOOL_APPROVAL_METHOD, steerTurn);
         client.emit(turnStarted("peer-turn"));
         await client.waitForNotifications();
 

@@ -121,7 +121,7 @@ import {
 } from "./ModelConfigOption";
 import {PromptTokenUsage, ThreadTokenUsage, type TokenCount, usageFields} from "./TokenCount";
 import {CodexCommands, type PromptKind} from "./CodexCommands";
-import {SteeringQueue} from "./SteeringQueue";
+import {SteeringQueue, type QueuedSteerRequest} from "./SteeringQueue";
 import type {TurnStartReservation} from "./TurnStartReservation";
 import type {QuotaMeta} from "./QuotaMeta";
 import {logger} from "./Logger";
@@ -182,6 +182,7 @@ import packageJson from "../package.json";
 import {SteerLanding} from "./SteerLanding";
 import {isJetBrains2026_1Client} from "./JBUtils";
 import {clientSupportsNotices, createSessionNotice} from "./SessionNotice";
+import {SHARED_STEER_CANCEL_TOOL_APPROVALS_ENV} from "./SharedAppServerBridge";
 import {
     afterEntity,
     beforeUserMessageCursorUpdate,
@@ -4149,7 +4150,7 @@ export class CodexAcpServer {
      *     {@link performSteeringRequest}.
      */
     async executeOrQueueSteeringRequest(
-        params: SessionSteerRequest, insertion?: V2SteeringPrompt, signal?: AbortSignal,
+        params: QueuedSteerRequest, insertion?: V2SteeringPrompt, signal?: AbortSignal,
     ): Promise<SessionSteeringResponse> {
         this.assertSessionNotReloading(params.sessionId);
         const reservation = insertion === undefined && params._meta?.steering?.idleBehavior !== "promptRequired"
@@ -4200,7 +4201,7 @@ export class CodexAcpServer {
      *     the outcome of starting a legacy fallback turn.
      */
     private async performSteeringRequest(
-        params: SessionSteerRequest,
+        params: QueuedSteerRequest,
         insertion?: V2SteeringPrompt,
         reservation?: TurnStartReservation,
         signal?: AbortSignal,
@@ -4221,7 +4222,7 @@ export class CodexAcpServer {
     }
 
     private async tryInjectSteeringRequest(
-        params: SessionSteerRequest,
+        params: QueuedSteerRequest,
         clientUserMessageId: string,
         insertion?: V2SteeringPrompt,
         signal?: AbortSignal,
@@ -4272,7 +4273,7 @@ export class CodexAcpServer {
      *     return "promptRequired" or use the legacy new-turn fallback.
      */
     private async injectSteerIntoActiveTurn(
-        params: SessionSteerRequest,
+        params: QueuedSteerRequest,
         turnId: string,
         sessionState: SessionState,
         clientUserMessageId: string,
@@ -4296,16 +4297,23 @@ export class CodexAcpServer {
     }
 
     private async sendSteerToActiveTurn(
-        params: SessionSteerRequest,
+        params: QueuedSteerRequest,
         turnId: string,
         sessionState: SessionState,
         clientUserMessageId: string,
         landing: SteerLanding,
     ): Promise<boolean> {
         try {
-            await this.runWithProcessCheck(() => this.codexAcpClient.steerTurn({
+            const result = await this.runWithProcessCheck(() => this.codexAcpClient.steerTurn({
                 threadId: params.sessionId, turnId, prompt: params.prompt, clientUserMessageId,
+                ...(params.cancelBlockedToolApproval && {cancelBlockedToolApproval: true}),
             }));
+            if (params.cancelBlockedToolApproval && result?.pendingApproval && clientSupportsNotices(this.clientCapabilities)) {
+                void this.connection.notify(acp.methods.client.session.update, {
+                    sessionId: params.sessionId,
+                    update: createSessionNotice("info", "Steer queued", "A pending decision still needs a response in Codex."),
+                }).catch(error => logger.error("Could not report the pending steering decision", error));
+            }
             return true;
         } catch (error) {
             await this.codexAcpClient.waitForSessionNotifications(params.sessionId);
@@ -4450,7 +4458,7 @@ export class CodexAcpServer {
         return await pendingTurnStart.promise;
     }
 
-    private parseSessionSteerParams(params: Record<string, unknown>): SessionSteerRequest {
+    private parseSessionSteerParams(params: Record<string, unknown>): QueuedSteerRequest {
         const sessionId = params["sessionId"];
         const prompt = params["prompt"];
         if (typeof sessionId !== "string" || !Array.isArray(prompt)) {
@@ -4472,6 +4480,9 @@ export class CodexAcpServer {
         return {
             sessionId: sessionId,
             prompt: prompt as acp.ContentBlock[],
+            // Only explicit legacy IDE steers opt into skipping an ordinary tool approval.
+            ...(this.sharedAppServer && this.protocolVersion === 1
+                && process.env[SHARED_STEER_CANCEL_TOOL_APPROVALS_ENV] === "1" && {cancelBlockedToolApproval: true}),
             // Air's local client omits the metadata. Starting its next prompt here can outlive its
             // steering deadline and duplicate the prompt if Air retries while the shared turn changes.
             ...(this.sharedAppServer || idleBehavior === "promptRequired" ? {

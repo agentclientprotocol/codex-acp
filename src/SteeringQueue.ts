@@ -2,8 +2,10 @@ import type {V2SteeringPrompt} from "./AcpV2Prompt";
 import type {SessionSteerRequest, SessionSteeringResponse} from "./AcpExtensions";
 import type {TurnStartReservation} from "./TurnStartReservation";
 
+export type QueuedSteerRequest = SessionSteerRequest & {cancelBlockedToolApproval?: true};
+
 interface QueuedSteering {
-    params: SessionSteerRequest;
+    params: QueuedSteerRequest;
     insertion: V2SteeringPrompt | undefined;
     reservation: TurnStartReservation | undefined;
     signal: AbortSignal | undefined;
@@ -22,12 +24,12 @@ export class SteeringQueue {
 
     constructor(
         private readonly handle: (
-            params: SessionSteerRequest, insertion?: V2SteeringPrompt, reservation?: TurnStartReservation, signal?: AbortSignal,
+            params: QueuedSteerRequest, insertion?: V2SteeringPrompt, reservation?: TurnStartReservation, signal?: AbortSignal,
         ) => Promise<SessionSteeringResponse>,
     ) {}
 
     enqueue(
-        params: SessionSteerRequest, insertion?: V2SteeringPrompt, reservation?: TurnStartReservation, signal?: AbortSignal,
+        params: QueuedSteerRequest, insertion?: V2SteeringPrompt, reservation?: TurnStartReservation, signal?: AbortSignal,
     ): Promise<SessionSteeringResponse> {
         return new Promise<SessionSteeringResponse>((resolve, reject) => {
             this.pending.push({params, insertion, reservation, signal, resolve, reject});

@@ -4,6 +4,7 @@ import {explainCodexError} from "./CodexErrorExplanations";
 import {isThreadNotMaterializedError} from "./CodexThreadErrors";
 import {logger} from "./Logger";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
+import {SHARED_STEER_PAST_TOOL_APPROVAL_METHOD, type SharedSteerResponse} from "./SharedAppServerBridge";
 import {settledWithin} from "./StdUtils";
 import {McpOauthCompletions} from "./mcp/McpOauthCompletions";
 import {McpStartupTracker} from "./mcp/McpStartupTracker";
@@ -108,7 +109,6 @@ import type {
     TurnStartParams,
     TurnStartResponse,
     TurnSteerParams,
-    TurnSteerResponse,
     CommandExecutionRequestApprovalParams,
     CommandExecutionRequestApprovalResponse,
     FileChangeRequestApprovalParams,
@@ -676,8 +676,11 @@ export class CodexAppServerClient {
         return await this.sendRequest({ method: "turn/interrupt", params: params });
     }
 
-    async turnSteer(params: TurnSteerParams): Promise<TurnSteerResponse> {
-        return await this.sendRequest({ method: "turn/steer", params: params });
+    async turnSteer({
+        cancelBlockedToolApproval, ...params
+    }: TurnSteerParams & {cancelBlockedToolApproval?: true}): Promise<SharedSteerResponse> {
+        return await this.sendRequest({method: "turn/steer", params},
+            this.sharedSocket && cancelBlockedToolApproval ? SHARED_STEER_PAST_TOOL_APPROVAL_METHOD : undefined);
     }
 
     async reviewStart(params: ReviewStartParams): Promise<ReviewStartResponse> {
@@ -1475,7 +1478,10 @@ export class CodexAppServerClient {
         return [...this.threadLoads.keys()];
     }
 
-    private async sendRequest<R>(request: CodexRequest): Promise<R> {
+    private async sendRequest<R>(
+        request: CodexRequest,
+        bridgeMethod?: typeof SHARED_STEER_PAST_TOOL_APPROVAL_METHOD,
+    ): Promise<R> {
         if (this.sharedSocket && (SHARED_DAEMON_MUTATIONS.has(request.method)
             || (request.method === "account/read" && request.params.refreshToken === true))) {
             // The attached daemon owns its login, credentials and configuration across clients.
@@ -1499,7 +1505,7 @@ export class CodexAppServerClient {
         try {
             if (loadedThreadId === null) {
                 if (request.params) {
-                    result = await this.connection.sendRequest<R>(request.method, request.params)
+                    result = await this.connection.sendRequest<R>(bridgeMethod ?? request.method, request.params)
                 }
                 else {
                     result = await this.connection.sendRequest<R>(request.method);
