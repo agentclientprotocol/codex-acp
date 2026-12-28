@@ -475,9 +475,11 @@ describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
     it("delivers a previously inactive owned child's next turn without another spawn", async () => {
         await connect();
         const resumes = history(h, [activityItem()], sessionId, false);
+        const terminals = vi.spyOn(h.appServer, "threadBackgroundTerminalsList");
         await load();
         await flush(h);
         expect(resumes).toEqual([sessionId]);
+        expect(terminals).not.toHaveBeenCalledWith(expect.objectContaining({threadId: worker}));
         h.emit(onWorker(turnStarted("awakened")));
         h.emit(onWorker(agentMessageDelta("Awake", "awakened", "awake")));
         await flush(h);

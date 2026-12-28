@@ -4975,9 +4975,6 @@ export class CodexAcpServer {
                 const childState = {...state, cwd: recordedCwd && isAbsoluteProtocolPath(recordedCwd) ? recordedCwd : state.cwd};
                 await this.streamStandardHistory(childSession, items, childState, isOpen, cursors, history.thread,
                     new Set([...ancestry, childThreadId]), replayed, gaps);
-                if (state.asyncTasks) {
-                    await state.asyncTasks.reconcile(childThreadId, childId);
-                }
             } catch (error) {
                 if (state.strictChildHistory || error instanceof SessionClosedDuringLoadError) throw error;
                 gaps.add(childThreadId);
