@@ -23,7 +23,8 @@
       "options": {},
       "title": {},
       "_meta": {
-        "ephemeral": {}
+        "ephemeral": {},
+        "outputSchema": {}
       }
     },
     "auth": {

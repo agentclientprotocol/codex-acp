@@ -112,7 +112,7 @@ import {
 import {listGatewayModelsOfRevision, type ModelList, modelListModels, readModelList} from "./ModelList";
 import {findSupportedEffort} from "./ModelConfigOption";
 import {type ProviderStartupConfig, configOverride, expandConfigTables, NO_PROVIDER_STARTUP_CONFIG, sessionWorkspaceConfig} from "./CodexConfigOverride";
-import {recordOrNull} from "./permissions/json";
+import {normalizeJsonObject, recordOrNull} from "./permissions/json";
 import {disableUnsupportedSkills, withoutUnsupportedSkills} from "./UnsupportedSkills";
 export type {SessionMetadata, SessionMetadataWithThread} from "./SessionMetadata";
 /** A null turn marks unavailable outcome metadata, not a failed turn. */
@@ -1678,6 +1678,7 @@ export class CodexAcpClient {
         stopSignal?: AbortSignal,
     ): Promise<TurnCompletedNotification | null> {
         const input = buildPromptItems(request.prompt);
+        const outputSchema = recordOrNull(recordOrNull(request._meta?.["codex"])?.["outputSchema"]);
         const effort = modelId.effort as ReasoningEffort | null; //TODO remove unsafe conversion
         // Codex treats configured writable roots as workspace roots, and a managed profile allowlist rejects
         // writable roots outside them. See docs/permissions.md.
@@ -1687,6 +1688,7 @@ export class CodexAcpClient {
         return await this.runPromptTurn({
             threadId: request.sessionId,
             input: input,
+            ...(outputSchema && {outputSchema: normalizeJsonObject(outputSchema)}),
             // Codex loads named profiles from cwd. Only the execution environment needs the real path.
             ...(resolvedCwd
                 ? {environments: [{environmentId: LOCAL_ENVIRONMENT_ID, cwd: resolvedCwd, runtimeWorkspaceRoots}]}

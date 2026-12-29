@@ -1044,7 +1044,7 @@ export class CodexAcpServer {
             title: {},
             additionalDirectories: {},
             systemPrompt: {},
-            _meta: {ephemeral: {}},
+            _meta: {ephemeral: {}, outputSchema: {}},
         };
     }
 

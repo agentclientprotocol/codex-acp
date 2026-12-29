@@ -56,6 +56,20 @@ describeIntegration("integration: text reply", () => {
         await stopAll(agent, mock);
     });
 
+    it("sends a prompt's output schema to the model for one turn", async () => {
+        const outputSchema = {
+            type: "object", properties: {count: {type: "integer"}}, required: ["count"], additionalProperties: false,
+        };
+        mock.enqueue(textResponse('{"count":3}'), textResponse("Done"));
+        await agent.connection.request("session/prompt", {
+            sessionId, prompt: [{type: "text", text: "Count the words"}], _meta: {codex: {outputSchema}},
+        });
+        await sendPrompt(agent, sessionId, "Thanks");
+        expect(mock.promptRequests[0]).toMatchObject({text: {format: {type: "json_schema", schema: outputSchema}}});
+        expect(mock.promptRequests[1]).not.toHaveProperty("text.format.schema");
+        expectNoUnscriptedModelRequests(mock);
+    });
+
     it("keeps context across ephemeral prompts and saves only the ordinary session", async () => {
         const cwd = agent.workspaceDir;
         const {sessionId: ephemeralId} = await agent.connection.request("session/new", {
