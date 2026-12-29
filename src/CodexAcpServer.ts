@@ -5311,7 +5311,7 @@ export class CodexAcpServer {
             case "fileChange":
                 return [renderer.render(FileChangeReporter.started(item, renderer.capabilities.diffPatchFormat))];
             case "commandExecution":
-                return CommandReporter.history(item).map(facts => renderer.render(facts));
+                return (await CommandReporter.history(item)).map(facts => renderer.render(facts));
             case "mcpToolCall":
                 return [renderer.render(McpToolReporter.started(item))];
             case "dynamicToolCall":

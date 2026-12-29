@@ -2,7 +2,7 @@ import { describe, it, expect, onTestFinished, vi } from "vitest";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { createCodexMockTestFixture, createTestModel } from "../acp-test-utils";
 import type { Model, Thread, ThreadGoal, UserInput } from "../../app-server/v2";
-import { codexResponse, connectSession, createThread, createTurn, cwd, sessionId } from "./v2-prompt-harness";
+import { codexResponse, commandExecutionItem, connectSession, createThread, createTurn, cwd, sessionId, sessionUpdates } from "./v2-prompt-harness";
 
 describe("CodexACPAgent - loadSession", () => {
     it.each([1, 2] as const)("preserves every native user input kind during ACP v%s history replay", async version => {
@@ -42,6 +42,38 @@ describe("CodexACPAgent - loadSession", () => {
         expect(chunks).toEqual(
             cases.map(({content}) => ({sessionUpdate: "user_message_chunk", messageId, content})),
         );
+    });
+
+    it.each([1, 2] as const)("keeps read output but omits missing file locations during ACP v%s replay", async version => {
+        const client = await connectSession(version, {
+            openSession: false, v1ClientCapabilities: {_meta: {terminal_output: true}},
+        });
+        onTestFinished(() => client.connection.close());
+        const existing = import.meta.filename;
+        const missing = `${existing}.deleted`;
+        const thread = createThread();
+        thread.turns = [{
+            ...createTurn("completed"), itemsView: "full",
+            items: [missing, existing, "relative.txt"].map(path => ({
+                ...commandExecutionItem(path, "completed"),
+                command: `cat ${path}`,
+                commandActions: [{type: "read", command: `cat ${path}`, name: "cat", path}],
+                aggregatedOutput: "saved text\n",
+            })),
+        }];
+        client.setCodexResponse("thread/read", async () => ({thread}));
+        if (version === 1) await client.request("session/load", {sessionId, cwd, mcpServers: []});
+        else await client.request("session/resume", {sessionId, cwd, replayFrom: {type: "start"}});
+
+        const reads = sessionUpdates(client).flatMap(update =>
+            update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update" ? [update] : []);
+        expect(reads.filter(update => update.kind === "read").map(update => update.locations ?? [])).toEqual([
+            [], [{path: existing}], [{path: "relative.txt"}],
+        ]);
+        expect(reads.filter(update => update.toolCallId === missing)).toMatchObject([
+            {title: `Read file '${missing}'`},
+            {content: [{type: "content", content: {type: "text", text: "saved text\n"}}]},
+        ]);
     });
 
     it("replays Desktop attachments as resources in the original user message", async () => {
