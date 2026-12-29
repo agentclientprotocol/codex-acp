@@ -17,6 +17,7 @@
  */
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {type AcpClientConnection, AcpV2Connection} from "./ACPSessionConnection";
+import {FORM_ANSWERED_BY_PEER, SHARED_FORM_CANCELLATION_SIGNAL} from "./AcpResponseDelivery";
 import type {ThreadItem, ToolRequestUserInputQuestion} from "./app-server/v2";
 import {buildUserInputSchema, userInputAnswers, userInputAnswerText} from "./CodexElicitationHandler";
 import type {SessionSteeringResponse, SessionSteerRequest} from "./AcpExtensions";
@@ -30,6 +31,8 @@ const REPLY_END = "</send_user_message_question_reply>";
 // Codex bounds the model-authored parts of a reply, and falls back to plain text for a longer question id.
 const MAX_REPLY_FIELD_LENGTH = 512;
 const MAX_RECENT_SHARED_FORMS = 256;
+const DECLINED_FORM_TEXT = "The user declined to answer this question.";
+const CANCELED_FORM_TEXT = "The user cancelled the question form without answering.";
 
 export type AsyncQuestionReply = {questionItemId: string, question: string, answer: string};
 
@@ -205,13 +208,20 @@ export class AsyncQuestionElicitations {
         if (input?.type !== "text") return false;
         const replies = parseAsyncQuestionReply(input.text);
         if (replies === null) return false;
-        const answered = new Set(replies.filter(reply => reply.answer.trim()).map(reply => reply.questionItemId));
+        const recorded = replies.filter(reply => reply.answer.trim());
+        const resolvedQuestionIds = new Set(recorded.map(reply => reply.questionItemId));
+        // Keep ordinary dismissal for the decline and cancellation text in the legacy envelope.
+        const answeredQuestionIds = new Set(recorded.filter(({answer}) => {
+            const text = answer.trim();
+            return text !== DECLINED_FORM_TEXT && text !== CANCELED_FORM_TEXT;
+        }).map(reply => reply.questionItemId));
         let closed = false;
         for (const [messageId, form] of this.requests) {
-            if (!form.questionIds.some(id => answered.has(id))) continue;
+            if (!form.questionIds.some(id => resolvedQuestionIds.has(id))) continue;
             form.answeredByPeer = true;
             this.requests.delete(messageId);
-            form.controller.abort();
+            const answered = form.questionIds.some(id => answeredQuestionIds.has(id));
+            form.controller.abort(answered ? FORM_ANSWERED_BY_PEER : undefined);
             closed = true;
         }
         return closed;
@@ -235,7 +245,7 @@ export class AsyncQuestionElicitations {
             answeredByPeer: false,
         };
         this.requests.set(message.id, pending);
-        const request: acp.CreateElicitationRequest = {
+        const request: acp.CreateElicitationRequest & {[SHARED_FORM_CANCELLATION_SIGNAL]?: AbortSignal} = {
             sessionId: this.sessionId,
             mode: "form",
             message: questionTitle(questions),
@@ -244,6 +254,7 @@ export class AsyncQuestionElicitations {
                 description: "Codex keeps working while you answer. Your answer continues the conversation.",
             },
             _meta: {codex: {delivery: "async"}},
+            ...(this.shared ? {[SHARED_FORM_CANCELLATION_SIGNAL]: pending.controller.signal} : {}),
         };
         void this.client.createElicitation(request, pending.controller.signal).then(
             response => this.answer(message, questions, response, pending)
@@ -293,9 +304,9 @@ function asyncQuestionAnswerText(action: acp.CreateElicitationResponse["action"]
         case "accept":
             return userInputAnswerText(answers);
         case "decline":
-            return "The user declined to answer this question.";
+            return DECLINED_FORM_TEXT;
         case "cancel":
-            return "The user cancelled the question form without answering.";
+            return CANCELED_FORM_TEXT;
         default:
             return "";
     }

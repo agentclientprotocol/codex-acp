@@ -2,6 +2,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import {RequestError} from '@agentclientprotocol/sdk/unstable';
 import type * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type {ThreadItem} from '../../app-server/v2';
+import {ELICITATION_RESOLUTION_META} from '../../AcpResponseDelivery';
 import {asyncQuestionItemId, formatAsyncQuestionReply} from '../../CodexAsyncQuestions';
 import {
     agentMessageDelta,
@@ -187,6 +188,7 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         await client.waitForNotifications();
         expect(pending[0]!.signal.aborted).toBe(false);
 
+        const beforeReply = client.wireMessages.length;
         client.emit(itemCompleted(peerAnswer, sharedTurn));
         await vi.waitFor(() => expect(pending[0]!.signal.aborted).toBe(true));
         expect(pending[1]!.signal.aborted).toBe(false);
@@ -198,8 +200,16 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         await client.waitForNotifications();
         await settle();
         expect(elicitationRequests(client)).toHaveLength(2);
-        expect(client.wireMessages.filter(frame => "method" in frame && frame.method === "$/cancel_request"))
-            .toEqual([expect.objectContaining({params: {requestId: firstFormId}})]);
+        expect(elicitationRequests(client).map(request => request._meta)).toEqual([
+            {codex: {delivery: "async"}}, {codex: {delivery: "async"}},
+        ]);
+        expect(formCancelParams(client)).toEqual([{
+            requestId: firstFormId,
+            _meta: {[ELICITATION_RESOLUTION_META]: {outcome: "answered"}},
+        }]);
+        const replyNotifications = client.wireMessages.slice(beforeReply).flatMap(frame =>
+            "method" in frame && !("id" in frame) ? [frame.method] : []);
+        expect(new Set(replyNotifications)).toEqual(new Set(["$/cancel_request", "session/update"]));
         const answerText = "> Which environment?\n\nProduction";
         const userMessages = client.scopedUpdates.filter(({update}) => update.sessionUpdate === "user_message_chunk");
         if (protocolVersion === 1) {
@@ -236,6 +246,42 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         });
         client.emit(turnCompleted(sharedTurn));
         await client.waitForNotifications();
+    });
+
+    function formCancelParams(client: PromptSession) {
+        return client.wireMessages.flatMap(frame => "method" in frame && frame.method === "$/cancel_request" && !("id" in frame)
+            ? [frame.params] : []);
+    }
+
+    it.each([
+        "The user declined to answer this question.",
+        "The user cancelled the question form without answering.",
+    ])('withdraws a recorded dismissal and a session close without answer metadata: %s', async answer => {
+        vi.stubEnv("CODEX_ACP_SHARED_SOCKET", "/tmp/shared-codex-test.sock");
+        const forms: AbortSignal[] = [];
+        const {client, steers} = await connect((_, signal) => new Promise(resolve => {
+            forms.push(signal);
+            signal.addEventListener("abort", () => resolve({action: "cancel"}), {once: true});
+        }));
+        await askDuringTurn(client);
+        client.emit(itemCompleted({...questionItem, id: "independent-question"}));
+        await vi.waitFor(() => expect(forms).toHaveLength(2));
+        const [matched, other] = forms;
+        const [firstRequestId, secondRequestId] = client.wireMessages.flatMap(frame =>
+            "method" in frame && frame.method === "elicitation/create" && "id" in frame ? [frame.id] : []);
+        const peerAnswer = userMessageItem(null, formatAsyncQuestionReply([{
+            questionItemId: asyncQuestionItemId(questionItem.id, 0), question: "Which environment?", answer,
+        }]));
+        client.emit(itemCompleted(peerAnswer));
+        await vi.waitFor(() => expect(matched?.aborted).toBe(true));
+        expect(other?.aborted).toBe(false);
+
+        client.emit(itemCompleted(peerAnswer));
+        await finishTurn(client);
+        await client.request("session/close", {sessionId});
+        await vi.waitFor(() => expect(other?.aborted).toBe(true));
+        expect(formCancelParams(client)).toEqual([{requestId: firstRequestId}, {requestId: secondRequestId}]);
+        expect(steers).toEqual([]);
     });
 
     it.each([
