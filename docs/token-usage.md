@@ -36,9 +36,13 @@ Each experimental `token_usage` update reports a single model call.
 
 Here, 30 of the 40 input tokens came from the cache and four of the ten output tokens went to reasoning. Add only input and output to get the total.
 
-The adapter sends Codex's last measured call on the session that made it, including an exposed subagent's own session. Calls for a turn arrive before the v1 prompt response or the v2 idle update. A history replay does not repeat calls.
+The adapter sends each measured call on the session that made it, including an exposed subagent's own session. Calls for a turn arrive before the v1 prompt response or the v2 idle update. A history replay does not repeat calls.
 
-Codex sometimes resends a thread's last call when the next request starts. The adapter skips repeated totals and treats an initial report before model output on a resumed or forked thread as inherited history. It also skips synthetic context-overflow counts. Codex does not identify the model in these notifications, so the adapter omits `model`. Calls in hidden threads, such as title generation, are outside this stream.
+Codex sometimes resends a thread's last call when the next request starts. The adapter skips repeated totals and treats an initial report before model output on a resumed or forked thread as inherited history. It also skips synthetic context-overflow counts. Codex does not identify the model in these notifications, so the adapter omits `model`.
+
+Each update holds the change of the thread total, so it also covers an incomplete response, which Codex adds to the total only. Codex leaves the call of a remote context compaction out of its notifications and totals. The adapter reads that call from the thread's rollout and reports it at the end of the turn, also in the prompt totals. If the adapter cannot read the rollout, or attaches after the compaction, the call is missing.
+
+Calls in hidden threads, such as title generation, are outside this stream.
 
 ## Context window
 

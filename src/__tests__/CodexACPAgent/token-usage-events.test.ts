@@ -1,10 +1,14 @@
-import {beforeEach, describe, expect, it, vi} from 'vitest';
+import {appendFile, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import type {PromptResponse} from '@agentclientprotocol/sdk/unstable';
 import type {ServerNotification} from '../../app-server';
 import type {TokenUsageBreakdown, TurnStatus} from '../../app-server/v2';
 import type {SessionState} from '../../CodexAcpServer';
 import type {QuotaMeta} from '../../QuotaMeta';
 import {ACPSessionConnection} from '../../ACPSessionConnection';
+import {PromptTokenUsage} from '../../TokenCount';
 import {CodexSubagentEventRouter} from '../../subagents/CodexSubagentEventRouter';
 import {ClientCapabilities} from '../../tool-calls/ClientCapabilities';
 import {createTestEventHandler, setupPromptTestSession, type CodexMockTestFixture} from '../acp-test-utils';
@@ -155,6 +159,114 @@ describe('Token usage events', () => {
         ]);
 
         expect(quotaOf(response).token_count).toMatchObject({totalTokens: 1500, inputTokens: 1200});
+    });
+
+    describe('compaction', () => {
+        const compaction = {type: 'contextCompaction', id: 'compaction-id'} as const;
+        const turnStarted: ServerNotification = {method: 'turn/started', params: {threadId: sessionId, turn: createTurn('inProgress', 'turn-id')}};
+        const started: ServerNotification = {method: 'item/started', params: {threadId: sessionId, turnId: 'turn-id', startedAtMs: 0, item: compaction}};
+        const completed: ServerNotification = {method: 'item/completed', params: {threadId: sessionId, turnId: 'turn-id', completedAtMs: 0, item: compaction}};
+        const ended: ServerNotification = {method: 'turn/completed', params: {threadId: sessionId, turn: createTurn('completed', 'turn-id')}};
+        const summary = breakdown(250000, 245000, 244000, 5000);
+        const next = breakdown(3000, 2800, 2000, 200);
+        // A record name inside the history is no record, and the row is longer than the part that the reader keeps.
+        const compacted = row('compacted', {message: '', replacement_history: [{type: 'message', content: '"type":"token_usage_record"'.repeat(5000)}]});
+        let directory: string;
+        let path: string;
+
+        function row(type: string, payload: object): string {
+            return JSON.stringify({timestamp: '2026-01-01T00:00:00.000Z', ordinal: 1, type, payload}) + '\n';
+        }
+
+        function recorded(call: TokenUsageBreakdown) {
+            return {
+                input_tokens: call.inputTokens, cached_input_tokens: call.cachedInputTokens, cache_write_input_tokens: 0,
+                output_tokens: call.outputTokens, reasoning_output_tokens: 0, total_tokens: call.totalTokens,
+            };
+        }
+
+        function record(call: TokenUsageBreakdown, threadId = sessionId, turnId = 'turn-id'): string {
+            return row('token_usage_record', {thread_id: threadId, turn_id: turnId, response_id: 'response', usage: recorded(call)});
+        }
+
+        function counted(total: TokenUsageBreakdown, last: TokenUsageBreakdown): string {
+            return row('event_msg', {type: 'token_count', info: {total_token_usage: recorded(total), last_token_usage: recorded(last)}});
+        }
+
+        beforeEach(async () => {
+            directory = await mkdtemp(join(tmpdir(), 'compaction-usage-'));
+            path = join(directory, 'rollout.jsonl');
+            await writeFile(path, record(summary, sessionId, 'earlier-turn') + compacted);
+            sessionState.clientCapabilities = ClientCapabilities.from({session: {tokenUsage: {}}});
+            await sessionState.compactionTokenUsage.follow({id: sessionId, path});
+            sessionState.promptTokenUsage = new PromptTokenUsage();
+        });
+        afterEach(async () => { await rm(directory, {recursive: true, force: true}); });
+
+        async function handle(...steps: (ServerNotification | string)[]) {
+            const handler = createTestEventHandler(mockFixture.getAcpConnection(), sessionState);
+            for (const step of steps) {
+                if (typeof step === 'string') await appendFile(path, step);
+                else await handler.handleNotification(step);
+            }
+            return mockFixture.getAcpConnectionEvents([])
+                .filter(event => event.method === 'sessionUpdate' && event.args[0].update.sessionUpdate === 'token_usage')
+                .map(event => event.args[0].update.usage.totalTokens);
+        }
+
+        it.each([
+            {name: 'in order', late: false},
+            {name: 'when the notifications arrive after the records', late: true},
+        ])('reports the calls that Codex leaves out of its totals $name', async ({late}) => {
+            const total = breakdown(4000, 3600, 2000, 400);
+            // The next turn can start before the adapter handles the end of this one.
+            const records = record(first) + counted(first, first) + record(summary) + compacted + counted(first, breakdown(0, 0, 0, 0))
+                + record(next) + counted(total, next) + record(next) + compacted + record(summary, sessionId, 'next-turn') + compacted;
+            const calls = await handle(
+                ...(late ? [records] : []), turnStarted, reasoningStarted(), usage(first), started, completed,
+                usage(total, next), started, completed, ...(late ? [] : [records]), ended,
+            );
+
+            expect(calls).toEqual([1000, 3000, 250000, 3000]);
+            expect(sessionState.promptTokenUsage?.usage()?.totalTokens).toBe(257000);
+        });
+
+        it('does not repeat a call that Codex reported', async () => {
+            const total = breakdown(251000, 245800, 244000, 5200);
+            const calls = await handle(
+                turnStarted, reasoningStarted(), usage(first), started, usage(total, summary), completed,
+                record(first) + counted(first, first) + record(summary) + counted(total, summary) + compacted, ended,
+            );
+
+            expect(calls).toEqual([1000, 250000]);
+            expect(sessionState.promptTokenUsage?.usage()?.totalTokens).toBe(251000);
+        });
+
+        it('counts an incomplete response, which Codex adds to the total only', async () => {
+            const total = breakdown(4000, 3600, 2000, 400);
+            const calls = await handle(
+                turnStarted, reasoningStarted(), usage(first), started, usage(total, first),
+                record(first) + counted(first, first) + record(next) + counted(total, first), ended,
+            );
+
+            expect(calls).toEqual([1000, 3000]);
+            expect(sessionState.promptTokenUsage?.usage()?.totalTokens).toBe(4000);
+        });
+
+        it('reports a remote compaction that did not succeed', async () => {
+            const calls = await handle(turnStarted, reasoningStarted(), usage(first), started, record(first) + counted(first, first) + record(summary), ended);
+
+            expect(calls).toEqual([1000, 250000]);
+        });
+
+        it('ignores the compactions of another thread and of an earlier turn', async () => {
+            expect(await handle(turnStarted, started, record(next, 'other-thread') + compacted, completed, ended, turnStarted, ended)).toEqual([]);
+        });
+
+        it('reports nothing when the rollout is missing', async () => {
+            await rm(path);
+            expect(await handle(turnStarted, reasoningStarted(), usage(first), started, completed, ended)).toEqual([1000]);
+        });
     });
 
     describe('child threads', () => {
