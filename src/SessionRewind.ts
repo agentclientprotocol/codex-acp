@@ -1,4 +1,5 @@
 import {RequestError} from "@agentclientprotocol/sdk/unstable";
+import type {Thread} from "./app-server/v2";
 import type {CodexAppServerClient} from "./CodexAppServerClient";
 import {logger} from "./Logger";
 import type {CursorTurn} from "./SessionCursors";
@@ -42,8 +43,11 @@ export type SessionRewindDependencies = {
     stopBackgroundWork?: () => Promise<void>;
     /** Throws when the session is closed or replaced: nothing may be reverted for it. Called with no await before `thread/revert`. */
     assertSessionHeld(): void;
-    /** The cut is done: the session state follows the cut. The notifications of the reload are drained after it, by the caller. */
-    rewound(cursorId: string): Promise<void>;
+    /**
+     * The cut is done: the session state follows the cut. The notifications of the reload are drained after it, by the caller.
+     * `thread` is null when `thread/revert` failed after the cut.
+     */
+    rewound(cursorId: string, thread: Thread | null): Promise<void>;
 };
 
 /**
@@ -72,8 +76,9 @@ export async function rewindSession(
     // Also a subagent that `stopBackgroundWork` could not stop.
     if (dependencies.hasRunningSubagents()) return {rewound: false, reason: "backgroundWork"};
     dependencies.assertSessionHeld();
+    let thread: Thread | null = null;
     try {
-        await codexClient.threadRevert({threadId, beforeTurnId: turnId});
+        ({thread} = await codexClient.threadRevert({threadId, beforeTurnId: turnId}));
     } catch (error) {
         // Some errors arrive after the cut, so the thread tells whether it happened.
         if (await isTurnListed(codexClient, threadId, turnId, error)) {
@@ -82,7 +87,7 @@ export async function rewindSession(
         }
         logger.error(`thread/revert of session ${request.sessionId} failed after the cut`, error);
     }
-    await dependencies.rewound(request.cursorId);
+    await dependencies.rewound(request.cursorId, thread);
     return {rewound: true};
 }
 

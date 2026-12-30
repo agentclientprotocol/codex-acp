@@ -103,8 +103,9 @@ export class ThreadTokenUsage {
     }
 
     /**
-     * Returns the usage of a new call, even when it has the same breakdown as the previous one, or null. The usage is
-     * the change of the total, as Codex adds an incomplete response to the total only and repeats the last call.
+     * Returns the change of the total since the last report, or `last` when no earlier total is known or the total went
+     * backwards. Returns null for a repeated total or inherited history. One change can cover several calls. Codex adds
+     * an incomplete response to the total only and repeats the last call, so `last` alone is not enough.
      */
     observe(total: TokenUsageBreakdown, last: TokenUsageBreakdown): TokenUsageBreakdown | null {
         const previous = this.previousTotal;

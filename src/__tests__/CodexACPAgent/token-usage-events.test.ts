@@ -10,7 +10,7 @@ import type {SessionState} from '../../CodexAcpServer';
 import type {QuotaMeta} from '../../QuotaMeta';
 import {ACPSessionConnection} from '../../ACPSessionConnection';
 import {openRollout, readRolloutRows} from '../../CodexRollout';
-import {CompactionTokenUsage} from '../../CompactionTokenUsage';
+import {CompactionTokenUsage, recordedCalls} from '../../CompactionTokenUsage';
 import {PromptTokenUsage, ThreadTokenUsage} from '../../TokenCount';
 import {CodexSubagentEventRouter} from '../../subagents/CodexSubagentEventRouter';
 import {ClientCapabilities} from '../../tool-calls/ClientCapabilities';
@@ -283,19 +283,28 @@ describe('Token usage events', () => {
             expect(await handle(turnStarted, record(next), ended)).toEqual([]);
         });
 
-        it('starts a turn after the calls and the records of the turn before', async () => {
+        const turnEnd = (type: string, id: string) => row('event_msg', {type, turn_id: id});
+
+        it.each([{compactsFirst: true}, {compactsFirst: false}])('keeps two turns apart, the first one compacts: $compactsFirst', async ({compactsFirst}) => {
             const second = <T extends ServerNotification>(notification: T) =>
                 JSON.parse(JSON.stringify(notification).replaceAll('"turn-id"', '"second-turn"')) as T;
             const calls = await handle(
-                // The reader passed the end of the first turn, so it does not come back to a record before it.
-                turnStarted, reasoningStarted(), usage(summary), started, completed,
-                record(summary) + record(next, sessionId, 'second-turn') + compacted
-                    + row('event_msg', {type: 'task_complete', turn_id: 'turn-id'}), ended,
+                turnStarted, reasoningStarted(), usage(summary), ...(compactsFirst ? [started, completed] : []),
+                record(summary) + turnEnd('task_complete', 'turn-id'), ended,
                 second(turnStarted), second(started), second(completed),
-                record(summary, sessionId, 'second-turn') + compacted, second(ended),
+                record(summary, sessionId, 'second-turn') + compacted + turnEnd('task_complete', 'second-turn'), second(ended),
             );
 
             expect(calls).toEqual([250000, 250000]);
+        });
+
+        it.each(['task_complete', 'turn_aborted'])('reads a turn up to its own %s row', async type => {
+            const before = record(next, sessionId, 'earlier-turn') + turnEnd('task_complete', 'earlier-turn');
+            const turn = record(summary) + compacted + turnEnd(type, 'turn-id');
+            await writeFile(path, before + turn + record(first, sessionId, 'next-turn'));
+
+            await expect(recordedCalls(path, 0, sessionId, 'turn-id'))
+                .resolves.toEqual({calls: [summary], end: Buffer.byteLength(before + turn)});
         });
 
         it('does not read a compressed rollout', async () => {
@@ -340,14 +349,13 @@ describe('Token usage events', () => {
 
         it('reports the compactions of two turns that Codex wrote before the adapter handles them', async () => {
             const total = breakdown(251000, 245800, 244000, 5200);
-            const turnEnd = (turnId: string) => row('event_msg', {type: 'task_complete', turn_id: turnId});
             const second = <T extends ServerNotification>(notification: T) =>
                 JSON.parse(JSON.stringify(notification).replaceAll('"turn-id"', '"second-turn"')) as T;
             const calls = await handle(
                 // The second turn has a counted call with the usage of the compaction of the first turn.
-                record(first) + counted(first, first) + record(summary) + compacted + turnEnd('turn-id')
+                record(first) + counted(first, first) + record(summary) + compacted + turnEnd('task_complete', 'turn-id')
                     + record(summary, sessionId, 'second-turn') + counted(total, summary)
-                    + record(next, sessionId, 'second-turn') + compacted + turnEnd('second-turn'),
+                    + record(next, sessionId, 'second-turn') + compacted + turnEnd('task_complete', 'second-turn'),
                 turnStarted, reasoningStarted(), usage(first), started, completed, ended,
                 second(turnStarted), usage(total, summary), second(started), second(completed), second(ended),
             );

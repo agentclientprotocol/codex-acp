@@ -7,10 +7,13 @@ import {sameTokenUsage, tokenUsageSince, ZERO_TOKEN_COUNT, type TokenCount} from
 
 type Rollout = {
     path: string;
-    /** A position that is not after the start of the current turn. */
+    /**
+     * Where the reader starts: the file size when the adapter began to follow the thread, or the end of the last turn
+     * that it read, to read less. After an attach in the middle of a turn, the calls before the attach are left out.
+     */
     offset: Promise<number>;
     compacted: boolean;
-    /** The calls of the current turn that Codex reported. */
+    /** The changes of the total that Codex reported in the current turn. One change can cover several calls. */
     reported: TokenUsageBreakdown[];
 };
 
@@ -26,9 +29,15 @@ export class CompactionTokenUsage {
         if (path) await this.add(id, path, () => sizeOf(path));
     }
 
-    /** Keeps a call that Codex reported, so that the end of the turn does not report it again. */
-    addReported(threadId: string, call: TokenUsageBreakdown): void {
-        this.rollouts.get(threadId)?.reported.push(call);
+    /** Codex writes the kept history to a new rollout. Without a thread, the next load follows it again. */
+    async rewound(threadId: string, thread: Pick<Thread, "id" | "path"> | null): Promise<void> {
+        this.rollouts.delete(threadId);
+        if (thread) await this.follow(thread);
+    }
+
+    /** Keeps a change that Codex reported, so that the end of the turn does not report its calls again. */
+    addReported(threadId: string, change: TokenUsageBreakdown): void {
+        this.rollouts.get(threadId)?.reported.push(change);
     }
 
     /** Returns the omitted calls of a turn at its end. Codex writes the rollout to disk before it ends a turn. */
@@ -113,7 +122,7 @@ async function sizeOf(path: string): Promise<number> {
 }
 
 /** The recorded calls of a turn, and the position after its last row when the rollout has the end of the turn. */
-async function recordedCalls(
+export async function recordedCalls(
     path: string, offset: number, threadId: string, turnId: string,
 ): Promise<{calls: TokenUsageBreakdown[], end: number | null}> {
     const calls: TokenUsageBreakdown[] = [];

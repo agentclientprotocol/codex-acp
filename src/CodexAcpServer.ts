@@ -2731,7 +2731,7 @@ export class CodexAcpServer {
                     throw sessionNotFoundRequestError(sessionId);
                 }
             },
-            rewound: async cursorId => {
+            rewound: async (cursorId, thread) => {
                 // A same-id `session/load` during the revert replaced the session: its records are not ours to rewrite.
                 if (this.sessions.get(sessionId) !== sessionState) return;
                 // The client drops the entities after the cut, and the prediction was for the dropped turns.
@@ -2741,6 +2741,7 @@ export class CodexAcpServer {
                 // Codex rolls back its total without reporting the new baseline. Keep the last
                 // displayed counts until the next report, but never subtract them from it.
                 sessionState.tokenUsageByThread.set(sessionId, new ThreadTokenUsage(null));
+                await sessionState.compactionTokenUsage.rewound(sessionId, thread);
                 await sessionState.promptSuggestions?.clear();
                 await this.peer.v2?.notify(acpV2.methods.client.session.update, {
                     sessionId, update: {sessionUpdate: "session_rewound", cursorId},
