@@ -28,7 +28,7 @@ export type SessionRewindResponse =
     | {rewound: false; reason: SessionRewindReason};
 
 export type SessionRewindDependencies = {
-    codexClient: Pick<CodexAppServerClient, "threadRevert" | "threadTurnPages" | "backgroundTerminalPages">;
+    codexClient: Pick<CodexAppServerClient, "threadRevert" | "threadRead" | "threadTurnPages" | "backgroundTerminalPages">;
     threadId: string;
     rewindable: boolean;
     /** Codex runs a turn, also one that it started on its own. */
@@ -45,7 +45,7 @@ export type SessionRewindDependencies = {
     assertSessionHeld(): void;
     /**
      * The cut is done: the session state follows the cut. The notifications of the reload are drained after it, by the caller.
-     * `thread` is null when `thread/revert` failed after the cut.
+     * `thread` is null when `thread/revert` failed after the cut and the thread cannot be read.
      */
     rewound(cursorId: string, thread: Thread | null): Promise<void>;
 };
@@ -86,6 +86,7 @@ export async function rewindSession(
             return {rewound: false, reason: "providerRefused"};
         }
         logger.error(`thread/revert of session ${request.sessionId} failed after the cut`, error);
+        thread = await readThread(codexClient, threadId);
     }
     await dependencies.rewound(request.cursorId, thread);
     return {rewound: true};
@@ -108,6 +109,15 @@ async function hasBackgroundTerminals(codexClient: SessionRewindDependencies["co
         if (page.length > 0) return true;
     }
     return false;
+}
+
+async function readThread(codexClient: SessionRewindDependencies["codexClient"], threadId: string): Promise<Thread | null> {
+    try {
+        return (await codexClient.threadRead({threadId, includeTurns: false})).thread;
+    } catch (error) {
+        logger.error(`Could not read session ${threadId} after a failed thread/revert`, error);
+        return null;
+    }
 }
 
 /** Whether the turn is still in the thread. When the thread cannot be read, the revert error is the answer. */

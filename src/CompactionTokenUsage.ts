@@ -8,8 +8,9 @@ import {sameTokenUsage, tokenUsageSince, ZERO_TOKEN_COUNT, type TokenCount} from
 type Rollout = {
     path: string;
     /**
-     * Where the reader starts: the file size when the adapter began to follow the thread, or the end of the last turn
-     * that it read, to read less. After an attach in the middle of a turn, the calls before the attach are left out.
+     * Where the reader starts: 0 for a thread that started while the adapter followed the session, the file size for a
+     * thread that it began to follow later, then the end of the last turn that it read, to read less. After an attach in
+     * the middle of a turn, the calls before the attach are left out.
      */
     offset: Promise<number>;
     compacted: boolean;
@@ -29,7 +30,7 @@ export class CompactionTokenUsage {
         if (path) await this.add(id, path, () => sizeOf(path));
     }
 
-    /** Codex writes the kept history to a new rollout. Without a thread, the next load follows it again. */
+    /** Codex writes the kept history to a new rollout. Without a thread, its compactions are not reported until the next load. */
     async rewound(threadId: string, thread: Pick<Thread, "id" | "path"> | null): Promise<void> {
         this.rollouts.delete(threadId);
         if (thread) await this.follow(thread);
@@ -87,34 +88,37 @@ export class CompactionTokenUsage {
     }
 }
 
-/** One reported change of the total can cover several calls, so a change that is no recorded call removes a run of them. */
-function withoutReported(recorded: TokenUsageBreakdown[], reported: TokenUsageBreakdown[]): TokenUsageBreakdown[] {
-    const calls = [...recorded];
-    const changes = reported.filter(change => {
-        const index = calls.findIndex(call => sameTokenUsage(call, change));
-        if (index >= 0) calls.splice(index, 1);
-        return index < 0;
-    });
+/** Removes the calls that the reported changes cover. Both lists are in the order of the calls. */
+function withoutReported(calls: TokenUsageBreakdown[], changes: TokenUsageBreakdown[]): TokenUsageBreakdown[] {
+    const reported = new Set<number>();
+    let next = 0;
     for (const change of changes) {
-        for (let start = 0; start < calls.length; start++) {
-            const length = runLength(calls, start, change);
-            if (length === 0) continue;
-            calls.splice(start, length);
+        for (let start = next; start < calls.length; start++) {
+            const covered = coveredCalls(calls, start, change);
+            if (covered.length === 0) continue;
+            covered.forEach(index => reported.add(index));
+            next = covered.at(-1)! + 1;
             break;
         }
     }
-    return calls;
+    return calls.filter((_, index) => !reported.has(index));
 }
 
-/** The number of calls from `start` that add up to `sum`, or 0. */
-function runLength(calls: TokenUsageBreakdown[], start: number, sum: TokenCount): number {
-    let rest: TokenCount | null = sum;
+/** The calls from `start` that add up to `change`, or none. An omitted compaction can lie between them, so a call that does not fit is skipped. */
+function coveredCalls(calls: TokenUsageBreakdown[], start: number, change: TokenCount): number[] {
+    const covered: number[] = [];
+    let rest = change;
     for (let index = start; index < calls.length; index++) {
-        rest = tokenUsageSince(calls[index]!, rest);
-        if (!rest) return 0;
-        if (sameTokenUsage(rest, ZERO_TOKEN_COUNT)) return index - start + 1;
+        const left = tokenUsageSince(calls[index]!, rest);
+        if (!left) {
+            if (index === start) return [];
+            continue;
+        }
+        covered.push(index);
+        if (sameTokenUsage(left, ZERO_TOKEN_COUNT)) return covered;
+        rest = left;
     }
-    return 0;
+    return [];
 }
 
 async function sizeOf(path: string): Promise<number> {

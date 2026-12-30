@@ -363,14 +363,22 @@ describe('Token usage events', () => {
             expect(calls).toEqual([1000, 250000, 250000, 3000]);
         });
 
-        it('does not repeat two calls that Codex reported as one change of the total', async () => {
-            const total = breakdown(7000, 6400, 4000, 600);
+        it.each([
+            {name: 'after them', records: [first, next, next, summary], changes: [first, breakdown(6000, 5600, 4000, 400)]},
+            {name: 'between them', records: [first, next, summary, next], changes: [first, breakdown(6000, 5600, 4000, 400)]},
+            {name: 'after a repeated call', records: [first, next, summary, first], changes: [breakdown(4000, 3600, 2000, 400), first]},
+        ])('does not repeat calls that Codex reported as one change of the total, with a compaction $name', async ({records, changes}) => {
+            let total = breakdown(0, 0, 0, 0);
+            const reports = changes.map(change => {
+                total = breakdown(total.totalTokens + change.totalTokens, total.inputTokens + change.inputTokens,
+                    total.cachedInputTokens + change.cachedInputTokens, total.outputTokens + change.outputTokens);
+                return usage(total, change);
+            });
             const calls = await handle(
-                turnStarted, reasoningStarted(), usage(first), usage(total, next), started, completed,
-                record(first) + record(next) + record(next) + counted(total, next) + record(summary) + compacted, ended,
+                turnStarted, reasoningStarted(), ...reports, started, completed, records.map(call => record(call)).join('') + compacted, ended,
             );
 
-            expect(calls).toEqual([1000, 6000, 250000]);
+            expect(calls).toEqual([...changes.map(change => change.totalTokens), 250000]);
         });
 
         describe.each([1, 2] as const)('over ACP v%i', version => {

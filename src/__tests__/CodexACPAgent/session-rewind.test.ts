@@ -95,7 +95,11 @@ describe("_session/rewind", () => {
         await expect(rewind("before:turn-2")).rejects.toMatchObject({code: -32602});
     });
 
-    it.each([{file: "new.jsonl"}, {file: "old.jsonl"}])("reports a later compaction from the rollout that Codex names, $file", async ({file}) => {
+    it.each([
+        {file: "new.jsonl", fails: false},
+        {file: "old.jsonl", fails: false},
+        {file: "new.jsonl", fails: true},
+    ])("reports a later compaction from the rollout that Codex names, $file, revert fails after the cut: $fails", async ({file, fails}) => {
         const directory = await mkdtemp(join(tmpdir(), "rewind-compaction-"));
         onTestFinished(() => rm(directory, {recursive: true, force: true}));
         const oldPath = join(directory, "old.jsonl");
@@ -114,8 +118,10 @@ describe("_session/rewind", () => {
         revert = async params => {
             cut(params.beforeTurnId);
             await writeFile(path, "");
+            if (fails) throw new Error("The reload failed");
             return {thread: {...createThread(), path}, turnsBackwardsCursor: null, itemsBackwardsCursor: null};
         };
+        client.setCodexResponse("thread/read", async () => ({thread: {...createThread(), path}}));
         await appendFile(oldPath, compactedTurn("turn-before", 1000));
         await compact("turn-before");
 
