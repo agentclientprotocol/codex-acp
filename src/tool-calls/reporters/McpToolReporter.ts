@@ -11,7 +11,7 @@ type McpToolCallItem = ThreadItem & {type: "mcpToolCall"};
  */
 export class McpToolReporter {
     static started(item: McpToolCallItem): ToolFacts {
-        return {...facts(item, "start"), kind: "execute", status: toToolStatus(item.status)};
+        return {...facts(item, "start"), kind: "other", status: toToolStatus(item.status)};
     }
 
     static completed(item: McpToolCallItem): ToolFacts {

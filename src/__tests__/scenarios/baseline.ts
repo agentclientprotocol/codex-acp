@@ -116,7 +116,7 @@ const FILE_CHANGE_PATHS: Record<string, string[]> = {
  * - the MCP startup tool call id is unique, so it ends with a random id;
  * - the report that completes a dynamic tool call has the result of the tool in `content`.
  * - a command approval keeps the command visible in the title.
- * - an MCP tool call shows its server and tool as `server: tool`.
+ * - an MCP tool call shows its server and tool as `server: tool` and reports `kind: "other"` (including approvals).
  * - an edit reports the paths it changes in `locations`.
  * - history replay restores the full-access mode reported by the fixture.
  * - the `rawInput` of a command has the command that Codex runs.
@@ -135,6 +135,13 @@ function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMe
             const params = message.params as Json;
             return {...message, params: {...params, toolCall: {...(params["toolCall"] as Json), title: "npm install"}}};
         }
+        if (scenario === "mcp-tool-approval" && message.method === "session/request_permission") {
+            const params = message.params as Json;
+            const toolCall = params["toolCall"] as Json | undefined;
+            if (toolCall?.["kind"] === "execute") {
+                return {...message, params: {...params, toolCall: {...toolCall, kind: "other"}}};
+            }
+        }
         const update = sessionUpdate(message);
         if (update === undefined || typeof update["toolCallId"] !== "string") return message;
         const toolCallId = update["toolCallId"];
@@ -146,9 +153,13 @@ function withBugFixes(scenario: string, messages: RecordedMessage[]): RecordedMe
         if ((toolCallId === "cmd-1" || toolCallId === "h-cmd") && input?.command === "npm test") {
             fixed["rawInput"] = {...input, command: "/bin/zsh -lc 'npm test'"};
         }
-        if ((update["_meta"] as Json | undefined)?.["is_mcp_tool_call"] === true && input
-            && update["title"] === `mcp.${input.server}.${input.tool}`) {
-            fixed["title"] = `${input.server}: ${input.tool}`;
+        if ((update["_meta"] as Json | undefined)?.["is_mcp_tool_call"] === true) {
+            if (input && update["title"] === `mcp.${input.server}.${input.tool}`) {
+                fixed["title"] = `${input.server}: ${input.tool}`;
+            }
+            if (update["kind"] === "execute") {
+                fixed["kind"] = "other";
+            }
         }
         const result = results[toolCallId];
         if (result !== undefined && update["status"] === "completed") {

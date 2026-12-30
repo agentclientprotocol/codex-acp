@@ -6,7 +6,7 @@
     "subject": {
       "toolCall": {
         "toolCallId": "mcp-write-1",
-        "kind": "execute"
+        "kind": "other"
       },
       "type": "tool_call"
     },
