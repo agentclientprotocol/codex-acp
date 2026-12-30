@@ -104,21 +104,32 @@ function withoutReported(calls: TokenUsageBreakdown[], changes: TokenUsageBreakd
     return calls.filter((_, index) => !reported.has(index));
 }
 
-/** The calls from `start` that add up to `change`, or none. An omitted compaction can lie between them, so a call that does not fit is skipped. */
+/** The calls from `start` that add up to `change`, or none. One omitted compaction that fits into the change can lie between them. */
 function coveredCalls(calls: TokenUsageBreakdown[], start: number, change: TokenCount): number[] {
+    const first = fittingCalls(calls, start, change);
+    if (first.complete) return first.covered;
+    for (const omitted of first.covered.slice(1)) {
+        const next = fittingCalls(calls, start, change, omitted);
+        if (next.complete) return next.covered;
+    }
+    return [];
+}
+
+/** Takes each call that fits into the rest of `change`, from `start` on. */
+function fittingCalls(calls: TokenUsageBreakdown[], start: number, change: TokenCount, omitted?: number) {
     const covered: number[] = [];
     let rest = change;
     for (let index = start; index < calls.length; index++) {
-        const left = tokenUsageSince(calls[index]!, rest);
+        const left = index === omitted ? null : tokenUsageSince(calls[index]!, rest);
         if (!left) {
-            if (index === start) return [];
+            if (index === start) break;
             continue;
         }
         covered.push(index);
-        if (sameTokenUsage(left, ZERO_TOKEN_COUNT)) return covered;
+        if (sameTokenUsage(left, ZERO_TOKEN_COUNT)) return {covered, complete: true};
         rest = left;
     }
-    return [];
+    return {covered, complete: false};
 }
 
 async function sizeOf(path: string): Promise<number> {

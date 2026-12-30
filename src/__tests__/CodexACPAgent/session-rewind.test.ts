@@ -268,8 +268,9 @@ describe("_session/rewind", () => {
         expect(revertParams).toHaveLength(1);
     });
 
-    it("counts a failed thread/revert as the cut when the turn is gone", async () => {
+    it.each([{readFails: false}, {readFails: true}])("counts a failed thread/revert as the cut when the turn is gone, thread/read fails: $readFails", async ({readFails}) => {
         await connect();
+        if (readFails) client.setCodexResponse("thread/read", async () => { throw new Error("read exploded"); });
         revert = async params => {
             cut(params.beforeTurnId);
             throw new Error("the response got lost");
