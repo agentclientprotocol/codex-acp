@@ -3,7 +3,7 @@ import type {Thread, TokenUsageBreakdown} from "./app-server/v2";
 import {openRollout, readRolloutRows, type CodexRollout} from "./CodexRollout";
 import {logger} from "./Logger";
 import {isRecord, recordOrNull} from "./permissions/json";
-import {sameTokenUsage} from "./TokenCount";
+import {sameTokenUsage, tokenUsageSince, ZERO_TOKEN_COUNT, type TokenCount} from "./TokenCount";
 
 type Rollout = {
     path: string;
@@ -62,11 +62,7 @@ export class CompactionTokenUsage {
                 const offset = await rollout.offset;
                 const {calls, end} = await recordedCalls(rollout.path, offset, threadId, turn.id);
                 rollout.offset = Promise.resolve(end ?? offset);
-                for (const call of rollout.reported) {
-                    const index = calls.findIndex(recorded => sameTokenUsage(recorded, call));
-                    if (index >= 0) calls.splice(index, 1);
-                }
-                return calls;
+                return withoutReported(calls, rollout.reported);
             }
             default:
                 return [];
@@ -79,6 +75,36 @@ export class CompactionTokenUsage {
         this.rollouts.set(id, {path, offset, compacted: false, reported: []});
         await offset;
     }
+}
+
+/** One reported change of the total can cover several calls, so a change that is no recorded call removes a run of them. */
+function withoutReported(recorded: TokenUsageBreakdown[], reported: TokenUsageBreakdown[]): TokenUsageBreakdown[] {
+    const calls = [...recorded];
+    const changes = reported.filter(change => {
+        const index = calls.findIndex(call => sameTokenUsage(call, change));
+        if (index >= 0) calls.splice(index, 1);
+        return index < 0;
+    });
+    for (const change of changes) {
+        for (let start = 0; start < calls.length; start++) {
+            const length = runLength(calls, start, change);
+            if (length === 0) continue;
+            calls.splice(start, length);
+            break;
+        }
+    }
+    return calls;
+}
+
+/** The number of calls from `start` that add up to `sum`, or 0. */
+function runLength(calls: TokenUsageBreakdown[], start: number, sum: TokenCount): number {
+    let rest: TokenCount | null = sum;
+    for (let index = start; index < calls.length; index++) {
+        rest = tokenUsageSince(calls[index]!, rest);
+        if (!rest) return 0;
+        if (sameTokenUsage(rest, ZERO_TOKEN_COUNT)) return index - start + 1;
+    }
+    return 0;
 }
 
 async function sizeOf(path: string): Promise<number> {

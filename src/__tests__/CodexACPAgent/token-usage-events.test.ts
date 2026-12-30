@@ -1,7 +1,7 @@
 import {appendFile, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, onTestFinished, vi} from 'vitest';
 import type {PromptResponse} from '@agentclientprotocol/sdk/unstable';
 import type {ServerNotification} from '../../app-server';
 import type {TokenUsageBreakdown, TurnStatus} from '../../app-server/v2';
@@ -12,7 +12,10 @@ import {PromptTokenUsage, ThreadTokenUsage} from '../../TokenCount';
 import {CodexSubagentEventRouter} from '../../subagents/CodexSubagentEventRouter';
 import {ClientCapabilities} from '../../tool-calls/ClientCapabilities';
 import {createTestEventHandler, setupPromptTestSession, type CodexMockTestFixture} from '../acp-test-utils';
-import {createTurn, dump} from './v2-prompt-harness';
+import {
+    agentMessageDelta, codexResponse, connectSession, createThread, createTurn, cwd, dump, isState, itemCompleted, itemStarted,
+    sessionId as threadId, settle, turnCompleted, turnId, turnStarted as startOfTurn, userMessageItem,
+} from './v2-prompt-harness';
 
 const sessionId = 'test-session-id';
 const childId = 'child-thread-id';
@@ -299,6 +302,64 @@ describe('Token usage events', () => {
             );
 
             expect(calls).toEqual([1000, 250000, 250000, 3000]);
+        });
+
+        it('does not repeat two calls that Codex reported as one change of the total', async () => {
+            const total = breakdown(7000, 6400, 4000, 600);
+            const calls = await handle(
+                turnStarted, reasoningStarted(), usage(first), usage(total, next), started, completed,
+                record(first) + record(next) + record(next) + counted(total, next) + record(summary) + compacted, ended,
+            );
+
+            expect(calls).toEqual([1000, 6000, 250000]);
+        });
+
+        describe.each([1, 2] as const)('over ACP v%i', version => {
+            it.each([{resumes: false}, {resumes: true}])('reports the call before the prompt ends, resumes: $resumes', async ({resumes}) => {
+                const thread = {...createThread(), path};
+                const client = await connectSession(version, {
+                    v1ClientCapabilities: {session: {tokenUsage: {}}},
+                    codexResponses: {
+                        'thread/start': async () => ({...codexResponse('thread/start') as object, thread}),
+                        'thread/resume': async () => ({
+                            ...codexResponse('thread/resume') as object, thread: {...thread, status: {type: 'active', activeFlags: []}},
+                        }),
+                    },
+                });
+                onTestFinished(() => client.connection.close());
+                const item = {type: 'contextCompaction', id: 'compaction-id'} as const;
+                const tokenUsage = (total: TokenUsageBreakdown, last: TokenUsageBreakdown): ServerNotification => ({
+                    method: 'thread/tokenUsage/updated',
+                    params: {threadId, turnId, tokenUsage: {total, last, modelContextWindow: 128000}},
+                });
+
+                const response = client.sendPrompt([{type: 'text', text: 'Hello'}]);
+                await vi.waitFor(() => expect(client.turnStartParams).toHaveLength(1));
+                client.emit(startOfTurn());
+                const clientId = client.turnStartParams[0]!['clientUserMessageId'] as string | undefined;
+                client.emit(itemCompleted(userMessageItem(clientId ?? null)));
+                client.emit(agentMessageDelta('Reply'));
+                client.emit(tokenUsage(first, first));
+                client.emit(itemStarted(item));
+                await client.waitForNotifications();
+                if (resumes) await client.request('session/resume', {sessionId: threadId, cwd, ...(version === 1 && {mcpServers: []})});
+                await appendFile(path, record(first, threadId, turnId) + counted(first, first)
+                    + record(summary, threadId, turnId) + compacted + record(next, threadId, turnId));
+                client.emit(itemCompleted(item));
+                client.emit(tokenUsage(breakdown(4000, 3600, 2000, 400), next));
+                client.emit(turnCompleted());
+                const result = await response;
+                await client.promptRunFinished();
+                await settle();
+
+                const end = client.transcript.findIndex(version === 1 ? entry => 'promptResponse' in entry : isState('idle'));
+                const reported = client.transcript.flatMap((entry, index) =>
+                    'sessionUpdate' in entry && entry.sessionUpdate.sessionUpdate === 'token_usage'
+                        ? [{total: (entry.sessionUpdate.usage as {totalTokens: number}).totalTokens, beforeEnd: index < end}] : []);
+                expect(reported).toEqual([1000, 3000, 250000].map(total => ({total, beforeEnd: true})));
+                const idle = client.transcript[end] as {sessionUpdate?: {_meta?: unknown}};
+                expect(version === 1 ? result._meta : idle.sessionUpdate?._meta).toMatchObject({quota: {token_count: {totalTokens: 254000}}});
+            });
         });
 
         it('reports nothing when the rollout is missing', async () => {
