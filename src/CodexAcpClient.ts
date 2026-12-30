@@ -1928,8 +1928,14 @@ export type SessionConfig = ModeConfig & Pick<SessionMetadata, "additionalDirect
     defaultPermissionProfileId?: string | null,
 }
 
-function buildPromptItems(prompt: acp.ContentBlock[]): UserInput[] {
-    return prompt.map((block): UserInput | null => {
+export function isAssistantVisibleBlock(block: acp.ContentBlock): boolean {
+    const audience = block.annotations?.audience;
+    if (!audience || audience.length === 0) return true;
+    return audience.includes("assistant");
+}
+
+export function buildPromptItems(prompt: acp.ContentBlock[]): UserInput[] {
+    return prompt.filter(isAssistantVisibleBlock).map((block): UserInput | null => {
         switch (block.type) {
             case "text":
                 return {type: "text", text: block.text, text_elements: []};

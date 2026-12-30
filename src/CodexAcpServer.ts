@@ -19,6 +19,7 @@ import {McpSessionStartup, parseMcpStartupAwaitTimeoutMs} from "./mcp/McpSession
 import {
     CodexAcpClient,
     type GatewayConfig,
+    isAssistantVisibleBlock,
     type JsonObject,
     OPENAI_PROVIDER_ID,
     type SessionMetadata,
@@ -4171,7 +4172,7 @@ export class CodexAcpServer {
      * (currently: image blocks on a text-only model).
      */
     private assertSteerInputSupported(params: SessionSteerRequest, sessionState: SessionState): void {
-        const hasImage = params.prompt.some(block => block.type === "image");
+        const hasImage = params.prompt.some(block => isAssistantVisibleBlock(block) && block.type === "image");
         if (hasImage && !sessionState.supportedInputModalities.includes("image")) {
             throw RequestError.invalidRequest("The current model does not support image input");
         }
@@ -6309,7 +6310,7 @@ export class CodexAcpServer {
                 });
             }
 
-            if (!sessionState.supportedInputModalities.includes("image") && params.prompt.some(b => b.type === "image")) {
+            if (!sessionState.supportedInputModalities.includes("image") && params.prompt.some(b => isAssistantVisibleBlock(b) && b.type === "image")) {
                 throw RequestError.invalidRequest("The current model does not support image input");
             }
             const agentMode = AgentMode.selected(sessionState);
