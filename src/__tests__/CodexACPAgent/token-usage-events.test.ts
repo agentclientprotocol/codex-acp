@@ -367,6 +367,7 @@ describe('Token usage events', () => {
             {name: 'after them', records: [first, next, next, summary], changes: [first, breakdown(6000, 5600, 4000, 400)]},
             {name: 'between them', records: [first, next, summary, next], changes: [first, breakdown(6000, 5600, 4000, 400)]},
             {name: 'that fits into the change', compaction: 1000, records: [first, breakdown(1000, 900, 0, 100), next], changes: [breakdown(4000, 3600, 2000, 400)]},
+            {name: 'before two more calls', compaction: 1000, records: [first, breakdown(1000, 900, 0, 100), next, breakdown(2000, 1800, 1000, 200)], changes: [breakdown(6000, 5400, 3000, 600)]},
             {name: 'after a repeated call', records: [first, next, summary, first], changes: [breakdown(4000, 3600, 2000, 400), first]},
         ])('does not repeat calls that Codex reported as one change of the total, with a compaction $name', async ({records, changes, compaction = 250000}) => {
             let total = breakdown(0, 0, 0, 0);

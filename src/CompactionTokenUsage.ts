@@ -104,7 +104,10 @@ function withoutReported(calls: TokenUsageBreakdown[], changes: TokenUsageBreakd
     return calls.filter((_, index) => !reported.has(index));
 }
 
-/** The calls from `start` that add up to `change`, or none. One omitted compaction that fits into the change can lie between them. */
+/**
+ * The calls from `start` that add up to `change`, or none. Calls that do not fit are skipped, and so is one call that
+ * fits, since an omitted compaction can lie between the calls.
+ */
 function coveredCalls(calls: TokenUsageBreakdown[], start: number, change: TokenCount): number[] {
     const first = fittingCalls(calls, start, change);
     if (first.complete) return first.covered;
@@ -115,7 +118,10 @@ function coveredCalls(calls: TokenUsageBreakdown[], start: number, change: Token
     return [];
 }
 
-/** Takes each call that fits into the rest of `change`, from `start` on. */
+/**
+ * From `start` on, takes each call except `omitted` that fits into what is left of `change`, until nothing is left.
+ * Takes none when the call at `start` does not fit. `complete` tells whether the taken calls add up to `change`.
+ */
 function fittingCalls(calls: TokenUsageBreakdown[], start: number, change: TokenCount, omitted?: number) {
     const covered: number[] = [];
     let rest = change;
