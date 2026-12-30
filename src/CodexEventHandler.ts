@@ -1423,7 +1423,8 @@ export class CodexEventHandler {
     private async reportCompactionUsage(notification: ServerNotification): Promise<void> {
         const calls = await this.sessionState.compactionTokenUsage.observe(notification);
         const {threadId} = notification.params as {threadId?: unknown};
-        if (typeof threadId !== "string" || !this.threadTokenUsage(threadId)) return;
+        if (typeof threadId !== "string") return;
+        if (threadId !== this.sessionState.sessionId && !this.subagents.isNativeSubagentThread(threadId)) return;
         for (const call of calls) await this.reportCall(threadId, call, notification);
     }
 

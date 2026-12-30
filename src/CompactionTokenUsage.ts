@@ -15,8 +15,9 @@ type Rollout = {
 };
 
 /**
- * Codex omits the model call of a remote compaction from `thread/tokenUsage/updated`, also from its totals. Only
- * the rollout has the usage, so it is read from there. Codex itself reports the call of a local compaction.
+ * Codex omits the model call of a remote compaction from `thread/tokenUsage/updated`, also from its totals.
+ * `rawResponse/completed` has this usage, but only `thread/start` can enable it, so the call is read from the rollout.
+ * Codex itself reports the call of a local compaction.
  */
 export class CompactionTokenUsage {
     private readonly rollouts = new Map<string, Rollout>();

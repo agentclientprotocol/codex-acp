@@ -1,6 +1,7 @@
 import {appendFile, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {zstdCompressSync} from 'node:zlib';
 import {afterEach, beforeEach, describe, expect, it, onTestFinished, vi} from 'vitest';
 import type {PromptResponse} from '@agentclientprotocol/sdk/unstable';
 import type {ServerNotification} from '../../app-server';
@@ -8,6 +9,8 @@ import type {TokenUsageBreakdown, TurnStatus} from '../../app-server/v2';
 import type {SessionState} from '../../CodexAcpServer';
 import type {QuotaMeta} from '../../QuotaMeta';
 import {ACPSessionConnection} from '../../ACPSessionConnection';
+import {openRollout, readRolloutRows} from '../../CodexRollout';
+import {CompactionTokenUsage} from '../../CompactionTokenUsage';
 import {PromptTokenUsage, ThreadTokenUsage} from '../../TokenCount';
 import {CodexSubagentEventRouter} from '../../subagents/CodexSubagentEventRouter';
 import {ClientCapabilities} from '../../tool-calls/ClientCapabilities';
@@ -262,8 +265,56 @@ describe('Token usage events', () => {
             expect(calls).toEqual([1000, 250000]);
         });
 
-        it('ignores the compactions of another thread and of an earlier turn', async () => {
-            expect(await handle(turnStarted, started, record(next, 'other-thread') + compacted, completed, ended, turnStarted, ended)).toEqual([]);
+        it('ignores the records of another thread', async () => {
+            expect(await handle(turnStarted, started, record(next, 'other-thread') + compacted, completed, ended)).toEqual([]);
+        });
+
+        it('ignores the compaction of a thread that is no subagent of the session', async () => {
+            const onOther = <T extends ServerNotification>(notification: T) =>
+                JSON.parse(JSON.stringify(notification).replaceAll(sessionId, 'other-thread')) as T;
+            const thread = {...createThread(), id: 'other-thread', path};
+            expect(await handle(
+                {method: 'thread/started', params: {thread}}, record(next, 'other-thread') + compacted,
+                onOther(turnStarted), onOther(started), onOther(completed), onOther(ended),
+            )).toEqual([]);
+        });
+
+        it('reads the rollout only for a turn with a compaction', async () => {
+            expect(await handle(turnStarted, record(next), ended)).toEqual([]);
+        });
+
+        it('starts a turn after the calls and the records of the turn before', async () => {
+            const second = <T extends ServerNotification>(notification: T) =>
+                JSON.parse(JSON.stringify(notification).replaceAll('"turn-id"', '"second-turn"')) as T;
+            const calls = await handle(
+                // The reader passed the end of the first turn, so it does not come back to a record before it.
+                turnStarted, reasoningStarted(), usage(summary), started, completed,
+                record(summary) + record(next, sessionId, 'second-turn') + compacted
+                    + row('event_msg', {type: 'task_complete', turn_id: 'turn-id'}), ended,
+                second(turnStarted), second(started), second(completed),
+                record(summary, sessionId, 'second-turn') + compacted, second(ended),
+            );
+
+            expect(calls).toEqual([250000, 250000]);
+        });
+
+        it('does not read a compressed rollout', async () => {
+            await rm(path);
+            await writeFile(path + '.zst', zstdCompressSync(record(summary) + compacted));
+            sessionState.compactionTokenUsage = new CompactionTokenUsage();
+            const thread = {...createThread(), id: sessionId, path};
+            expect(await handle({method: 'thread/started', params: {thread}}, turnStarted, started, completed, ended)).toEqual([]);
+        });
+
+        it('cuts a long row and gives the position after each row', async () => {
+            const long = 'a'.repeat(200_000);
+            await writeFile(path, `first\n${long}\nlast\n`);
+            const rollout = await openRollout(path);
+            onTestFinished(() => rollout.file.close());
+            const rows: {row: string, end: number}[] = [];
+            for await (const entry of readRolloutRows(rollout, 6)) rows.push(entry);
+
+            expect(rows).toEqual([{row: 'a'.repeat(64 * 1024), end: 200_007}, {row: 'last', end: 200_012}]);
         });
 
         it('counts an incomplete first response once when the total before it is known', async () => {
@@ -366,6 +417,29 @@ describe('Token usage events', () => {
             await rm(path);
             expect(await handle(turnStarted, reasoningStarted(), usage(first), started, completed, ended)).toEqual([1000]);
         });
+    });
+
+    it.each([1, 2] as const)('takes the first report after the resume of an idle session as history over ACP v%i', async version => {
+        const client = await connectSession(version, {v1ClientCapabilities: {session: {tokenUsage: {}}}});
+        onTestFinished(() => client.connection.close());
+        const report = (id: string, total: TokenUsageBreakdown, last: TokenUsageBreakdown): ServerNotification => ({
+            method: 'thread/tokenUsage/updated', params: {threadId, turnId: id, tokenUsage: {total, last, modelContextWindow: 128000}},
+        });
+        client.emit(startOfTurn());
+        client.emit(agentMessageDelta('Reply'));
+        client.emit(report(turnId, first, first));
+        client.emit(turnCompleted());
+        await client.waitForNotifications();
+
+        await client.request('session/resume', {sessionId: threadId, cwd, ...(version === 1 && {mcpServers: []})});
+        // Another client used the thread in the meantime.
+        client.emit(report('other-turn', breakdown(9000, 8000, 0, 1000), breakdown(3000, 2500, 0, 500)));
+        await client.waitForNotifications();
+        await settle();
+
+        const calls = client.transcript.flatMap(entry =>
+            'sessionUpdate' in entry && entry.sessionUpdate.sessionUpdate === 'token_usage' ? [entry.sessionUpdate.usage] : []);
+        expect(calls).toEqual([expect.objectContaining({totalTokens: 1000})]);
     });
 
     describe('child threads', () => {

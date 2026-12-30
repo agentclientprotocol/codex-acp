@@ -40,7 +40,9 @@ The adapter sends each measured call on the session that made it, including an e
 
 Codex sometimes resends a thread's last call when the next request starts. The adapter skips repeated totals and treats an initial report before model output on a resumed or forked thread as inherited history. It also skips synthetic context-overflow counts. Codex does not identify the model in these notifications, so the adapter omits `model`.
 
-Each update holds the change of the thread total, so it also covers an incomplete response, which Codex adds to the total only. Codex leaves the call of a remote context compaction out of its notifications and totals. The adapter reads that call from the thread's rollout and reports it at the end of the turn, also in the prompt totals. If the adapter cannot read the rollout, or attaches after the compaction, the call is missing.
+An update from a Codex notification holds the change of the thread total since the last one, so it also covers an incomplete response, which Codex adds to the total only. If the adapter knows no earlier total, as on a subagent, resumed or forked thread, or if the total went backwards, the update holds the last call that Codex names.
+
+Codex leaves the call of a remote context compaction out of its notifications and totals. The adapter reads that call from the thread's rollout and reports it at the end of the turn. The prompt totals include it only for the session's own thread, not for a subagent. If the adapter cannot read the rollout, or attaches after the compaction, the call is missing.
 
 Calls in hidden threads, such as title generation, are outside this stream.
 
