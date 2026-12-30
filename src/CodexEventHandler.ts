@@ -1444,7 +1444,10 @@ export class CodexEventHandler {
             state.modelContextWindow = modelContextWindow;
         }
         const call = tracker.observe(tokenUsage.total, last);
-        if (call) await this.reportCall(threadId, call, notification);
+        if (call) {
+            state.compactionTokenUsage.addReported(threadId, call);
+            await this.reportCall(threadId, call, notification);
+        }
         // TODO: Once ACP v2 is stable, send its usage fields independently. Current clients expect both counts.
         if (last.totalTokens == null || modelContextWindow == null || modelContextWindow <= 0) return null;
         return {

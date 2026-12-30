@@ -32,10 +32,16 @@ export function readRollout(
     return input.pipe(decoded);
 }
 
-/** The rows after `start`. A row can have many megabytes, so a row longer than `limit` bytes is cut to its head. */
-export async function* readRolloutRows(rollout: CodexRollout, start: number, limit = 64 * 1024): AsyncGenerator<string> {
+/**
+ * The rows after `start`, each with the position after it. A row can have many megabytes, so a row longer than
+ * `limit` bytes is cut to its head.
+ */
+export async function* readRolloutRows(
+    rollout: CodexRollout, start: number, limit = 64 * 1024,
+): AsyncGenerator<{row: string, end: number}> {
     let head: Buffer[] = [];
     let size = 0;
+    let position = start;
     for await (const chunk of readRollout(rollout, {start})) {
         let from = 0;
         for (let end = chunk.indexOf(0x0a); ; end = chunk.indexOf(0x0a, from)) {
@@ -45,10 +51,11 @@ export async function* readRolloutRows(rollout: CodexRollout, start: number, lim
                 size += Math.min(part.length, limit - size);
             }
             if (end < 0) break;
-            yield Buffer.concat(head).toString("utf8");
+            yield {row: Buffer.concat(head).toString("utf8"), end: position + end + 1};
             head = [];
             size = 0;
             from = end + 1;
         }
+        position += chunk.length;
     }
 }

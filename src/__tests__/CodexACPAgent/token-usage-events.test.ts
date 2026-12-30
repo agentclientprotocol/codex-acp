@@ -8,7 +8,7 @@ import type {TokenUsageBreakdown, TurnStatus} from '../../app-server/v2';
 import type {SessionState} from '../../CodexAcpServer';
 import type {QuotaMeta} from '../../QuotaMeta';
 import {ACPSessionConnection} from '../../ACPSessionConnection';
-import {PromptTokenUsage} from '../../TokenCount';
+import {PromptTokenUsage, ThreadTokenUsage} from '../../TokenCount';
 import {CodexSubagentEventRouter} from '../../subagents/CodexSubagentEventRouter';
 import {ClientCapabilities} from '../../tool-calls/ClientCapabilities';
 import {createTestEventHandler, setupPromptTestSession, type CodexMockTestFixture} from '../acp-test-utils';
@@ -261,6 +261,44 @@ describe('Token usage events', () => {
 
         it('ignores the compactions of another thread and of an earlier turn', async () => {
             expect(await handle(turnStarted, started, record(next, 'other-thread') + compacted, completed, ended, turnStarted, ended)).toEqual([]);
+        });
+
+        it('counts an incomplete first response once when the total before it is known', async () => {
+            sessionState.tokenUsageByThread.set(sessionId, new ThreadTokenUsage(first));
+            const total = breakdown(4000, 3600, 2000, 400);
+            const calls = await handle(
+                turnStarted, reasoningStarted(), usage(total, breakdown(0, 0, 0, 0)), started, completed,
+                record(next) + counted(total, breakdown(0, 0, 0, 0)) + record(summary) + compacted, ended,
+            );
+
+            expect(calls).toEqual([3000, 250000]);
+        });
+
+        it('keeps a compaction that has the usage of the call before an incomplete response', async () => {
+            const total = breakdown(4000, 3600, 2000, 400);
+            const calls = await handle(
+                turnStarted, reasoningStarted(), usage(first), started, completed, usage(total, first),
+                record(first) + counted(first, first) + record(first) + compacted + record(next) + counted(total, first), ended,
+            );
+
+            expect(calls).toEqual([1000, 3000, 1000]);
+        });
+
+        it('reports the compactions of two turns that Codex wrote before the adapter handles them', async () => {
+            const total = breakdown(251000, 245800, 244000, 5200);
+            const turnEnd = (turnId: string) => row('event_msg', {type: 'task_complete', turn_id: turnId});
+            const second = <T extends ServerNotification>(notification: T) =>
+                JSON.parse(JSON.stringify(notification).replaceAll('"turn-id"', '"second-turn"')) as T;
+            const calls = await handle(
+                // The second turn has a counted call with the usage of the compaction of the first turn.
+                record(first) + counted(first, first) + record(summary) + compacted + turnEnd('turn-id')
+                    + record(summary, sessionId, 'second-turn') + counted(total, summary)
+                    + record(next, sessionId, 'second-turn') + compacted + turnEnd('second-turn'),
+                turnStarted, reasoningStarted(), usage(first), started, completed, ended,
+                second(turnStarted), usage(total, summary), second(started), second(completed), second(ended),
+            );
+
+            expect(calls).toEqual([1000, 250000, 250000, 3000]);
         });
 
         it('reports nothing when the rollout is missing', async () => {
