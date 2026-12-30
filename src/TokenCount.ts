@@ -73,6 +73,16 @@ export const ZERO_TOKEN_COUNT: Readonly<TokenCount> = Object.freeze({
 
 const TOKEN_COUNT_FIELDS = Object.keys(ZERO_TOKEN_COUNT) as (keyof TokenCount)[];
 
+export function sameTokenUsage(a: TokenCount, b: TokenCount): boolean {
+    return TOKEN_COUNT_FIELDS.every(field => a[field] === b[field]);
+}
+
+/** The change of a thread total, or null when the counter went backwards. */
+export function tokenUsageSince(previous: TokenCount, total: TokenCount): TokenCount | null {
+    if (TOKEN_COUNT_FIELDS.some(field => total[field] < previous[field])) return null;
+    return combine(total, previous, (x, y) => x - y);
+}
+
 function combine(a: TokenCount, b: TokenCount, op: (x: number, y: number) => number): TokenCount {
     const result = {} as TokenCount;
     for (const field of TOKEN_COUNT_FIELDS) result[field] = op(a[field], b[field]);
@@ -86,43 +96,37 @@ function combine(a: TokenCount, b: TokenCount, op: (x: number, y: number) => num
 export class ThreadTokenUsage {
     private modelOutputSeen = false;
 
-    constructor(private previousTotal: TokenCount | null) {}
+    constructor(private previousTotal: TokenUsageBreakdown | null) {}
 
     observeModelOutput(): void {
         this.modelOutputSeen = true;
     }
 
-    /** Returns true for a new call, even when it has the same breakdown as the previous one. */
-    observe(total: TokenCount, last: TokenCount, prompt: PromptTokenUsage | null): boolean {
+    /**
+     * Returns the change of the total since the last report, or `last` when no earlier total is known or the total went
+     * backwards. Returns null for a repeated total or inherited history. One change can cover several calls. Codex adds
+     * an incomplete response to the total only and repeats the last call, so `last` alone is not enough.
+     */
+    observe(total: TokenUsageBreakdown, last: TokenUsageBreakdown): TokenUsageBreakdown | null {
         const previous = this.previousTotal;
         this.previousTotal = total;
-        if (previous === null && !this.modelOutputSeen) return false;
-        if (previous && TOKEN_COUNT_FIELDS.every(field => total[field] === previous[field])) return false;
-        prompt?.observe(previous, total, last);
-        return true;
+        if (previous === null && !this.modelOutputSeen) return null;
+        if (previous && sameTokenUsage(total, previous)) return null;
+        return (previous && tokenUsageSince(previous, total)) ?? last;
     }
 }
 
-/**
- * The prompt total is the difference between the thread totals at its end and start.
- * If the start is unknown or a counter went backwards, sum the calls we observed instead.
- */
+/** The sum of the calls of a prompt. */
 export class PromptTokenUsage {
-    private startTotal: TokenCount | null = null;
-    private latestTotal: TokenCount | null = null;
-    private summedLast: TokenCount | null = null;
+    private total: TokenCount | null = null;
 
-    observe(previous: TokenCount | null, total: TokenCount, last: TokenCount): void {
-        if (this.latestTotal === null) this.startTotal = previous;
-        if (previous && TOKEN_COUNT_FIELDS.some(field => total[field] < previous[field])) this.startTotal = null;
-        this.summedLast = this.summedLast ? combine(this.summedLast, last, (x, y) => x + y) : last;
-        this.latestTotal = total;
+    add(call: TokenUsageBreakdown): void {
+        const count = toTokenCount(call);
+        this.total = this.total ? combine(this.total, count, (x, y) => x + y) : count;
     }
 
     /** The usage of the prompt so far, or null when Codex reported none. */
     usage(): TokenCount | null {
-        return this.startTotal && this.latestTotal
-            ? combine(this.latestTotal, this.startTotal, (x, y) => x - y)
-            : this.summedLast;
+        return this.total;
     }
 }

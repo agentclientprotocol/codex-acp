@@ -1,4 +1,7 @@
-import {afterEach, describe, expect, it, vi} from "vitest";
+import {appendFile, mkdtemp, rm, writeFile} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {afterEach, describe, expect, it, onTestFinished, vi} from "vitest";
 import type {ClientCapabilities, SessionNotification} from "@agentclientprotocol/sdk/unstable";
 import type {ServerNotification} from "../../app-server";
 import type {Thread, ThreadItem, ThreadRevertParams, Turn, TurnStatus} from "../../app-server/v2";
@@ -56,7 +59,7 @@ describe("_session/rewind", () => {
         turns = turns.slice(0, turns.findIndex(candidate => candidate.id === beforeTurnId));
     };
 
-    async function connect(options: {capabilities?: ClientCapabilities; historyMode?: Thread["historyMode"]; ephemeral?: boolean} = {}) {
+    async function connect(options: {capabilities?: ClientCapabilities; historyMode?: Thread["historyMode"]; ephemeral?: boolean; path?: string} = {}) {
         turns = initialTurns();
         revertParams = [];
         revert = async params => {
@@ -67,7 +70,7 @@ describe("_session/rewind", () => {
             v1ClientCapabilities: options.capabilities ?? rewindClient,
             codexResponses: {
                 "thread/start": async () => ({
-                    thread: {...createThread(), historyMode: options.historyMode ?? "paginated", ephemeral: options.ephemeral ?? false},
+                    thread: {...createThread(), historyMode: options.historyMode ?? "paginated", ephemeral: options.ephemeral ?? false, path: options.path ?? null},
                     model: "gpt-5", modelProvider: "openai", reasoningEffort: "medium", serviceTier: null,
                 }),
                 "thread/turns/list": async () => ({data: turns, nextCursor: null}),
@@ -90,6 +93,45 @@ describe("_session/rewind", () => {
         expect(revertParams).toEqual([{threadId: sessionId, beforeTurnId: "turn-2"}]);
         await expect(rewind("before:turn-3")).rejects.toMatchObject({code: -32602});
         await expect(rewind("before:turn-2")).rejects.toMatchObject({code: -32602});
+    });
+
+    it.each([
+        {file: "new.jsonl", fails: false},
+        {file: "old.jsonl", fails: false},
+        {file: "new.jsonl", fails: true},
+    ])("reports a later compaction from the rollout that Codex names, $file, revert fails after the cut: $fails", async ({file, fails}) => {
+        const directory = await mkdtemp(join(tmpdir(), "rewind-compaction-"));
+        onTestFinished(() => rm(directory, {recursive: true, force: true}));
+        const oldPath = join(directory, "old.jsonl");
+        const path = join(directory, file);
+        const compactedTurn = (id: string, tokens: number) => [
+            {type: "token_usage_record", payload: {thread_id: sessionId, turn_id: id, usage: {input_tokens: tokens, total_tokens: tokens}}},
+            {type: "event_msg", payload: {type: "task_complete", turn_id: id}},
+        ].map(row => JSON.stringify(row) + "\n").join("");
+        const compact = async (id: string) => {
+            const item = {type: "contextCompaction", id: `compaction-${id}`} as const;
+            for (const event of [turnStarted(id), itemStarted(item, id), itemCompleted(item, id), turnFinished("completed", id)]) client.emit(event);
+            await client.waitForNotifications();
+        };
+        await writeFile(oldPath, "");
+        await connect({path: oldPath, capabilities: {...rewindClient, session: {...rewindClient.session, tokenUsage: {}}}});
+        revert = async params => {
+            cut(params.beforeTurnId);
+            await writeFile(path, "");
+            if (fails) throw new Error("The reload failed");
+            return {thread: {...createThread(), path}, turnsBackwardsCursor: null, itemsBackwardsCursor: null};
+        };
+        client.setCodexResponse("thread/read", async () => ({thread: {...createThread(), path}}));
+        await appendFile(oldPath, compactedTurn("turn-before", 1000));
+        await compact("turn-before");
+
+        await expect(rewind("before:turn-2")).resolves.toEqual({rewound: true});
+        await appendFile(path, compactedTurn("turn-after", 2000));
+        await compact("turn-after");
+        await settle();
+
+        const calls = sessionUpdates(client).filter(update => update.sessionUpdate === "token_usage");
+        expect(calls).toMatchObject([{usage: {totalTokens: 1000}}, {usage: {totalTokens: 2000}}]);
     });
 
     it("keeps the session usable, with no update from the reload of the thread", async () => {
@@ -226,8 +268,9 @@ describe("_session/rewind", () => {
         expect(revertParams).toHaveLength(1);
     });
 
-    it("counts a failed thread/revert as the cut when the turn is gone", async () => {
+    it.each([{readFails: false}, {readFails: true}])("counts a failed thread/revert as the cut when the turn is gone, thread/read fails: $readFails", async ({readFails}) => {
         await connect();
+        if (readFails) client.setCodexResponse("thread/read", async () => { throw new Error("read exploded"); });
         revert = async params => {
             cut(params.beforeTurnId);
             throw new Error("the response got lost");

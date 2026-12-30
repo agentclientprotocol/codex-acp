@@ -19,6 +19,7 @@ import {CodexSubagentEventRouter} from "../subagents/CodexSubagentEventRouter";
 import {CodexEventHandler, SessionFailureIds} from "../CodexEventHandler";
 import type {AccountUpdatedNotification} from "../app-server/v2";
 import {CodexBackgroundTasks} from "../async-tasks/CodexBackgroundTasks";
+import {CompactionTokenUsage} from "../CompactionTokenUsage";
 import {CodexSessionCompactions} from "../CodexSessionCompactions";
 import {CodexSessionToolCalls} from "../CodexSessionToolCalls";
 import {AUTH_STATUS_UPDATE_METHOD} from "../AuthStatusMeta";
@@ -458,6 +459,7 @@ export function createTestSessionState(overrides?: Partial<SessionState>): Sessi
         lastTokenUsage: null,
         totalTokenUsage: null,
         tokenUsageByThread: new Map(),
+        compactionTokenUsage: new CompactionTokenUsage(),
         promptTokenUsage: null,
         threadHasHistory: true,
         hasTurn: false,

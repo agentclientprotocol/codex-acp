@@ -29,6 +29,7 @@ import type {
     ReasoningTextDeltaNotification,
     ThreadGoalClearedNotification,
     ThreadGoalUpdatedNotification,
+    TokenUsageBreakdown,
     Turn,
     TurnDiffUpdatedNotification,
     TurnPlanUpdatedNotification,
@@ -472,6 +473,7 @@ export class CodexEventHandler {
             this.threadTokenUsage(notification.params.threadId)?.observeModelOutput();
         }
         await this.flushPendingErrors();
+        await this.reportCompactionUsage(notification);
         await this.finishCompactionsForNotification(notification);
         const closingChildren = this.subagents.closingChildSessions(notification);
         for (const child of closingChildren) {
@@ -1409,6 +1411,23 @@ export class CodexEventHandler {
         return tracker;
     }
 
+    private async reportCall(threadId: string, call: TokenUsageBreakdown, notification: ServerNotification): Promise<void> {
+        const state = this.sessionState;
+        if (threadId === state.sessionId) state.promptTokenUsage?.add(call);
+        const usage = state.clientCapabilities.tokenUsage ? toAcpUsage(call) : null;
+        if (usage) {
+            await this.publishUpdate({sessionUpdate: "token_usage", usage}, this.subagents.notificationSessionId(notification));
+        }
+    }
+
+    private async reportCompactionUsage(notification: ServerNotification): Promise<void> {
+        const calls = await this.sessionState.compactionTokenUsage.observe(notification);
+        const {threadId} = notification.params as {threadId?: unknown};
+        if (typeof threadId !== "string") return;
+        if (threadId !== this.sessionState.sessionId && !this.subagents.isNativeSubagentThread(threadId)) return;
+        for (const call of calls) await this.reportCall(threadId, call, notification);
+    }
+
     private async createUsageUpdate(
         notification: Extract<ServerNotification, {method: "thread/tokenUsage/updated"}>,
     ): Promise<UpdateSessionEvent | null> {
@@ -1425,10 +1444,10 @@ export class CodexEventHandler {
             state.totalTokenUsage = total;
             state.modelContextWindow = modelContextWindow;
         }
-        const newCall = tracker.observe(total, count, root ? state.promptTokenUsage : null);
-        const usage = newCall && state.clientCapabilities.tokenUsage ? toAcpUsage(last) : null;
-        if (usage) {
-            await this.publishUpdate({sessionUpdate: "token_usage", usage}, this.subagents.notificationSessionId(notification));
+        const call = tracker.observe(tokenUsage.total, last);
+        if (call) {
+            state.compactionTokenUsage.addReported(threadId, call);
+            await this.reportCall(threadId, call, notification);
         }
         // TODO: Once ACP v2 is stable, send its usage fields independently. Current clients expect both counts.
         if (last.totalTokens == null || modelContextWindow == null || modelContextWindow <= 0) return null;

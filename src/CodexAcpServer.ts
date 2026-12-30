@@ -287,6 +287,7 @@ import type {SessionIndexTitleState} from "./SessionIndexTitles";
 import {SessionWriteQueue} from "./SessionWriteQueue";
 import {ASYNC_TASK_STOP_METHOD} from "./async-tasks/AsyncTaskExtension";
 import {CodexBackgroundTasks} from "./async-tasks/CodexBackgroundTasks";
+import {CompactionTokenUsage} from "./CompactionTokenUsage";
 import {clientSupportsCompaction, CodexSessionCompactions, createCompactionUpdate} from "./CodexSessionCompactions";
 import {CodexSessionToolCalls} from "./CodexSessionToolCalls";
 import {
@@ -358,6 +359,7 @@ export interface SessionState extends SessionIndexTitleState, SessionOptionState
     totalTokenUsage: TokenCount | null;
     /** Codex repeats the last call across turns and handler changes. */
     tokenUsageByThread: Map<string, ThreadTokenUsage>;
+    compactionTokenUsage: CompactionTokenUsage;
     /** The prompt totals for `_meta.quota`. */
     promptTokenUsage: PromptTokenUsage | null;
     /** Whether the thread may have token usage from before this session, as a loaded, resumed or forked thread. */
@@ -1857,6 +1859,7 @@ export class CodexAcpServer {
             lastTokenUsage: null,
             totalTokenUsage: null,
             tokenUsageByThread: new Map<string, ThreadTokenUsage>(),
+            compactionTokenUsage: new CompactionTokenUsage(),
             promptTokenUsage: null,
             hasTurn: false,
             lastEndedTurnId: null,
@@ -1887,13 +1890,20 @@ export class CodexAcpServer {
             this.peer.mcpStartup.close(sessionState.sessionId);
             delete previous.pendingGoalStart;
             sessionState.interactions = previous.interactions;
+            // Subagents can run on while the root is idle.
+            sessionState.compactionTokenUsage = previous.compactionTokenUsage;
+            sessionState.tokenUsageByThread = previous.tokenUsageByThread;
+            // Another client can have used an idle root thread, so its total is unknown.
+            if (threadStatus?.type !== "active") sessionState.tokenUsageByThread.delete(sessionState.sessionId);
             if (threadStatus?.type === "active") {
+                sessionState.promptTokenUsage = previous.promptTokenUsage;
                 // Codex does not report the start of this turn again. Cancel and close need its id.
                 const turnId = this.codexAcpClient.appServerClient.runningTurnId(sessionState.sessionId) ?? null;
                 sessionState.currentTurnId = turnId;
                 sessionState.codexReportedRunningTurnId = turnId;
             }
         }
+        void sessionState.compactionTokenUsage.follow({id: sessionState.sessionId, path: sessionState.rolloutPath});
         if (previous?.asyncTasks !== sessionState.asyncTasks) previous?.asyncTasks.clear();
         // The new state holds no suggestion, so the old one must drop its result in flight and clear what it published.
         void previous?.promptSuggestions?.clear();
@@ -2721,7 +2731,7 @@ export class CodexAcpServer {
                     throw sessionNotFoundRequestError(sessionId);
                 }
             },
-            rewound: async cursorId => {
+            rewound: async (cursorId, thread) => {
                 // A same-id `session/load` during the revert replaced the session: its records are not ours to rewrite.
                 if (this.sessions.get(sessionId) !== sessionState) return;
                 // The client drops the entities after the cut, and the prediction was for the dropped turns.
@@ -2731,6 +2741,7 @@ export class CodexAcpServer {
                 // Codex rolls back its total without reporting the new baseline. Keep the last
                 // displayed counts until the next report, but never subtract them from it.
                 sessionState.tokenUsageByThread.set(sessionId, new ThreadTokenUsage(null));
+                await sessionState.compactionTokenUsage.rewound(sessionId, thread);
                 await sessionState.promptSuggestions?.clear();
                 await this.peer.v2?.notify(acpV2.methods.client.session.update, {
                     sessionId, update: {sessionUpdate: "session_rewound", cursorId},
@@ -4968,6 +4979,7 @@ export class CodexAcpServer {
                 if (state.asyncTasks && parent !== undefined) {
                     try {
                         const runtime = await this.codexAcpClient.restoreSubagentSubscription(state.sessionId, parent, history.thread);
+                        if (runtime) await this.sessions.get(state.sessionId)?.compactionTokenUsage.follow(runtime);
                         if (runtime) await router.restoreRuntime(runtime, this.codexAcpClient.appServerClient.runningTurnId(childThreadId));
                     } catch (error) { logger.error(`Failed to restore subagent ${childThreadId}`, error); }
                 }

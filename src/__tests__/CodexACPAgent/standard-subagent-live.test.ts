@@ -1,4 +1,7 @@
-import {afterEach, describe, expect, it, vi} from "vitest";
+import {mkdtemp, rm, writeFile, appendFile} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {afterEach, describe, expect, it, onTestFinished, vi} from "vitest";
 import {fileURLToPath} from "node:url";
 import type {ClientCapabilities} from "@agentclientprotocol/sdk/unstable";
 import type {ServerNotification} from "../../app-server";
@@ -34,10 +37,10 @@ async function flush(h: PromptSession) {
     await h.request("session/list", {});
 }
 
-function history(h: PromptSession, items: ThreadItem[] = [], parent: string | null = sessionId, loaded = true) {
+function history(h: PromptSession, items: ThreadItem[] = [], parent: string | null = sessionId, loaded = true, path: string | null = null) {
     const resumes: string[] = [];
     const thread = (id: string) => ({...createThread(), id,
-        parentThreadId: id === worker ? parent : null,
+        parentThreadId: id === worker ? parent : null, path: id === worker ? path : null,
         status: id === worker && !loaded ? {type: "notLoaded" as const} : {type: "idle" as const}});
     h.setCodexResponse("thread/resume", async params => {
         const id = (params as {threadId: string}).threadId;
@@ -453,6 +456,37 @@ describe.each([1, 2] as const)("ACP v%s live standard subagents", version => {
         if (parent === sessionId) expect(await approval("restored")).toEqual({decision: "accept"});
         else expect(await approval("foreign")).toEqual({decision: "cancel"});
         await snapshot(`ownership-${parent === sessionId ? "owned" : "foreign"}`);
+    });
+
+    it.each([{restored: false}, {restored: true}])("reports the compaction of a child on its own session (restored: $restored)", async ({restored}) => {
+        const directory = await mkdtemp(join(tmpdir(), "child-compaction-"));
+        onTestFinished(() => rm(directory, {recursive: true, force: true}));
+        const path = join(directory, "rollout.jsonl");
+        const records = JSON.stringify({type: "token_usage_record", payload: {thread_id: worker, turn_id: "child-turn",
+            usage: {input_tokens: 900, output_tokens: 100, total_tokens: 1000}}}) + "\n";
+        await connect({v1ClientCapabilities: {subagents: {}, session: {tokenUsage: {}}}});
+        if (restored) {
+            await writeFile(path, "");
+            history(h, [activityItem()], sessionId, true, path);
+            await load();
+            await waitForChildDirectory();
+            await appendFile(path, records);
+        } else {
+            // Codex can write the first turn of a child before the adapter handles its start.
+            await writeFile(path, records);
+            h.emit({method: "thread/started", params: {thread: {...createThread(), id: worker, parentThreadId: sessionId, path}}});
+            h.emit(itemStarted(activityItem()));
+        }
+        const compaction = {type: "contextCompaction", id: "compaction"} as const;
+        h.emit(onWorker(turnStarted("child-turn")));
+        h.emit(onWorker(itemStarted(compaction, "child-turn")));
+        h.emit(onWorker(itemCompleted(compaction, "child-turn")));
+        h.emit(onWorker(turnCompleted("child-turn")));
+        await flush(h);
+
+        expect(h.scopedUpdates.filter(entry => entry.update.sessionUpdate === "token_usage")).toEqual([
+            {sessionId: childId, update: expect.objectContaining({usage: expect.objectContaining({totalTokens: 1000})})},
+        ]);
     });
 
     it("keeps command rendering across parent attachment changes", async () => {

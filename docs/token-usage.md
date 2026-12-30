@@ -5,14 +5,14 @@ A prompt can make several model calls. ACP v1 clients can opt in to per-call rep
 | Client | Token report |
 | --- | --- |
 | ACP v1 with `clientCapabilities.session.tokenUsage` omitted or `null` | One total in the deprecated `PromptResponse.usage` field. |
-| ACP v1 with `clientCapabilities.session.tokenUsage: {}` | One `token_usage` update per measured call. The prompt response omits `usage`. |
-| ACP v2 | One `token_usage` update per measured call, with no opt-in. The idle update omits `usage`. |
+| ACP v1 with `clientCapabilities.session.tokenUsage: {}` | One `token_usage` update per [measured call](#model-calls). The prompt response omits `usage`. |
+| ACP v2 | One `token_usage` update per [measured call](#model-calls), with no opt-in. The idle update omits `usage`. |
 
 The ACP SDK removed `PromptResponse.usage` in 2.16.0. The adapter temporarily preserves it on the wire for older v1 clients. To migrate, handle `token_usage` on `session/update` and advertise `clientCapabilities.session.tokenUsage: {}` in `initialize`.
 
 ## Model calls
 
-Each experimental `token_usage` update reports a single model call.
+Each experimental `token_usage` update reports one model call, or several when Codex reports them as one change of the thread total.
 
 ```json
 {
@@ -36,9 +36,15 @@ Each experimental `token_usage` update reports a single model call.
 
 Here, 30 of the 40 input tokens came from the cache and four of the ten output tokens went to reasoning. Add only input and output to get the total.
 
-The adapter sends Codex's last measured call on the session that made it, including an exposed subagent's own session. Calls for a turn arrive before the v1 prompt response or the v2 idle update. A history replay does not repeat calls.
+The adapter sends each measured call on the session that made it, including an exposed subagent's own session. Calls for a turn arrive before the v1 prompt response or the v2 idle update. A history replay does not repeat calls.
 
-Codex sometimes resends a thread's last call when the next request starts. The adapter skips repeated totals and treats an initial report before model output on a resumed or forked thread as inherited history. It also skips synthetic context-overflow counts. Codex does not identify the model in these notifications, so the adapter omits `model`. Calls in hidden threads, such as title generation, are outside this stream.
+Codex sometimes resends a thread's last call when the next request starts. The adapter skips repeated totals and treats an initial report before model output on a resumed or forked thread as inherited history. It also skips synthetic context-overflow counts. Codex does not identify the model in these notifications, so the adapter omits `model`.
+
+An update from a Codex notification holds the change of the thread total since the last one, so it also covers an incomplete response, which Codex adds to the total only. If the adapter knows no earlier total, as on a subagent, resumed or forked thread, or if the total went backwards, the update holds the last call that Codex names.
+
+Codex leaves the call of a remote context compaction out of its notifications and totals. The adapter reads that call from the thread's rollout and reports it at the end of the turn. The prompt totals include it only for the session's own thread, not for a subagent. If the adapter cannot read the rollout, or attaches after the compaction, the call is missing.
+
+Calls in hidden threads, such as title generation, are outside this stream.
 
 ## Context window
 
