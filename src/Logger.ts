@@ -5,18 +5,28 @@ interface LogContext {
     [key: string]: unknown;
 }
 
-class Logger {
+export class Logger {
     private readonly logFilePath: string | null;
 
-    constructor() {
-        const logDir = process.env["APP_SERVER_LOGS"];
+    constructor(logDir: string | undefined = process.env["APP_SERVER_LOGS"]) {
         if (!logDir) {
             this.logFilePath = null;
             return;
         }
 
         try {
-            fs.mkdirSync(logDir, {recursive: true});
+            const existingDir = lstatIfExists(logDir);
+            if (existingDir) {
+                if (existingDir.isSymbolicLink() || !existingDir.isDirectory()) {
+                    throw new Error(`Refusing to use non-directory or symlink log directory: ${logDir}`);
+                }
+            } else {
+                fs.mkdirSync(logDir, {recursive: true, mode: 0o700});
+            }
+            const verifiedDir = fs.lstatSync(logDir);
+            if (verifiedDir.isSymbolicLink() || !verifiedDir.isDirectory()) {
+                throw new Error(`Refusing to use non-directory or symlink log directory: ${logDir}`);
+            }
             this.logFilePath = path.join(logDir, "app-server.log");
             this.log("Logger initialized", {logFilePath: this.logFilePath});
         } catch (ex) {
@@ -47,7 +57,7 @@ class Logger {
 
             if (!message.startsWith('[')) message = `[SYS] ${message}`;
             const line = `${timestamp} ${message}${serializedContext}`;
-            fs.appendFileSync(this.logFilePath, `${line}\n`);
+            appendLogLineSafely(this.logFilePath, `${line}\n`);
         } catch (ex) {
             console.error("Logger write failed", ex);
         }
@@ -85,3 +95,49 @@ class Logger {
 }
 
 export const logger = new Logger();
+
+function lstatIfExists(targetPath: string): fs.Stats | null {
+    try {
+        return fs.lstatSync(targetPath);
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+            return null;
+        }
+        throw err;
+    }
+}
+
+function appendLogLineSafely(logFilePath: string, data: string): void {
+    if (process.platform === "win32") {
+        const existing = lstatIfExists(logFilePath);
+        if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+            throw new Error(`Refusing to write logs to non-regular file or symlink: ${logFilePath}`);
+        }
+        fs.appendFileSync(logFilePath, data, {mode: 0o600});
+        return;
+    }
+
+    const flags =
+        fs.constants.O_WRONLY |
+        fs.constants.O_APPEND |
+        fs.constants.O_CREAT |
+        (fs.constants.O_NOFOLLOW ?? 0) |
+        (fs.constants.O_NONBLOCK ?? 0);
+    const fd = fs.openSync(logFilePath, flags, 0o600);
+    try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile()) {
+            throw new Error(`Refusing to write logs to non-regular file: ${logFilePath}`);
+        }
+        if ((stat.mode & 0o077) !== 0) {
+            try {
+                fs.fchmodSync(fd, 0o600);
+            } catch {
+                // Ignore permission errors if the file is not owned by this user.
+            }
+        }
+        fs.writeSync(fd, data, undefined, "utf8");
+    } finally {
+        fs.closeSync(fd);
+    }
+}
