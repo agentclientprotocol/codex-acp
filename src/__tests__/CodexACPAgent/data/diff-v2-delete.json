@@ -1,6 +1,7 @@
 [
   {
     "toolCallId": "item-delete",
+    "name": "apply_patch",
     "title": "Editing files",
     "kind": "edit",
     "status": "in_progress",

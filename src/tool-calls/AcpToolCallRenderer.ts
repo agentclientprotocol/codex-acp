@@ -63,6 +63,7 @@ export class AcpToolCallRenderer {
             ...(facts.status === undefined ? {} : {status: facts.status}),
             ...(facts.title === undefined ? {} : {title: facts.title}),
             ...(facts.input === undefined ? {} : {rawInput: facts.input}),
+            ...(facts.mcp ? {_meta: mcpMeta(facts)} : {}),
             ...locationsField(facts.locations),
             ...this.contentField(facts),
         };
@@ -89,9 +90,8 @@ export class AcpToolCallRenderer {
     private metadata(facts: ToolFacts): Record<string, unknown> {
         const {toolCallId, terminal, standard} = facts;
         const {airToolCallContract} = this.capabilities;
-        let meta: Record<string, unknown> = {};
+        let meta = mcpMeta(facts);
         if (terminal) meta["terminal_info"] = {cwd: terminal.cwd, terminal_id: toolCallId};
-        if (facts.mcp) meta["is_mcp_tool_call"] = true;
 
         const data = airToolCallContract ? facts.terminalOutput : standard?.commandOutput?.data;
         if (data !== undefined) {
@@ -110,6 +110,10 @@ export class AcpToolCallRenderer {
         }
         return meta;
     }
+}
+
+function mcpMeta(facts: Pick<ToolFacts, "mcp">): Record<string, unknown> {
+    return facts.mcp ? {is_mcp_tool_call: true} : {};
 }
 
 /** Applies standard ACP overrides before adding terminal output. */

@@ -44,6 +44,7 @@ describe("command output at exit", () => {
         expect(renderer.render(reporter.completed(finishedCommand))).toEqual({
             sessionUpdate: "tool_call_update",
             toolCallId: "cmd-1",
+            name: "exec_command",
             status: "completed",
             content: [{type: "content", content: {type: "text", text: "a.txt\nb.txt\n"}}],
             _meta: {terminal_exit: {exit_code: 0, signal: null, terminal_id: "cmd-1"}},
@@ -60,6 +61,7 @@ describe("command output at exit", () => {
         expect(renderer.render(reporter.completed(finishedCommand))).toEqual({
             sessionUpdate: "tool_call_update",
             toolCallId: "cmd-1",
+            name: "exec_command",
             status: "completed",
             _meta: {terminal_exit: {exit_code: 0, signal: null, terminal_id: "cmd-1"}},
         });

@@ -3,6 +3,7 @@
     {
       "sessionUpdate": "tool_call",
       "toolCallId": "cmd",
+      "name": "exec_command",
       "kind": "execute",
       "title": "npm test",
       "status": "in_progress",
@@ -46,6 +47,7 @@
     {
       "sessionUpdate": "tool_call_update",
       "toolCallId": "cmd",
+      "name": "exec_command",
       "status": "completed",
       "_meta": {
         "terminal_exit": {
@@ -60,6 +62,7 @@
     {
       "sessionUpdate": "tool_call",
       "toolCallId": "read",
+      "name": "exec_command",
       "kind": "read",
       "title": "Read file '/w/a.txt'",
       "status": "in_progress",
@@ -72,6 +75,7 @@
     {
       "sessionUpdate": "tool_call_update",
       "toolCallId": "read",
+      "name": "exec_command",
       "status": "completed",
       "rawOutput": {
         "exit_code": 0

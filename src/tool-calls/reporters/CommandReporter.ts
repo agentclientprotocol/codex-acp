@@ -6,7 +6,7 @@ import type {
     ThreadItem,
 } from "../../app-server/v2";
 import {stripShellPrefix} from "../../CommandUtils";
-import {commandToolName} from "../../ToolCallName";
+import {commandApprovalToolName, commandToolName} from "../../ToolCallName";
 import {textContent} from "../AcpToolCallRenderer";
 import type {PermissionToolFacts, ToolFacts} from "../ToolFacts";
 import {permissionProfileContent, permissionProfilePaths} from "./SandboxPermissionReporter";
@@ -108,7 +108,7 @@ export class CommandReporter {
         ];
         return {
             toolCallId: params.itemId,
-            ...(name === undefined ? {} : {name}),
+            name: name ?? commandApprovalToolName(params.kind),
             ...(started ? {} : {kind: "execute" as const, status: "pending" as const}),
             title: network
                 ? `${network.protocol} network access to ${network.host}`
@@ -126,6 +126,11 @@ export class CommandReporter {
         };
     }
 
+    /** Closes a stdin approval that has its own tool call ID. */
+    static stdinApprovalFinished(toolCallId: string, allowed: boolean): ToolFacts {
+        return {toolCallId, report: "update", status: allowed ? "completed" : "failed"};
+    }
+
     /** Replayed commands have no live chunks. Their output arrives with the completion. */
     static history(item: CommandItem): ToolFacts[] {
         const start = startFacts(item);
@@ -141,13 +146,12 @@ export function commandUsesTerminal(item: CommandItem): boolean {
 }
 
 function startFacts({id, source, status, command, commandActions, cwd}: CommandItem): ToolFacts {
-    const name = commandToolName(source);
     const action = commandActionFacts(commandActions, command);
     return {
         toolCallId: id,
         report: "start",
         status: toToolStatus(status),
-        ...(name === undefined ? {} : {name}),
+        name: commandToolName(source),
         ...action,
         ...(action.kind === "execute" ? {input: {command, cwd}, terminal: {cwd}} : {}),
     };

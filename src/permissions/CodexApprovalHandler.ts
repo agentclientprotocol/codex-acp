@@ -1,6 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import type {ApprovalHandler} from "../CodexAppServerClient";
 import type {
+    CommandExecutionApprovalDecision,
     CommandExecutionRequestApprovalParams,
     CommandExecutionRequestApprovalResponse,
     FileChangeRequestApprovalParams,
@@ -11,7 +12,7 @@ import type {
     RequestPermissionProfile,
 } from "../app-server/v2";
 import {logger} from "../Logger";
-import type {AcpClientConnection} from "../ACPSessionConnection";
+import type {AcpClientConnection, PermissionRequestOptions} from "../ACPSessionConnection";
 import {
     commandDecisionOptions,
     fileChangeDecisionOptions,
@@ -52,13 +53,18 @@ export class CodexApprovalHandler implements ApprovalHandler {
             return {decision: "cancel"};
         }
 
+        // Codex uses the parent command's itemId and a distinct approvalId for a stdin write.
+        const toolCallId = params.kind === "writeStdin" ? params.approvalId ?? params.itemId : params.itemId;
+        const standalone = toolCallId !== params.itemId;
+        let dispatched = false;
+        let selection: DecisionOption<CommandExecutionApprovalDecision> | undefined;
         try {
             const response = await this.requestPermission({
                 sessionId: params.threadId,
                 toolCall: this.renderer.renderPermissionToolCall(CommandReporter.permission(
-                    authoritativeParams,
-                    this.permissionContext.commandStarted(params.threadId, params.itemId),
-                    this.permissionContext.commandName(params.threadId, params.itemId),
+                    {...authoritativeParams, itemId: toolCallId},
+                    this.permissionContext.commandStarted(params.threadId, toolCallId),
+                    this.permissionContext.commandName(params.threadId, toolCallId),
                 )),
                 options: decisions.map(({option}) => option),
                 ...requestPermissionMeta(
@@ -66,12 +72,24 @@ export class CodexApprovalHandler implements ApprovalHandler {
                     params.networkApprovalContext ? CODEX_NETWORK_PERMISSION_TITLE : CODEX_COMMAND_PERMISSION_TITLE,
                     params.reason,
                 ),
-            });
-            return {decision: this.selectedDecision(response, decisions) ?? "cancel"};
+            }, standalone ? params.itemId : undefined, standalone ? () => { dispatched = true; } : undefined);
+            selection = this.selectedOption(response, decisions);
         } catch (error) {
             logger.error("Error requesting command execution permission", error);
-            return {decision: "cancel"};
         }
+        if (standalone && dispatched) {
+            const kind = selection?.option.kind;
+            const allowed = kind === "allow_once" || kind === "allow_always";
+            try {
+                await this.connection.notify(acp.methods.client.session.update, {
+                    sessionId: params.threadId,
+                    update: this.renderer.render(CommandReporter.stdinApprovalFinished(toolCallId, allowed)),
+                });
+            } catch (error) {
+                logger.error("Failed to finalize standalone stdin approval tool call", error);
+            }
+        }
+        return {decision: selection?.decision ?? "cancel"};
     }
 
     async handleFileChange(params: FileChangeRequestApprovalParams): Promise<FileChangeRequestApprovalResponse> {
@@ -90,7 +108,7 @@ export class CodexApprovalHandler implements ApprovalHandler {
                     params.reason,
                 ),
             });
-            return {decision: this.selectedDecision(response, decisions) ?? "cancel"};
+            return {decision: this.selectedOption(response, decisions)?.decision ?? "cancel"};
         } catch (error) {
             logger.error("Error requesting file change permission", error);
             return {decision: "cancel"};
@@ -123,21 +141,33 @@ export class CodexApprovalHandler implements ApprovalHandler {
         }
     }
 
-    private requestPermission(request: acp.RequestPermissionRequest): Promise<acp.RequestPermissionResponse> {
+    private requestPermission(
+        request: acp.RequestPermissionRequest,
+        blockedItemId?: string,
+        onDispatch?: () => void,
+    ): Promise<acp.RequestPermissionResponse> {
         const signal = subagentInteractionSignal(request.sessionId, this.cancellationSignal);
-        return withSubagentUserAction(request.sessionId, () => this.connection.request(
-            acp.methods.client.session.requestPermission,
-            request,
-            signal ? {cancellationSignal: signal} : undefined,
-        ), request.toolCall.toolCallId);
+        const options: PermissionRequestOptions | undefined = signal || blockedItemId !== undefined
+            ? {
+                ...(signal !== undefined ? {cancellationSignal: signal} : {}),
+                ...(blockedItemId !== undefined ? {blockedItemId} : {}),
+            }
+            : undefined;
+        return withSubagentUserAction(request.sessionId, () => {
+            if (onDispatch) {
+                signal?.throwIfAborted();
+                onDispatch();
+            }
+            return this.connection.request(acp.methods.client.session.requestPermission, request, options);
+        }, blockedItemId ?? request.toolCall.toolCallId);
     }
 
-    private selectedDecision<T>(response: acp.RequestPermissionResponse, decisions: DecisionOption<T>[]): T | undefined {
+    private selectedOption<T>(response: acp.RequestPermissionResponse, decisions: DecisionOption<T>[]): DecisionOption<T> | undefined {
         // A v2 client may answer with a custom outcome instead of "cancelled"; only "selected"
         // carries an `optionId` (ACP-ENUM-203).
         if (response.outcome.outcome !== "selected") return undefined;
         const optionId = response.outcome.optionId;
-        return decisions.find(({option}) => option.optionId === optionId)?.decision;
+        return decisions.find(({option}) => option.optionId === optionId);
     }
 
     private permissionsResponse(

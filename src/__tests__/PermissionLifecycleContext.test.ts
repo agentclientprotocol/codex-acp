@@ -1,4 +1,5 @@
 import {describe, expect, it, vi} from "vitest";
+import type {RequestPermissionRequest} from "@agentclientprotocol/sdk/unstable";
 import type {SessionState} from "../CodexAcpServer";
 import {CodexElicitationHandler} from "../CodexElicitationHandler";
 import type {AcpClientConnection} from "../ACPSessionConnection";
@@ -130,7 +131,7 @@ describe("PermissionLifecycleContext", () => {
         });
         prompt.handleNotification(mcpStarted("current-call", "turn-2"));
 
-        expect(prompt.popPendingMcpApproval("thread", "server")).toBe("current-call");
+        expect(prompt.popPendingMcpApproval("thread", "server")).toMatchObject({id: "current-call", server: "server", tool: "tool", arguments: {}});
     });
 
     it("keeps synthetic IDs session-scoped across prompt contexts", () => {
@@ -148,7 +149,7 @@ describe("PermissionLifecycleContext", () => {
         currentPrompt.handleNotification(mcpStarted("current-call", "turn-2"));
 
         expect(stalePrompt.popPendingMcpApproval("thread", "server")).toBeUndefined();
-        expect(currentPrompt.popPendingMcpApproval("thread", "server")).toBe("current-call");
+        expect(currentPrompt.popPendingMcpApproval("thread", "server")).toMatchObject({id: "current-call", server: "server", tool: "tool", arguments: {}});
     });
 
     it("clears only the completed thread's permission correlation", () => {
@@ -162,7 +163,7 @@ describe("PermissionLifecycleContext", () => {
 
         prompt.handleNotification(turnCompleted("child-b"));
 
-        expect(prompt.popPendingMcpApproval("child-a", "server")).toBe("call-a");
+        expect(prompt.popPendingMcpApproval("child-a", "server")).toMatchObject({id: "call-a", server: "server", tool: "tool", arguments: {}});
         expect(prompt.popPendingMcpApproval("child-b", "server")).toBeUndefined();
         expect(prompt.fileChange("child-a", "shared-file-change")?.changes[0]?.path).toBe("/child-a.txt");
         expect(prompt.fileChange("child-b", "shared-file-change")).toBeUndefined();
@@ -219,16 +220,17 @@ describe("PermissionLifecycleContext", () => {
         expect(prompt.nextStandaloneMcpToolCallId("server")).toBe("elicitation:session:server:1");
     });
 
-    it("does not allocate a synthetic ID for a correlated permission fallback", async () => {
+    it("identifies a correlated MCP tool in the permission request alone", async () => {
         const state = sessionState();
         const prompt = new PermissionLifecycleContext(state).beginPrompt();
-        const requests: Array<{toolCall: {toolCallId: string}}> = [];
+        const requests: RequestPermissionRequest[] = [];
+        const notify = vi.fn();
         const connection = {
             request: vi.fn().mockImplementation((_method, request) => {
                 requests.push(request);
                 return Promise.resolve({outcome: {outcome: "selected", optionId: "cancel"}});
             }),
-            notify: vi.fn(),
+            notify,
         } as unknown as AcpClientConnection;
         const handler = new CodexElicitationHandler(
             connection,
@@ -250,6 +252,12 @@ describe("PermissionLifecycleContext", () => {
 
         prompt.handleNotification(mcpStarted("correlated-call", "turn-1"));
         await handler.handleElicitation(approval);
+        expect(notify).not.toHaveBeenCalled();
+        expect(requests[0]?.toolCall).toMatchObject({
+            toolCallId: "correlated-call",
+            rawInput: {server: "server", tool: "tool", arguments: {}},
+        });
+        expect(requests[0]?.toolCall).not.toHaveProperty("name");
         await handler.handleElicitation(approval);
 
         expect(requests.map(request => request.toolCall.toolCallId)).toEqual([
