@@ -146,7 +146,7 @@ describe("ACP tool call contract", () => {
             .toEqual([{type: "content", content: {type: "text", text: "Pick a value"}}]);
     });
 
-    it("sends kind execute in the approval request of a started MCP tool call to every client", () => {
+    it("sends kind other in the approval request of a started MCP tool call to every client", () => {
         const facts = ElicitationReporter.permission({
             threadId: "s", turnId: "t", serverName: "srv", mode: "form", _meta: null,
             message: "Allow the tool?", requestedSchema: {type: "object", properties: {}},
@@ -154,7 +154,7 @@ describe("ACP tool call contract", () => {
 
         for (const capabilities of [AIR, ZED, ClientCapabilities.from(null)]) {
             expect(new AcpToolCallRenderer(capabilities).renderPermissionToolCall(facts))
-                .toEqual({toolCallId: "mcp-1", kind: "execute", status: "pending"});
+                .toEqual({toolCallId: "mcp-1", kind: "other", status: "pending"});
         }
     });
 

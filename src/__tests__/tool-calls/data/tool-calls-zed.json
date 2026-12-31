@@ -91,7 +91,7 @@
     {
       "sessionUpdate": "tool_call",
       "toolCallId": "mcp",
-      "kind": "execute",
+      "kind": "other",
       "title": "docs: search",
       "status": "in_progress",
       "rawInput": {
