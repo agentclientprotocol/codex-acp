@@ -39,6 +39,9 @@ export class SubagentAssociations {
         return association;
     }
 
+    /** A rewind removed the child from the client. Its thread stays restricted. */
+    forget(sessionId: string): void { this.associations.delete(sessionId); }
+
     isRestricted(sessionId: string): boolean {
         return this.associations.has(sessionId) || this.childThreads.has(sessionId);
     }

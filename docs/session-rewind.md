@@ -38,6 +38,12 @@ A successful response is `{}`. A replay or a fork sees the rewound history. Befo
 - The cursor of the rewind and every cursor that the session announced after it are gone. A request that names one fails with `-32602`.
 - The client drops the cursors anchored to removed entities when it applies `session_rewound`.
 
+## Subagents after a rewind
+
+- The client removes the [subagent sessions](subagent-sessions.md) announced after the cursor, with their descendants. The agent forgets them too, so a later resume or replay does not announce them.
+- Codex keeps a removed subagent. If the model gives it new work, the agent announces it again with the same session ID.
+- A subagent announced before the cursor stays, also when a removed turn gave it more work.
+
 ## Errors
 
 | Code | When |
