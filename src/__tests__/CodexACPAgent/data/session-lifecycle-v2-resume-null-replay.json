@@ -110,6 +110,15 @@
         "type": "command"
       },
       {
+        "name": "btw",
+        "description": "Ask a side question without changing the session history.",
+        "input": {
+          "hint": "question",
+          "type": "text"
+        },
+        "type": "command"
+      },
+      {
         "name": "review",
         "description": "Review uncommitted changes, or review with custom instructions.",
         "input": {

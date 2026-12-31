@@ -61,6 +61,7 @@ export {
 };
 
 export const LEGACY_SET_SESSION_MODEL_METHOD = "session/set_model";
+export const SIDE_QUESTION_METHOD = "_session/side_question";
 export const SESSION_STEERING_METHOD = "_session/steering";
 export const PROVIDERS_MODELS_METHOD = "_providers/models";
 
@@ -98,6 +99,7 @@ export type ExtMethodRequest =
     AuthenticationStatusRequest
     | AuthenticationLogoutRequest
     | LegacySetSessionModelExtRequest
+    | {method: typeof SIDE_QUESTION_METHOD; params: {sessionId: string; question: string}}
     | SessionSteeringExtRequest
     | SessionReadExtRequest
     | GoalControlExtRequest
@@ -110,6 +112,7 @@ export function isExtMethodRequest(request: { method: string, params: Record<str
         || request.method === LEGACY_SET_SESSION_MODEL_METHOD
         || request.method === GOAL_CONTROL_METHOD
         || request.method === LEGACY_GOAL_CONTROL_METHOD
+        || request.method === SIDE_QUESTION_METHOD
         || request.method === SESSION_STEERING_METHOD
         || request.method === SESSION_READ_METHOD
         || request.method === ASYNC_TASK_STOP_METHOD

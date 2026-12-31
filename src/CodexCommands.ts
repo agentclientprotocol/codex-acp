@@ -257,6 +257,11 @@ export class CodexCommands {
                 input: null
             },
             {
+                name: "btw",
+                description: "Ask a side question without changing the session history.",
+                input: { hint: "question" }
+            },
+            {
                 name: "review",
                 description: "Review uncommitted changes, or review with custom instructions.",
                 input: { hint: "optional review instructions" }
@@ -327,6 +332,7 @@ export class CodexCommands {
         if (command === null || command.name.startsWith("$")) return {kind: "prompt"};
         switch (command.name) {
             case "plan":
+            case "btw":
             case "status":
             case "rename":
             case "logout":
@@ -420,6 +426,16 @@ export class CodexCommands {
                     title: null,
                 }, options);
                 return { handled: true, turnCompleted };
+            }
+            case "btw": {
+                if (!command.rest) {
+                    await this.sendCommandUsageMessage(commandName, "question", sessionId);
+                    return { handled: true };
+                }
+                const answer = await this.runWithProcessCheck(() =>
+                    this.codexAcpClient.askSideQuestion(sessionState, command.rest, options.signal));
+                await sendReply(answer);
+                return { handled: true };
             }
             case "status": {
                 await this.refreshRateLimits(sessionState, options.signal);

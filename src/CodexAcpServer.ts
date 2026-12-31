@@ -149,6 +149,7 @@ import {
     type LegacySessionModelState,
     type LegacySetSessionModelRequest,
     type LegacySetSessionModelResponse,
+    SIDE_QUESTION_METHOD,
     SESSION_STEERING_METHOD,
     type SessionSteeringResponse,
     type SessionSteerRequest,
@@ -1176,6 +1177,7 @@ export class CodexAcpServer {
             steering: {
                 supported: true,
             },
+            sideQuestion: {supported: true},
             [SESSION_READ_META_KEY]: sessionReadCapability(),
             ...(this.capabilities.airClient ? {
                 [JETBRAINS_META_KEY]: {
@@ -1219,7 +1221,7 @@ export class CodexAcpServer {
         return {trusted: await this.runWithProcessCheck(() => trustCodexHooks(this.codexAcpClient.appServerClient, cwd, hooks))};
     }
 
-    async extMethod(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    async extMethod(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
         const methodRequest = { method: method, params: params };
         if (!isExtMethodRequest(methodRequest)) {
             return {};
@@ -1233,6 +1235,17 @@ export class CodexAcpServer {
             }
             case LEGACY_SET_SESSION_MODEL_METHOD:
                 return await this.unstable_setSessionModel(this.parseLegacySetSessionModelParams(methodRequest.params));
+            case SIDE_QUESTION_METHOD: {
+                const {sessionId, question} = methodRequest.params;
+                if (this.providerUpdate !== null) await this.waitForProviderUpdate();
+                this.assertSessionNotReloading(sessionId);
+                const source = this.getSessionState(sessionId);
+                if (this.isRestrictedChild(sessionId) || this.sessionIsClosing(sessionId)) {
+                    throw RequestError.invalidRequest(undefined, "Side questions require an open root session.");
+                }
+                const answer = await this.runWithProcessCheck(() => this.codexAcpClient.askSideQuestion(source, question, signal));
+                return {answer};
+            }
             case SESSION_STEERING_METHOD:
                 return await this.executeOrQueueSteeringRequest(this.parseSessionSteerParams(methodRequest.params));
             case SESSION_READ_METHOD:
