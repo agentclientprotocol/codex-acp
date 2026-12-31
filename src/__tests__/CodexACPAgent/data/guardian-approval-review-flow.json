@@ -35,7 +35,9 @@
               "-l"
             ],
             "cwd": "/test/project"
-          }
+          },
+          "targetItemId": "command-1",
+          "reviewStatus": "inProgress"
         }
       }
     }
@@ -65,7 +67,21 @@
               "text": "Status: Approved\nRisk: low\nAuthorization: medium\nRationale: The command only lists files."
             }
           }
-        ]
+        ],
+        "rawInput": {
+          "action": {
+            "type": "execve",
+            "source": "unifiedExec",
+            "program": "/bin/ls",
+            "argv": [
+              "/bin/ls",
+              "-l"
+            ],
+            "cwd": "/test/project"
+          },
+          "targetItemId": "command-1",
+          "reviewStatus": "approved"
+        }
       }
     }
   ]

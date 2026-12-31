@@ -303,7 +303,9 @@
           "source": "shell",
           "command": "ls",
           "cwd": "/w"
-        }
+        },
+        "targetItemId": null,
+        "reviewStatus": "approved"
       }
     }
   ],

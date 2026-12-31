@@ -16,7 +16,7 @@ type GuardianApprovalReviewNotification =
 
 /**
  * Reports a Codex guardian approval review.
- * The reviewed action is the input. A client without the AIR `rawInputRendering` capability also reads it as text.
+ * The reviewed action, its target item and the review status are the input. A client without the AIR `rawInputRendering` capability also reads it as text.
  * The review verdict is the result.
  */
 export class GuardianReporter {
@@ -44,7 +44,8 @@ function reviewFacts(event: GuardianApprovalReviewNotification, report: ToolFact
         report,
         ...(report === "start" ? {kind: "think" as const, title: "Guardian Review"} : {}),
         status: toAcpGuardianApprovalReviewStatus(event.review.status),
-        input: {action: event.action},
+        // AIR reads the reviewed item and the review status here: the ACP status cannot tell denied from aborted.
+        input: {action: event.action, targetItemId: event.targetItemId, reviewStatus: event.review.status},
         ...(action ? {readableInput: `Action: ${action}`} : {}),
         result: [reviewVerdict(event.review, null)],
         standard: {
