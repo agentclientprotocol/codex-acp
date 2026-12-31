@@ -17,6 +17,7 @@
  */
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {type AcpClientConnection, AcpV2Connection} from "./ACPSessionConnection";
+import {FORM_ANSWERED_BY_PEER, SHARED_FORM_CANCELLATION_SIGNAL} from "./AcpResponseDelivery";
 import type {ThreadItem, ToolRequestUserInputQuestion} from "./app-server/v2";
 import {buildUserInputSchema, userInputAnswers, userInputAnswerText} from "./CodexElicitationHandler";
 import type {SessionSteeringResponse, SessionSteerRequest} from "./AcpExtensions";
@@ -29,6 +30,9 @@ const REPLY_START = "<send_user_message_question_reply>";
 const REPLY_END = "</send_user_message_question_reply>";
 // Codex bounds the model-authored parts of a reply, and falls back to plain text for a longer question id.
 const MAX_REPLY_FIELD_LENGTH = 512;
+const MAX_RECENT_SHARED_FORMS = 256;
+const DECLINED_FORM_TEXT = "The user declined to answer this question.";
+const CANCELED_FORM_TEXT = "The user cancelled the question form without answering.";
 
 export type AsyncQuestionReply = {questionItemId: string, question: string, answer: string};
 
@@ -120,7 +124,9 @@ function isReply(value: unknown): value is AsyncQuestionReply {
 
 /** Sends input through the session's shared steering and turn-start queue. */
 export interface AsyncQuestionSteering {
-    executeOrQueueSteeringRequest(params: SessionSteerRequest): Promise<SessionSteeringResponse>;
+    executeOrQueueSteeringRequest(
+        params: SessionSteerRequest, insertion?: undefined, signal?: AbortSignal,
+    ): Promise<SessionSteeringResponse>;
 }
 
 /** Reaches the ACP client and Codex on behalf of the async questions of one session. */
@@ -147,12 +153,12 @@ export class AsyncQuestionClient {
     }
 
     /** Sends a reply through the shared queue. Only an accepted answer can start a turn. */
-    async sendReply(text: string, startTurnWhenIdle: boolean): Promise<void> {
+    async sendReply(text: string, startTurnWhenIdle: boolean, signal?: AbortSignal): Promise<void> {
         const response = await this.steering.executeOrQueueSteeringRequest({
             sessionId: this.sessionId,
             prompt: [{type: "text", text}],
             ...(startTurnWhenIdle ? {} : {_meta: {steering: {idleBehavior: "promptRequired"}}}),
-        });
+        }, undefined, signal);
         if (response.outcome === "failed") throw new Error("Codex did not accept the answer");
     }
 
@@ -170,29 +176,76 @@ export class AsyncQuestionClient {
     }
 }
 
+type PendingForm = {
+    controller: AbortController;
+    questionIds: string[];
+    answeredByPeer: boolean;
+};
+
 /** Keeps the session's async questions answerable between turns. */
 export class AsyncQuestionElicitations {
-    private readonly requests = new Map<string, AbortController>();
+    private readonly requests = new Map<string, PendingForm>();
+    private readonly recentSharedForms = new Set<string>();
 
     constructor(
         private readonly sessionId: string,
         private readonly clientCapabilities: acp.ClientCapabilities | null,
         private readonly client: AsyncQuestionClient,
+        private readonly shared = false,
     ) {}
 
     /** Cancels every open question, when the session closes or its app-server is gone. */
     dispose(): void {
-        for (const request of this.requests.values()) request.abort();
+        for (const request of this.requests.values()) request.controller.abort();
         this.requests.clear();
+        this.recentSharedForms.clear();
+    }
+
+    /** Closes matching forms and reports whether the recorded reply answered a pending question. */
+    closePeerAnsweredForms(item: ThreadItem & {type: "userMessage"}): boolean {
+        if (this.requests.size === 0 || item.content.length !== 1) return false;
+        const input = item.content[0];
+        if (input?.type !== "text") return false;
+        const replies = parseAsyncQuestionReply(input.text);
+        if (replies === null) return false;
+        const recorded = replies.filter(reply => reply.answer.trim());
+        const resolvedQuestionIds = new Set(recorded.map(reply => reply.questionItemId));
+        // Keep ordinary dismissal for the decline and cancellation text in the legacy envelope.
+        const answeredQuestionIds = new Set(recorded.filter(({answer}) => {
+            const text = answer.trim();
+            return text !== DECLINED_FORM_TEXT && text !== CANCELED_FORM_TEXT;
+        }).map(reply => reply.questionItemId));
+        let closed = false;
+        for (const [messageId, form] of this.requests) {
+            if (!form.questionIds.some(id => resolvedQuestionIds.has(id))) continue;
+            form.answeredByPeer = true;
+            this.requests.delete(messageId);
+            const answered = form.questionIds.some(id => answeredQuestionIds.has(id));
+            form.controller.abort(answered ? FORM_ANSWERED_BY_PEER : undefined);
+            closed = true;
+        }
+        return closed;
     }
 
     /** Opens the questions of a completed async message without waiting for an answer. */
     ask(message: AsyncQuestionMessage): void {
-        if (this.requests.has(message.id)) return;
-        const pending = new AbortController();
-        this.requests.set(message.id, pending);
+        if (this.requests.has(message.id) || this.recentSharedForms.has(message.id)) return;
+        if (this.shared) {
+            // Shared notifications can repeat after another client answered the form.
+            this.recentSharedForms.add(message.id);
+            if (this.recentSharedForms.size > MAX_RECENT_SHARED_FORMS) {
+                const oldest = this.recentSharedForms.values().next();
+                if (!oldest.done) this.recentSharedForms.delete(oldest.value);
+            }
+        }
         const questions = formQuestions(message);
-        const request: acp.CreateElicitationRequest = {
+        const pending: PendingForm = {
+            controller: new AbortController(),
+            questionIds: questions.map((_, index) => asyncQuestionItemId(message.id, index)),
+            answeredByPeer: false,
+        };
+        this.requests.set(message.id, pending);
+        const request: acp.CreateElicitationRequest & {[SHARED_FORM_CANCELLATION_SIGNAL]?: AbortSignal} = {
             sessionId: this.sessionId,
             mode: "form",
             message: questionTitle(questions),
@@ -201,9 +254,10 @@ export class AsyncQuestionElicitations {
                 description: "Codex keeps working while you answer. Your answer continues the conversation.",
             },
             _meta: {codex: {delivery: "async"}},
+            ...(this.shared ? {[SHARED_FORM_CANCELLATION_SIGNAL]: pending.controller.signal} : {}),
         };
-        void this.client.createElicitation(request, pending.signal).then(
-            response => this.answer(message, questions, response)
+        void this.client.createElicitation(request, pending.controller.signal).then(
+            response => this.answer(message, questions, response, pending)
                 .catch(error => logger.error("Failed to deliver an async question answer", error)),
             error => logger.log("Async question closed without an answer", {sessionId: this.sessionId, error}),
         ).finally(() => {
@@ -215,24 +269,29 @@ export class AsyncQuestionElicitations {
         message: AsyncQuestionMessage,
         questions: readonly ToolRequestUserInputQuestion[],
         response: acp.CreateElicitationResponse,
+        pending: PendingForm,
     ): Promise<void> {
+        if (pending.answeredByPeer) return;
         const answers = userInputAnswers(response, questions, this.clientCapabilities);
         const replies = questions.flatMap((question, index): AsyncQuestionReply[] => {
             const answer = asyncQuestionAnswerText(response.action, answers[question.id]?.answers ?? []);
             return answer.length === 0 ? [] : [{
-                questionItemId: asyncQuestionItemId(message.id, index),
+                questionItemId: pending.questionIds[index]!,
                 question: question.question,
                 answer,
             }];
         });
         if (replies.length === 0) return;
-        if (!this.requests.has(message.id)) {
+        if (this.requests.get(message.id) !== pending) {
             if (response.action === "accept") await this.client.reportDroppedAnswer();
             return;
         }
         try {
-            await this.client.sendReply(formatAsyncQuestionReply(replies), response.action === "accept");
+            await this.client.sendReply(
+                formatAsyncQuestionReply(replies), response.action === "accept", this.shared ? pending.controller.signal : undefined,
+            );
         } catch (error) {
+            if (pending.answeredByPeer) return;
             logger.log("Async question answer was not delivered", {sessionId: this.sessionId, error});
             await this.client.reportDroppedAnswer();
         }
@@ -245,9 +304,9 @@ function asyncQuestionAnswerText(action: acp.CreateElicitationResponse["action"]
         case "accept":
             return userInputAnswerText(answers);
         case "decline":
-            return "The user declined to answer this question.";
+            return DECLINED_FORM_TEXT;
         case "cancel":
-            return "The user cancelled the question form without answering.";
+            return CANCELED_FORM_TEXT;
         default:
             return "";
     }

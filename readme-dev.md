@@ -11,6 +11,8 @@ Set `CODEX_PATH` to run a different Codex binary, `minimumCodexVersion` in `pack
   `mcp_servers`, or `sandbox_workspace_write`, the dotted key wins.
   The adapter passes `projects` and `hooks` to the app-server at startup so Codex can apply project trust decisions
   and AIR can review hooks. Codex reports invalid trust levels and malformed hooks through `initialize`.
+- `CODEX_ACP_SHARED_SOCKET` - opt in to an [existing local Codex App Server](docs/shared-app-server.md) through its private Unix socket.
+- `CODEX_ACP_SHARED_SESSIONS` - private, user-owned session registry directory required by shared mode.
 - `MODEL_PROVIDER` - model provider to pass to Codex for new sessions.
 - `DEFAULT_AUTH_REQUEST` - ACP auth request JSON used when Codex requires authentication.
 - `CODEX_ACP_EXTERNAL_SANDBOX` - set to exactly `true` to offer [Host sandbox](docs/permissions.md#host-sandbox) when the host already isolates the adapter and its children. The default mode stays the same.
@@ -19,6 +21,7 @@ Set `CODEX_PATH` to run a different Codex binary, `minimumCodexVersion` in `pack
 - `APP_SERVER_LOGS` - directory for adapter logs.
 - `CODEX_ACP_APP_SERVER_CRASH_LIMIT` - how many crashes of the Codex app-server in the crash window stop its automatic restart (default `5`).
 - `CODEX_ACP_APP_SERVER_CRASH_WINDOW_MS` - the crash window in milliseconds (default `300000`, 5 minutes).
+- `CODEX_ACP_SHARED_STEER_CANCEL_TOOL_APPROVALS` - set to `1` to let explicit legacy ACP steers skip a single ordinary MCP tool approval in [shared mode](docs/shared-app-server.md#session-ownership). Disabled by default.
 - `CODEX_ACP_PROMPT_SUGGESTIONS` - set to `false` to turn off the predicted follow-up prompt for AIR. It costs one extra model call per turn on the session's model, mostly from cached context.
 
 ### Quick start

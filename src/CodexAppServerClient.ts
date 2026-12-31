@@ -1,11 +1,15 @@
-import {type MessageConnection, RequestType} from "vscode-jsonrpc/node";
+import {ErrorCodes, type MessageConnection, RequestType, ResponseError} from "vscode-jsonrpc/node";
 import {AppServerConnectionLostError, ConnectionLoss} from "./app-server-recovery/ConnectionLoss";
 import {explainCodexError} from "./CodexErrorExplanations";
 import {isThreadNotMaterializedError} from "./CodexThreadErrors";
+import {logger} from "./Logger";
 import {throwIfRequestCancelled, withRequestCancellation} from "./RequestCancellation";
+import {SHARED_STEER_PAST_TOOL_APPROVAL_METHOD, type SharedSteerResponse} from "./SharedAppServerBridge";
 import {settledWithin} from "./StdUtils";
 import {McpOauthCompletions} from "./mcp/McpOauthCompletions";
 import {McpStartupTracker} from "./mcp/McpStartupTracker";
+import type {SharedSessionAccess} from "./SharedSessionScope";
+import {PendingNotificationBuffer} from "./subagents/PendingNotificationBuffer";
 import type {
     ClientRequest,
     InitializeParams,
@@ -85,6 +89,7 @@ import type {
     ThreadItemEntry,
     ThreadItemsListParams,
     ThreadItemsListResponse,
+    Thread,
     Turn,
     ThreadResumeParams,
     ThreadResumeResponse,
@@ -104,7 +109,6 @@ import type {
     TurnStartParams,
     TurnStartResponse,
     TurnSteerParams,
-    TurnSteerResponse,
     CommandExecutionRequestApprovalParams,
     CommandExecutionRequestApprovalResponse,
     FileChangeRequestApprovalParams,
@@ -165,6 +169,15 @@ const ToolRequestUserInputRequest = new RequestType<
     void
 >('item/tool/requestUserInput');
 
+const SHARED_DAEMON_MUTATIONS = new Set<CodexRequest["method"]>([
+    "account/login/start",
+    "account/login/cancel",
+    "account/logout",
+    "config/batchWrite",
+    "config/mcpServer/reload",
+    "mcpServer/oauth/login",
+]);
+
 const GOAL_RUNTIME_EFFECTS_GRACE_MS = 1_000;
 const THREAD_UNLOAD_TIMEOUT_MS = 10_000;
 
@@ -205,6 +218,7 @@ type ItemHistoryReadOptions = HistoryReadOptions & {
  */
 export class CodexAppServerClient {
     readonly connection: MessageConnection;
+    readonly sharedSocket: boolean;
     private approvalHandlers = new Map<string, ApprovalHandler>();
     private elicitationHandlers = new Map<string, ElicitationHandler>();
     readonly mcpStartup = new McpStartupTracker();
@@ -225,61 +239,26 @@ export class CodexAppServerClient {
     readonly connectionLoss: ConnectionLoss;
     /** The `$CODEX_HOME` of the app-server, for the error explanations. */
     private codexHome: string | null = null;
+    private readonly sharedChildAdmissions = new Map<string, PendingNotificationBuffer>();
 
-    constructor(connection: MessageConnection) {
+    constructor(connection: MessageConnection, readonly sharedSessions?: SharedSessionAccess) {
         this.connection = connection;
+        this.sharedSocket = sharedSessions !== undefined;
         this.connectionLoss = new ConnectionLoss(connection);
         // The process exit disposes the connection and does not close it, so both events end the MCP waits.
         this.connection.onClose?.(() => this.disposeMcpWaits());
         this.connection.onDispose?.(() => this.disposeMcpWaits());
         this.connection.onUnhandledNotification((data) => {
-            const serverNotification = this.dropLeakedReviewError(data as ServerNotification);
-            if (isMcpServerStatusUpdatedNotification(serverNotification)) {
-                this.mcpStartup.record(serverNotification.params);
-            }
-            if (serverNotification.method === "mcpServer/oauthLogin/completed") {
-                this.mcpOauthCompletions.complete(serverNotification.params);
-            }
-            if (isTurnCompletedNotification(serverNotification)) {
-                if (serverNotification.params.turn.status !== "inProgress"
-                    && this.runningTurnIds.get(serverNotification.params.threadId) === serverNotification.params.turn.id) {
-                    this.runningTurnIds.delete(serverNotification.params.threadId);
+            const notification = data as ServerNotification;
+            if (this.sharedSessions) {
+                const threadId = extractThreadId(notification);
+                const pending = threadId === null ? undefined : this.sharedChildAdmissions.get(threadId);
+                if (pending) {
+                    pending.push(notification);
+                    return;
                 }
-                this.recordTurnCompleted(serverNotification.params);
             }
-            if (serverNotification.method === "turn/started") {
-                this.runningTurnIds.set(serverNotification.params.threadId, serverNotification.params.turn.id);
-            }
-            if (isCompactionCompletedNotification(serverNotification)) {
-                this.recordCompactionCompleted(serverNotification);
-            }
-            if (isThreadStatusChangedNotification(serverNotification)) {
-                this.recordThreadStatusChanged(serverNotification.params);
-            }
-            if (isThreadGoalUpdatedNotification(serverNotification)) {
-                this.recordThreadGoalUpdated(serverNotification.params);
-            }
-            if (isThreadGoalClearedNotification(serverNotification)) {
-                this.recordThreadGoalCleared(serverNotification.params);
-            }
-            if (serverNotification.method === "thread/settings/updated") {
-                this.threadSettings.set(serverNotification.params.threadId, serverNotification.params.threadSettings);
-            }
-            if (serverNotification.method === "thread/closed") {
-                this.unloadOnUnsubscribe.delete(serverNotification.params.threadId);
-            }
-            const routing = extractTurnRouting(serverNotification);
-            if (this.handleStaleTurnNotification(serverNotification, routing)) {
-                return;
-            }
-            this.recordTurnRouting(routing, serverNotification);
-            if (this.handleStaleTurnNotification(serverNotification, routing)) {
-                return;
-            }
-            this.notify(serverNotification);
-            for (const callback of this.codexEventHandlers) {
-                callback({ eventType: "notification", ...serverNotification });
-            }
+            this.receiveNotification(notification);
         });
 
         this.connection.onRequest(CommandExecutionApprovalRequest, async (params) => {
@@ -347,6 +326,7 @@ export class CodexAppServerClient {
     }
 
     clearThreadHandlers(threadId: string): void {
+        this.sharedChildAdmissions.delete(threadId);
         this.notificationHandlers.delete(threadId);
         this.approvalHandlers.delete(threadId);
         this.elicitationHandlers.delete(threadId);
@@ -363,14 +343,18 @@ export class CodexAppServerClient {
         return await this.sendRequest({ method: "turn/start", params: params });
     }
 
-    async runTurn(params: ExperimentalTurnStartParams, onTurnStarted?: (turnId: string) => void): Promise<TurnCompletedNotification> {
+    async runTurn(
+        params: ExperimentalTurnStartParams, onTurnStarted?: (turnId: string) => void, closeWaitSignal?: AbortSignal,
+    ): Promise<TurnCompletedNotification> {
         const capturedCompletions: Array<TurnCompletedNotification> = [];
         const releaseCapture = this.captureTurnCompletions(params.threadId, (event) => {
             capturedCompletions.push(event);
         });
 
         try {
-            const turnStarted = await this.turnStart(params);
+            // A shared IDE can detach while a turn is starting or running. Stop waiting locally
+            // without cancelling the request on the wire or interrupting the shared turn.
+            const turnStarted = await withRequestCancellation(this.turnStart(params), closeWaitSignal);
             onTurnStarted?.(turnStarted.turn.id);
             const earlyCompletion = capturedCompletions.find(event => event.turn.id === turnStarted.turn.id);
             releaseCapture();
@@ -379,7 +363,7 @@ export class CodexAppServerClient {
             }
             // Wait for turn completion
             // If turnInterrupt() was called, Codex will send turn/completed event with status "interrupted"
-            return await this.awaitTurnCompleted(params.threadId, turnStarted.turn.id);
+            return await this.awaitTurnCompleted(params.threadId, turnStarted.turn.id, closeWaitSignal);
         } finally {
             releaseCapture();
         }
@@ -692,8 +676,11 @@ export class CodexAppServerClient {
         return await this.sendRequest({ method: "turn/interrupt", params: params });
     }
 
-    async turnSteer(params: TurnSteerParams): Promise<TurnSteerResponse> {
-        return await this.sendRequest({ method: "turn/steer", params: params });
+    async turnSteer({
+        cancelBlockedToolApproval, ...params
+    }: TurnSteerParams & {cancelBlockedToolApproval?: true}): Promise<SharedSteerResponse> {
+        return await this.sendRequest({method: "turn/steer", params},
+            this.sharedSocket && cancelBlockedToolApproval ? SHARED_STEER_PAST_TOOL_APPROVAL_METHOD : undefined);
     }
 
     async reviewStart(params: ReviewStartParams): Promise<ReviewStartResponse> {
@@ -727,20 +714,100 @@ export class CodexAppServerClient {
     }
 
     async threadSettingsUpdate(params: ExperimentalThreadSettingsUpdateParams): Promise<void> {
+        if (this.sharedSessions) {
+            await this.sharedSessions.require(params.threadId);
+            if (Object.keys(params).some(key => key !== "threadId" && key !== "collaborationMode")) {
+                throw new ResponseError(ErrorCodes.InvalidRequest, "Change shared execution settings on the Codex host.");
+            }
+        }
         await this.connection.sendRequest("thread/settings/update", params);
     }
 
     async threadList(params: ThreadListParams): Promise<ThreadListResponse> {
+        if (this.sharedSessions) {
+            // Scope the daemon query before any metadata can reach Air or client event callbacks.
+            return this.sharedSessions.list(params, filtered => this.connection.sendRequest("thread/list", filtered));
+        }
         return await this.sendRequest({ method: "thread/list", params: params });
     }
 
     async threadLoadedList(params: ThreadLoadedListParams): Promise<ThreadLoadedListResponse> {
+        if (this.sharedSessions) {
+            throw new ResponseError(ErrorCodes.InvalidRequest, "List shared sessions through the session index.");
+        }
         return await this.sendRequest({ method: "thread/loaded/list", params: params });
     }
 
     async threadRead(params: ThreadReadParams, options?: HistoryReadOptions): Promise<ThreadReadResponse> {
         const read = () => this.sendRequest<ThreadReadResponse>({method: "thread/read", params});
         return options ? await withHistoryTimeout(read, "thread/read", params.threadId, options) : await read();
+    }
+
+    async admitSharedReplayChild(parentThreadId: string, threadId: string): Promise<void> {
+        const scope = this.sharedSessions;
+        if (!scope) return;
+        const thread = await this.readSharedChild(scope, parentThreadId, threadId);
+        scope.observeChild(thread);
+        await scope.require(threadId);
+    }
+
+    observeSharedLiveChild(parentThreadId: string, threadId: string): void {
+        const scope = this.sharedSessions;
+        if (!scope || !scope.knows(parentThreadId) || scope.knows(threadId) || this.sharedChildAdmissions.has(threadId)) return;
+        // A native child can send turn/completed without a preceding thread/started notification.
+        // Hold its updates until the daemon confirms the parent relationship.
+        const pending = new PendingNotificationBuffer(threadId);
+        this.sharedChildAdmissions.set(threadId, pending);
+        void this.admitSharedLiveChild(scope, parentThreadId, threadId, pending)
+            .catch(error => logger.error("Failed to verify a live shared subagent", error))
+            .finally(() => {
+                if (this.sharedChildAdmissions.get(threadId) === pending) this.sharedChildAdmissions.delete(threadId);
+            });
+    }
+
+    private async readSharedChild(
+        scope: SharedSessionAccess, parentThreadId: string, threadId: string, deadline?: number,
+    ): Promise<Thread> {
+        await scope.require(parentThreadId);
+        // Verify the daemon's parent link before opening history or releasing child events.
+        const read = () => this.connection.sendRequest<ThreadReadResponse>("thread/read", {threadId, includeTurns: false});
+        const {thread} = deadline === undefined ? await read() : await withHistoryTimeout(read, "thread/read", threadId, {deadline});
+        if (thread.id !== threadId || thread.parentThreadId !== parentThreadId) {
+            throw new ResponseError(ErrorCodes.InvalidRequest, "The shared daemon did not confirm the child thread.");
+        }
+        return thread;
+    }
+
+    private async admitSharedLiveChild(
+        scope: SharedSessionAccess, parentThreadId: string, threadId: string, pending: PendingNotificationBuffer,
+    ): Promise<void> {
+        const deadline = Date.now() + 5_000;
+        const thread = await this.readSharedChild(scope, parentThreadId, threadId, deadline);
+        if (this.sharedChildAdmissions.get(threadId) !== pending) return;
+        scope.observeChild(thread);
+        await scope.require(threadId);
+        let recordedTurn: Turn | undefined;
+        if (thread.status.type === "idle" || thread.status.type === "notLoaded" || thread.status.type === "systemError") {
+            // A fast child can finish before the parent announces it. Read only the saved terminal state.
+            try {
+                const {data} = await withHistoryTimeout(() => this.threadTurnsList({
+                    threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded",
+                }), "thread/turns/list", threadId, {deadline});
+                recordedTurn = data[0];
+            } catch (error) {
+                logger.error("Failed to read the outcome of a live shared subagent", error);
+            }
+        }
+        if (this.sharedChildAdmissions.get(threadId) !== pending) return;
+        this.sharedChildAdmissions.delete(threadId);
+        const notifications = pending.take();
+        const latestTurnEvent = notifications.filter(event => event.method === "turn/started" || event.method === "turn/completed").at(-1);
+        const status = recordedTurn?.status;
+        if (recordedTurn && (status === "completed" || status === "failed" || status === "interrupted") && (!latestTurnEvent
+            || latestTurnEvent.method === "turn/started" && latestTurnEvent.params.turn.id === recordedTurn.id)) {
+            notifications.push({method: "turn/completed", params: {threadId, turn: recordedTurn}});
+        }
+        for (const notification of notifications) this.receiveNotification(notification);
     }
 
     /** Drops the turn `beforeTurnId` and every later one. Reloads the thread, which interrupts its running turn. */
@@ -1003,7 +1070,7 @@ export class CodexAppServerClient {
     }
 
     //TODO create type-safe helper
-    async awaitTurnCompleted(threadId: string, turnId: string): Promise<TurnCompletedNotification> {
+    async awaitTurnCompleted(threadId: string, turnId: string, closeWaitSignal?: AbortSignal): Promise<TurnCompletedNotification> {
         let resolver: ((event: TurnCompletedNotification) => void) | undefined;
         const completed = new Promise<TurnCompletedNotification>((resolve) => {
             resolver = resolve;
@@ -1017,7 +1084,7 @@ export class CodexAppServerClient {
             if (threadResolvers.size === 0) {
                 this.pendingTurnCompletionResolvers.delete(threadId);
             }
-        });
+        }, closeWaitSignal);
     }
 
     /** Waits for an observed turn without replacing its owner's completion listener. */
@@ -1411,7 +1478,25 @@ export class CodexAppServerClient {
         return [...this.threadLoads.keys()];
     }
 
-    private async sendRequest<R>(request: CodexRequest): Promise<R> {
+    private async sendRequest<R>(
+        request: CodexRequest,
+        bridgeMethod?: typeof SHARED_STEER_PAST_TOOL_APPROVAL_METHOD,
+    ): Promise<R> {
+        if (this.sharedSocket && (SHARED_DAEMON_MUTATIONS.has(request.method)
+            || (request.method === "account/read" && request.params.refreshToken === true))) {
+            // The attached daemon owns its login, credentials and configuration across clients.
+            throw new ResponseError(ErrorCodes.InvalidRequest,
+                `${request.method} cannot change the shared Codex host. Manage it on the host instead.`);
+        }
+        if (this.sharedSessions) {
+            const params = request.params as {threadId?: string, path?: unknown, history?: unknown} | undefined;
+            if ((request.method === "thread/resume" || request.method === "thread/fork") &&
+                (params?.path || params?.history != null)) {
+                // Path or in-memory history can take precedence over the authorized thread ID.
+                throw new ResponseError(ErrorCodes.InvalidRequest, "Open shared sessions by thread ID only.");
+            }
+            if (typeof params?.threadId === "string") await this.sharedSessions.require(params.threadId);
+        }
         for (const callback of this.codexEventHandlers) {
             callback({ eventType: "request", ...request});
         }
@@ -1420,7 +1505,7 @@ export class CodexAppServerClient {
         try {
             if (loadedThreadId === null) {
                 if (request.params) {
-                    result = await this.connection.sendRequest<R>(request.method, request.params)
+                    result = await this.connection.sendRequest<R>(bridgeMethod ?? request.method, request.params)
                 }
                 else {
                     result = await this.connection.sendRequest<R>(request.method);
@@ -1431,7 +1516,11 @@ export class CodexAppServerClient {
         } catch (err) {
             throw err instanceof Error ? explainCodexError(err, {codexHome: this.codexHome}) : err;
         }
-        if ((request.method === "thread/start" || request.method === "thread/resume" || request.method === "thread/fork")
+        if (this.sharedSessions && (request.method === "thread/start" || request.method === "thread/fork")) {
+            await this.sharedSessions.register(result.thread);
+        }
+        // A shared unsubscribe detaches this client even when a peer keeps the thread loaded.
+        if (!this.sharedSocket && (request.method === "thread/start" || request.method === "thread/resume" || request.method === "thread/fork")
             && request.params.config?.["thread_unload_delay_secs"] === 0) {
             this.unloadOnUnsubscribe.add(result.thread.id);
         }
@@ -1439,6 +1528,69 @@ export class CodexAppServerClient {
             callback({ eventType: "response", ...result});
         }
         return result;
+    }
+
+    private receiveNotification(notification: ServerNotification): void {
+        if (this.sharedSessions && !this.acceptSharedNotification(this.sharedSessions, notification)) return;
+        const serverNotification = this.dropLeakedReviewError(notification);
+        if (isMcpServerStatusUpdatedNotification(serverNotification)) {
+            this.mcpStartup.record(serverNotification.params);
+        }
+        if (serverNotification.method === "mcpServer/oauthLogin/completed") {
+            this.mcpOauthCompletions.complete(serverNotification.params);
+        }
+        if (isTurnCompletedNotification(serverNotification)) {
+            if (serverNotification.params.turn.status !== "inProgress"
+                && this.runningTurnIds.get(serverNotification.params.threadId) === serverNotification.params.turn.id) {
+                this.runningTurnIds.delete(serverNotification.params.threadId);
+            }
+            this.recordTurnCompleted(serverNotification.params);
+        }
+        if (serverNotification.method === "turn/started") {
+            this.runningTurnIds.set(serverNotification.params.threadId, serverNotification.params.turn.id);
+        }
+        if (isCompactionCompletedNotification(serverNotification)) {
+            this.recordCompactionCompleted(serverNotification);
+        }
+        if (isThreadStatusChangedNotification(serverNotification)) {
+            this.recordThreadStatusChanged(serverNotification.params);
+        }
+        if (isThreadGoalUpdatedNotification(serverNotification)) {
+            this.recordThreadGoalUpdated(serverNotification.params);
+        }
+        if (isThreadGoalClearedNotification(serverNotification)) {
+            this.recordThreadGoalCleared(serverNotification.params);
+        }
+        if (serverNotification.method === "thread/settings/updated") {
+            this.threadSettings.set(serverNotification.params.threadId, serverNotification.params.threadSettings);
+        }
+        if (serverNotification.method === "thread/closed") {
+            this.unloadOnUnsubscribe.delete(serverNotification.params.threadId);
+        }
+        const routing = extractTurnRouting(serverNotification);
+        if (this.handleStaleTurnNotification(serverNotification, routing)) {
+            return;
+        }
+        this.recordTurnRouting(routing, serverNotification);
+        if (this.handleStaleTurnNotification(serverNotification, routing)) {
+            return;
+        }
+        this.notify(serverNotification);
+        for (const callback of this.codexEventHandlers) {
+            callback({ eventType: "notification", ...serverNotification });
+        }
+    }
+
+    private acceptSharedNotification(scope: SharedSessionAccess, notification: ServerNotification): boolean {
+        if (notification.method === "thread/started") {
+            const {thread} = notification.params;
+            scope.observeChild(thread);
+            return scope.knows(thread.id);
+        }
+        const threadId = extractThreadId(notification);
+        if (threadId !== null) return scope.knows(threadId);
+        // Account and model notifications still have no thread. Search partials can contain unrelated threads.
+        return notification.method !== "thread/search/partial";
     }
 
     private async sendThreadLoad<R>(threadId: string, request: CodexRequest): Promise<R> {

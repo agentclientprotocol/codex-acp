@@ -2,6 +2,8 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import {RequestError} from '@agentclientprotocol/sdk/unstable';
 import type * as acpV2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type {ThreadItem} from '../../app-server/v2';
+import {ELICITATION_RESOLUTION_META} from '../../AcpResponseDelivery';
+import {asyncQuestionItemId, formatAsyncQuestionReply} from '../../CodexAsyncQuestions';
 import {
     agentMessageDelta,
     codexResponse,
@@ -46,6 +48,7 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         closeClient?.();
         closeClient = null;
         vi.clearAllMocks();
+        vi.unstubAllEnvs();
     });
 
     async function connect(onElicitation: Answer, {openSession = true, steer = async () => ({turnId})} = {}) {
@@ -148,6 +151,137 @@ describe.each([1, 2] as const)('async Codex questions over ACP v%i', (protocolVe
         expect(steers[1]).toMatchObject({input: [{text: expect.stringContaining("question-after-resume")}]});
         client.emit(turnCompleted());
         await client.waitForNotifications();
+    });
+
+    it.each([
+        {origin: "peer", sharedTurn: "external-turn"},
+        {origin: "IDE", sharedTurn: turnId},
+    ] as const)('closes only the answered form when a peer replies in a shared turn started by the $origin', async ({origin, sharedTurn}) => {
+        vi.stubEnv("CODEX_ACP_SHARED_SOCKET", "/tmp/shared-codex-test.sock");
+        const pending: Array<{
+            signal: AbortSignal,
+            answer: (response: acpV2.CreateElicitationResponse) => void,
+        }> = [];
+        const {client, steers} = await connect((_, signal) => new Promise(answer => {
+            pending.push({signal, answer});
+        }), {steer: async () => ({turnId: sharedTurn})});
+        const independentQuestion = {...questionItem, id: "independent-question"};
+        const peerAnswer = {...userMessageItem(origin === "IDE" ? null : "peer-message", formatAsyncQuestionReply([{
+            questionItemId: asyncQuestionItemId(questionItem.id, 0),
+            question: "Which environment?",
+            answer: "Production",
+        }])), id: "item-peer-answer"};
+
+        // A native client can omit clientId even when an IDE prompt owns the turn.
+        if (origin === "IDE") {
+            await askDuringTurn(client);
+        } else {
+            client.emit(turnStarted(sharedTurn));
+            client.emit(itemCompleted(questionItem, sharedTurn));
+        }
+        client.emit(itemCompleted(independentQuestion, sharedTurn));
+        await vi.waitFor(() => expect(pending).toHaveLength(2));
+        const [firstFormId] = client.wireMessages.flatMap(frame =>
+            "method" in frame && frame.method === "elicitation/create" && "id" in frame ? [frame.id] : []);
+
+        client.emit(itemStarted(peerAnswer, sharedTurn));
+        await client.waitForNotifications();
+        expect(pending[0]!.signal.aborted).toBe(false);
+
+        const beforeReply = client.wireMessages.length;
+        client.emit(itemCompleted(peerAnswer, sharedTurn));
+        await vi.waitFor(() => expect(pending[0]!.signal.aborted).toBe(true));
+        expect(pending[1]!.signal.aborted).toBe(false);
+
+        // A delayed response or repeated notification must not answer or reopen a resolved form.
+        pending[0]!.answer({action: "accept", content: {question_0: "Staging"}});
+        client.emit(itemCompleted(peerAnswer, sharedTurn));
+        client.emit(itemCompleted(questionItem, sharedTurn));
+        await client.waitForNotifications();
+        await settle();
+        expect(elicitationRequests(client)).toHaveLength(2);
+        expect(elicitationRequests(client).map(request => request._meta)).toEqual([
+            {codex: {delivery: "async"}}, {codex: {delivery: "async"}},
+        ]);
+        expect(formCancelParams(client)).toEqual([{
+            requestId: firstFormId,
+            _meta: {[ELICITATION_RESOLUTION_META]: {outcome: "answered"}},
+        }]);
+        const replyNotifications = client.wireMessages.slice(beforeReply).flatMap(frame =>
+            "method" in frame && !("id" in frame) ? [frame.method] : []);
+        expect(new Set(replyNotifications)).toEqual(new Set(["$/cancel_request", "session/update"]));
+        const answerText = "> Which environment?\n\nProduction";
+        const userMessages = client.scopedUpdates.filter(({update}) => update.sessionUpdate === "user_message_chunk");
+        if (protocolVersion === 1) {
+            expect(userMessages).toEqual([{sessionId, update: expect.objectContaining({
+                sessionUpdate: "user_message_chunk",
+                messageId: peerAnswer.id,
+                content: {type: "text", text: answerText},
+            })}]);
+        } else {
+            expect(userMessages).toEqual(origin === "IDE" ? [{sessionId, update: expect.objectContaining({
+                sessionUpdate: "user_message_chunk",
+                messageId: client.turnStartParams[0]!["clientUserMessageId"],
+                content: {type: "text", text: "Hello"},
+            })}] : []);
+            const answerToolCallId = `async-question-reply:${peerAnswer.id}`;
+            const answerUpdates = client.scopedUpdates.filter(({update}) =>
+                update.sessionUpdate === "tool_call_update" && update.toolCallId === answerToolCallId);
+            expect(answerUpdates).toEqual([{sessionId, update: expect.objectContaining({
+                sessionUpdate: "tool_call_update",
+                toolCallId: answerToolCallId,
+                status: "completed",
+                content: [{type: "content", content: {type: "text", text: answerText}}],
+            })}]);
+        }
+        expect(steers).toEqual([]);
+        expect(client.turnStartParams).toHaveLength(origin === "IDE" ? 1 : 0);
+
+        pending[1]!.answer({action: "accept", content: {question_0: "Staging"}});
+        await vi.waitFor(() => expect(steers).toHaveLength(1));
+        expect(steers[0]).toMatchObject({
+            threadId: sessionId,
+            expectedTurnId: sharedTurn,
+            input: [{text: expect.stringContaining(independentQuestion.id)}],
+        });
+        client.emit(turnCompleted(sharedTurn));
+        await client.waitForNotifications();
+    });
+
+    function formCancelParams(client: PromptSession) {
+        return client.wireMessages.flatMap(frame => "method" in frame && frame.method === "$/cancel_request" && !("id" in frame)
+            ? [frame.params] : []);
+    }
+
+    it.each([
+        "The user declined to answer this question.",
+        "The user cancelled the question form without answering.",
+    ])('withdraws a recorded dismissal and a session close without answer metadata: %s', async answer => {
+        vi.stubEnv("CODEX_ACP_SHARED_SOCKET", "/tmp/shared-codex-test.sock");
+        const forms: AbortSignal[] = [];
+        const {client, steers} = await connect((_, signal) => new Promise(resolve => {
+            forms.push(signal);
+            signal.addEventListener("abort", () => resolve({action: "cancel"}), {once: true});
+        }));
+        await askDuringTurn(client);
+        client.emit(itemCompleted({...questionItem, id: "independent-question"}));
+        await vi.waitFor(() => expect(forms).toHaveLength(2));
+        const [matched, other] = forms;
+        const [firstRequestId, secondRequestId] = client.wireMessages.flatMap(frame =>
+            "method" in frame && frame.method === "elicitation/create" && "id" in frame ? [frame.id] : []);
+        const peerAnswer = userMessageItem(null, formatAsyncQuestionReply([{
+            questionItemId: asyncQuestionItemId(questionItem.id, 0), question: "Which environment?", answer,
+        }]));
+        client.emit(itemCompleted(peerAnswer));
+        await vi.waitFor(() => expect(matched?.aborted).toBe(true));
+        expect(other?.aborted).toBe(false);
+
+        client.emit(itemCompleted(peerAnswer));
+        await finishTurn(client);
+        await client.request("session/close", {sessionId});
+        await vi.waitFor(() => expect(other?.aborted).toBe(true));
+        expect(formCancelParams(client)).toEqual([{requestId: firstRequestId}, {requestId: secondRequestId}]);
+        expect(steers).toEqual([]);
     });
 
     it.each([

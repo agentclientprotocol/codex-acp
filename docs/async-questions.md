@@ -35,6 +35,43 @@ the questions were accepted, and the turn goes on.
 - On ACP v2, request metadata lists Air's companion field IDs under
   `_meta.jetbrains.air.customAnswerFields`. The note stays part of its choice.
 
+## Shared sessions
+
+Attached ACP clients that support forms show new async questions from the shared thread.
+When Codex broadcasts a recorded reply from another client, the adapter closes the form
+that contains its question ID. Unrelated forms stay open. Replies from a closed form
+are discarded. A reply already sent before the peer's reply arrives may reach the shared
+host too.
+
+This works through the ordinary thread events described below. Daemon-initiated tool
+questions and permission requests continue through the shared host's native clients.
+
+### Experimental peer-answer status
+
+When a matching nonempty answer is recorded by the shared host, the single `$/cancel_request`
+for the original `elicitation/create` request carries `_meta` with a namespaced outcome:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "$/cancel_request",
+  "params": {
+    "requestId": 42,
+    "_meta": {"io.github.biggerpan/elicitationResolution": {"outcome": "answered"}}
+  }
+}
+```
+
+A client that understands the key identifies the pending card by the original `requestId` on its
+connection and can show a localized “Answered in another client” state. Withdrawing the request
+does not submit a second answer. The answer uses the existing transcript or history replay path.
+Clients that ignore the optional metadata still receive standard cancellation. There is no
+initialization capability or separate notification for the status.
+
+The current Codex reply envelope carries text without a separate action. The adapter excludes
+the dismissal text it emits for a decline or cancellation. Closing the session also withdraws
+requests without answer metadata.
+
 ## Reply format and replay
 
 Answers use the envelope that the Codex TUI and desktop app send, so Codex reads them the same way:

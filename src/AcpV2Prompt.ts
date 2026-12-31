@@ -73,6 +73,8 @@ export class AcpV2PromptKeys {
  * start, is when the prompt counts as inserted.
  */
 export type UserMessageInsertion = {
+    /** A shared question can be answered elsewhere while this reply is still preparing its own turn. */
+    cancelBeforeDispatch?: AbortSignal;
     /** Sent as `clientUserMessageId` on `turn/start`; Codex echoes it as `userMessage.clientId`. */
     clientUserMessageId: string;
     onInserted: () => Promise<void>;

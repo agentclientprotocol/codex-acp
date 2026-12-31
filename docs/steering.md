@@ -69,6 +69,11 @@ its normal `session/prompt` lifecycle. That request owns completion, usage, and 
 reporting. `promptRequired` does not cancel an active prompt or answer its permission
 requests.
 
+In shared mode, this extension uses the client-owned fallback even if the IDE omits the
+option. The adapter only steers a turn it has observed running on the shared server.
+An explicitly cancelled request still waiting to be sent is skipped. This prevents a
+timed-out attempt from starting a turn after Air has offered to retry the same follow-up.
+
 ## Examples
 
 `examples/steering.ts` drives a multi-step turn and injects a steer part-way through it.

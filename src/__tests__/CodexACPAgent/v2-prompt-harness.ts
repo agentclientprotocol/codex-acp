@@ -227,7 +227,14 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
         transcript.push({codexResponse: method});
         return response;
     });
-    const appServer = new CodexAppServerClient(mocks.mockCodexConnection as any);
+    const appServer = new CodexAppServerClient(mocks.mockCodexConnection as any,
+        process.env["CODEX_ACP_SHARED_SOCKET"] === undefined ? undefined : {
+            knows: () => true,
+            require: async () => {},
+            register: async () => {},
+            observeChild: () => {},
+            list: (params, request) => request(params),
+        });
     const codexAcpClient = new CodexAcpClient(appServer, options.codexConfig, undefined, options.mcpBridge);
     if (options.mcpBridge) vi.spyOn(appServer, "hasExperimentalFeature").mockResolvedValue(true);
     vi.spyOn(codexAcpClient, "readAuthRequirement").mockResolvedValue({required: false, account: null});

@@ -7,6 +7,7 @@ import crossSpawn from "cross-spawn";
 
 import {createJSONRPCReader, createJSONRPCWriter} from "./StdUtils";
 import {logger} from "./Logger";
+import {SHARED_BRIDGE_COMMAND, SHARED_SOCKET_ENV} from "./SharedAppServerBridge";
 
 const require = createRequire(import.meta.url);
 
@@ -33,22 +34,32 @@ export interface StartCodexConnectionOptions {
     disposeOnExit?: boolean;
 }
 
-/** Starts the app-server over stdio using `codexPath` or the bundled Codex launcher. */
+/** Starts the app-server over stdio or connects a child bridge to an opted-in shared daemon. */
 export function startCodexConnection(
     codexPath?: string,
     env?: NodeJS.ProcessEnv,
     appServerStartupArgs: string[] = ["app-server"],
     options: StartCodexConnectionOptions = {},
 ): CodexConnection {
-    env ??= process.env;
-    const codex = spawnCodexProcess(codexPath, appServerStartupArgs, env);
+    const childEnv = env ?? process.env;
+    const sharedSocket = childEnv[SHARED_SOCKET_ENV];
+    if (sharedSocket !== undefined && (appServerStartupArgs.length !== 1 || appServerStartupArgs[0] !== "app-server")) {
+        throw new Error("An existing Codex server cannot apply app-server startup overrides from an ACP client.");
+    }
+    // The supervisor owns this bridge child, so stopping ACP only disconnects it from the shared daemon.
+    const codex = sharedSocket === undefined
+        ? spawnCodexProcess(codexPath, appServerStartupArgs, childEnv)
+        : spawnSharedBridge(sharedSocket, childEnv);
 
     // The bundled launcher replaces itself with Codex via execve. A custom launcher or
     // Node preload can leave a wrapper in its place, and wrappers cannot forward SIGKILL.
-    const canForceKill = !codexPath && !env["NODE_OPTIONS"] && !process.versions["bun"]
+    // The shared bridge never owns the daemon process.
+    const canForceKill = sharedSocket === undefined && !codexPath && !childEnv["NODE_OPTIONS"] && !process.versions["bun"]
         && (process.platform === "linux" || process.platform === "darwin") && typeof process.execve === "function";
 
-    attachLogs(codex);
+    if (sharedSocket === undefined) {
+        attachLogs(codex);
+    }
     // A write to a process that is dying fails with EPIPE. Without a listener that error would end the adapter.
     codex.stdin.on("error", (error) => logger.log(`[STDIN ERROR] ${error.message}`));
     codex.stdout.on("error", (error) => logger.log(`[STDOUT ERROR] ${error.message}`));
@@ -88,6 +99,15 @@ export function startCodexConnection(
     }
 
     return {connection, process: codex, drained, canForceKill};
+}
+
+function spawnSharedBridge(socket: string, env: NodeJS.ProcessEnv): ChildProcessWithoutNullStreams {
+    const entrypoint = process.argv[1];
+    if (!entrypoint) throw new Error("Shared Codex requires an ACP adapter entry point.");
+    return spawn(process.execPath, [...process.execArgv, entrypoint, SHARED_BRIDGE_COMMAND, socket], {
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+    });
 }
 
 /** Runs the Codex binary at `codexPath` with `args`, else the bundled `@openai/codex`. */

@@ -126,19 +126,34 @@ export class AgentMode {
         "external-sandbox",
     );
 
+    static readonly SharedHost = new AgentMode(
+        "shared-host",
+        "Managed by Codex host",
+        "Change approval and sandbox settings on the shared Codex host.",
+        null,
+        "on-request",
+        "user",
+        null,
+        null,
+    );
+
     static DEFAULT_AGENT_MODE = AgentMode.Agent;
 
     get codexProfileId(): string | null {
-        if (this === AgentMode.ExternalSandbox) return null;
+        if (this === AgentMode.ExternalSandbox || this === AgentMode.SharedHost) return null;
         return this.permissionProfileId ?? (this.sandboxMode === "workspace-write" ? ":workspace" : `:${this.sandboxMode}`);
     }
 
     static selected(session?: AgentModeSelection): AgentMode | null {
+        // A shared session displays its authority without resending stale local grants.
+        if (session?.agentMode === AgentMode.SharedHost) return null;
         if (session?.pendingMode) return session.pendingMode.mode;
         return session && !session.restoredPermissions ? session.agentMode : null;
     }
 
     get permissionSettings() {
+        // This display mode is never a set of permission overrides for the host.
+        if (this === AgentMode.SharedHost) return {};
         return {
             approvalPolicy: this.approvalPolicy,
             approvalsReviewer: this.approvalsReviewer,
