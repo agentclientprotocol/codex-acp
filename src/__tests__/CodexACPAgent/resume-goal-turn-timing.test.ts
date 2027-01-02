@@ -219,7 +219,7 @@ describe('baseline tracker installed before thread/resume, so an auto-started go
         await expect(client.request("session/resume", {sessionId: secondSessionId, cwd}))
             .rejects.toThrow();
 
-        client.setCodexResponse("thread/resume", async () => codexResponse("thread/resume"));
+        client.setCodexResponse("thread/resume", async () => codexResponse("thread/resume", {threadId: secondSessionId}));
         await client.request("session/resume", {sessionId: secondSessionId, cwd});
         const start = client.transcript.length;
 

@@ -573,6 +573,39 @@ describe("app-server recovery", () => {
         expect(requestsOf(fixture.current(), "thread/resume")).toHaveLength(1);
     });
 
+    it("does not continue a session in another thread after a crash", async () => {
+        const fixture = createRecoveryFixture();
+        const sessionId = await openSession(fixture);
+        await fixture.agent.resumeSession({sessionId: "other", cwd: "/work", mcpServers: []});
+        await fixture.kill();
+        const prompt = () => fixture.agent.prompt({sessionId, prompt: [{type: "text", text: "hi"}]});
+
+        // "other" belongs to an open session, "unused" to none.
+        for (const opened of ["other", "unused"]) {
+            fixture.answers.set("thread/resume", () => resumed(opened));
+            await expect(prompt()).rejects.toThrow("Codex opened a different thread");
+        }
+
+        expect(requestsOf(fixture.current(), "turn/start")).toEqual([]);
+        expect(requestsOf(fixture.current(), "thread/unsubscribe")).toEqual([{threadId: "unused"}]);
+        fixture.answers.delete("thread/resume");
+        await expect(runTurn(fixture, sessionId)).resolves.toMatchObject({stopReason: "end_turn"});
+        await expect(runTurn(fixture, "other")).resolves.toMatchObject({stopReason: "end_turn"});
+    });
+
+    it("releases a wrong thread in the app-server of a provider update that opened it", async () => {
+        const fixture = createRecoveryFixture();
+        const sessionId = await openSession(fixture);
+        fixture.answers.set("thread/resume", () => resumed("unused"));
+
+        await expect(fixture.agent.setProvider({providerId: "openai", apiType: "openai", baseUrl: "https://gateway.example/v1"}))
+            .rejects.toThrow("Failed to resume");
+
+        expect(fixture.servers.map(server => requestsOf(server, "thread/unsubscribe"))).toEqual([[], [{threadId: "unused"}]]);
+        fixture.answers.delete("thread/resume");
+        await expect(runTurn(fixture, sessionId)).resolves.toMatchObject({stopReason: "end_turn"});
+    });
+
     it("drops a lazy resume that finishes after the session closed", async () => {
         const fixture = createRecoveryFixture();
         const sessionId = await openSession(fixture);
