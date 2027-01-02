@@ -12,7 +12,8 @@ the questions were accepted, and the turn goes on.
   `elicitation/create` with one field per question. Its `message` is the first question. A batch
   includes a count, as in “Which environment? (+1 more)”. The form description explains that Codex
   keeps working while the user answers. Questions with suggested choices also accept free text.
-  Each field is optional. The request carries `_meta.codex.delivery: "async"`.
+  Each field is optional. The request carries `_meta.codex.delivery: "async"` and
+  `_meta.codex.messageId`, the ID of the agent message that asked the questions.
 - The adapter does not wait for the elicitation. On ACP v2 it does not count as a user action, so
   the session state stays `running` while the form is open.
 
