@@ -169,10 +169,115 @@
       "toolCallId": "web",
       "kind": "search",
       "title": "Web search: acp",
+      "status": "in_progress",
+      "rawInput": {
+        "type": "webSearch",
+        "id": "web",
+        "query": "acp",
+        "action": null
+      }
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "web",
+      "title": "Web search: acp",
       "status": "completed",
+      "content": [
+        {
+          "type": "content",
+          "content": {
+            "type": "resource_link",
+            "uri": "https://example.com/protocol",
+            "name": "Protocol docs"
+          }
+        },
+        {
+          "type": "content",
+          "content": {
+            "type": "resource_link",
+            "uri": "https://example.com/other",
+            "name": "https://example.com/other"
+          }
+        }
+      ],
+      "rawInput": {
+        "type": "webSearch",
+        "id": "web",
+        "query": "acp",
+        "action": null
+      },
+      "rawOutput": {
+        "results": [
+          {
+            "url": "https://example.com/protocol",
+            "title": "Protocol docs",
+            "providerField": true
+          },
+          {
+            "url": "https://example.com/other"
+          },
+          {
+            "url": "invalid"
+          },
+          {
+            "url": "file:///private"
+          },
+          {
+            "snippet": "No URL"
+          },
+          null
+        ]
+      }
+    },
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "web",
+      "kind": "search",
+      "title": "Web search: acp",
+      "status": "completed",
+      "content": [
+        {
+          "type": "content",
+          "content": {
+            "type": "resource_link",
+            "uri": "https://example.com/protocol",
+            "name": "Protocol docs"
+          }
+        },
+        {
+          "type": "content",
+          "content": {
+            "type": "resource_link",
+            "uri": "https://example.com/other",
+            "name": "https://example.com/other"
+          }
+        }
+      ],
       "rawInput": {
         "query": "acp",
         "action": null
+      },
+      "rawOutput": {
+        "results": [
+          {
+            "url": "https://example.com/protocol",
+            "title": "Protocol docs",
+            "providerField": true
+          },
+          {
+            "url": "https://example.com/other"
+          },
+          {
+            "url": "invalid"
+          },
+          {
+            "url": "file:///private"
+          },
+          {
+            "snippet": "No URL"
+          },
+          null
+        ]
       }
     }
   ],
