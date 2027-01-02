@@ -1,4 +1,5 @@
 import type {ToolKind} from "@agentclientprotocol/sdk/unstable";
+import {access} from "node:fs/promises";
 import type {
     AdditionalPermissionProfile,
     CommandAction,
@@ -127,10 +128,25 @@ export class CommandReporter {
     }
 
     /** Replayed commands have no live chunks. Their output arrives with the completion. */
-    static history(item: CommandItem): ToolFacts[] {
+    static async history(item: CommandItem): Promise<ToolFacts[]> {
         const start = startFacts(item);
         if (item.status === "inProgress") return [start];
+        const action = singleAction(item.commandActions);
+        if (action?.type === "read" && await isMissingLocalFile(action.path)) delete start.locations;
         return [start, completionFacts(item, {hasTerminal: start.terminal !== undefined, streamedLength: 0})];
+    }
+}
+
+/** A saved path may be relative, refer to a network share or come from another platform. */
+async function isMissingLocalFile(file: string): Promise<boolean> {
+    const local = process.platform === "win32" ? /^[A-Za-z]:[\\/]/.test(file) : /^\/(?!\/)/.test(file);
+    if (!local) return false;
+    try {
+        await access(file);
+        return false;
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        return code === "ENOENT" || code === "ENOTDIR";
     }
 }
 
