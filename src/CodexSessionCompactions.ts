@@ -67,10 +67,10 @@ export class CodexSessionCompactions {
         return updates;
     }
 
-    finishOutstanding(status: "failed" | "cancelled", sessionId?: string): {sessionId: string; update: Update}[] {
+    finishOutstanding(status: "failed" | "cancelled", sessionId?: string, excluded?: ReadonlySet<string>): {sessionId: string; update: Update}[] {
         const updates: {sessionId: string; update: Update}[] = [];
         for (const compaction of this.items.values()) {
-            if (sessionId !== undefined && compaction.sessionId !== sessionId) continue;
+            if ((sessionId !== undefined && compaction.sessionId !== sessionId) || excluded?.has(compaction.sessionId)) continue;
             const update = this.finish(compaction, status);
             if (update) updates.push({sessionId: compaction.sessionId, update});
         }

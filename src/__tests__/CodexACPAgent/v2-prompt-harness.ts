@@ -9,6 +9,7 @@ import type {CursorUpdate} from '../../SessionCursors';
 import {ZERO_TOKEN_COUNT} from '../../TokenCount';
 import type {ServerNotification} from '../../app-server';
 import type {Thread, ThreadGoal, ThreadItem, Turn, TurnStatus} from '../../app-server/v2';
+import type {CodexConnection} from '../../CodexJsonRpcConnection';
 import type {McpStartupResult} from '../../mcp/McpStartupTracker';
 import type {McpOverAcpToHttp} from '../../McpServerConfig';
 import {createTestModel} from '../acp-test-utils';
@@ -202,6 +203,8 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     beforeSetupResponseWrite?: () => Promise<void>,
     newSessionMeta?: {mcpStartupAwaitTimeoutMs: number},
     onAgent?: (agent: CodexAcpServer) => void,
+    /** The app-server process. With it the agent notices the process exit, as `codex-acp` does when it runs Codex. */
+    codexProcess?: CodexConnection["process"],
 } = {}): Promise<PromptSession> {
     const mocks = createMockConnections();
     const transcript: TranscriptEntry[] = [];
@@ -227,6 +230,15 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
         transcript.push({codexResponse: method});
         return response;
     });
+    if (options.codexProcess) {
+        // As in vscode-jsonrpc, `dispose()` fires `onDispose`. The exit of the Codex process disposes the connection.
+        const disposeListeners = new Set<() => void>();
+        mocks.mockCodexConnection.onDispose = (listener: () => void) => {
+            disposeListeners.add(listener);
+            return {dispose: () => disposeListeners.delete(listener)};
+        };
+        mocks.mockCodexConnection.dispose = () => [...disposeListeners].forEach(listener => listener());
+    }
     const appServer = new CodexAppServerClient(mocks.mockCodexConnection as any);
     const codexAcpClient = new CodexAcpClient(appServer, options.codexConfig, undefined, options.mcpBridge);
     if (options.mcpBridge) vi.spyOn(appServer, "hasExperimentalFeature").mockResolvedValue(true);
@@ -238,7 +250,12 @@ export async function connectSession(protocolVersion: 1 | 2 = 2, options: {
     vi.spyOn(codexAcpClient, "awaitMcpServerStartup").mockResolvedValue(options.mcpStartup ?? {ready: [], failed: [], cancelled: []});
     let agent: CodexAcpServer | null = null;
     const router = createAcpAgentRouter((connection) => {
-        agent = new CodexAcpServer(connection, codexAcpClient, undefined, options.exitCode);
+        agent = new CodexAcpServer(connection, codexAcpClient, undefined, options.exitCode, undefined,
+            options.codexProcess && {
+                connection: {connection: mocks.mockCodexConnection, process: options.codexProcess},
+                codexPath: undefined, config: undefined, appServerStartupArgs: ["app-server"],
+                modelProvider: undefined, stderr: "",
+            });
         options.onAgent?.(agent);
         return agent;
     });

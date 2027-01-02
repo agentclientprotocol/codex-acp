@@ -25,6 +25,7 @@ export const AIR_CAPABILITY_NAMES = [
     "agentFileChangeReport",
     "customInstructions",
     "nativeSubagentSessions",
+    "backgroundSubagents",
     "asyncTasks",
     "recommendedValue",
     "rawInputRendering",

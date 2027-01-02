@@ -91,6 +91,12 @@ See [AIR extensions](air-extensions.md#native-subagent-sessions).
 - It sends one `subagent_state_update` on the immediate parent, with `completed`, `failed`, `cancelled`, or `disconnected`.
 - The adapter advertises an empty child capability object. It does not support targeted child cancel or close operations.
 
+### Turn end
+
+A completed parent turn waits for its child sessions before the adapter answers `session/prompt`.
+With `backgroundSubagents` in `_meta.jetbrains.air.capabilities`, the adapter answers at once.
+The child sessions continue: their output, permission requests, elicitations and `subagent_state_update` arrive after the response.
+
 ### Session load
 
 `session/load` reconstructs the child tree from Codex history. It reports an orphan as `disconnected` when the history does not prove an outcome. Live timeout, `shutdown`, and `notFound` fallbacks use `failed`.

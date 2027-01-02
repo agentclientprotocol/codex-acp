@@ -18,6 +18,8 @@ export const AIR_SESSION_FAILURE_KEY = "sessionFailure";
 export const AIR_AGENT_FILE_CHANGE_REPORT_KEY = "agentFileChangeReport";
 export const AIR_CUSTOM_INSTRUCTIONS_KEY = "customInstructions";
 export const AIR_NATIVE_SUBAGENT_SESSIONS_KEY = "nativeSubagentSessions";
+/** The client takes subagent updates after the prompt response, so a turn does not wait for its subagents. */
+export const AIR_BACKGROUND_SUBAGENTS_KEY = "backgroundSubagents";
 export const AIR_ASYNC_TASKS_KEY = "asyncTasks";
 export const AIR_RECOMMENDED_CONFIG_VALUE_KEY = "recommendedValue";
 export const AIR_MODEL_REASONING_EFFORTS_KEY = "reasoningEfforts";

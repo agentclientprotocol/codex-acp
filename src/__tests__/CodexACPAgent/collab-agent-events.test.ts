@@ -1,13 +1,16 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ServerNotification } from "../../app-server";
+import type {TurnCompletedNotification} from "../../app-server/v2";
 import type { SessionState } from "../../CodexAcpServer";
 import { AgentMode } from "../../AgentMode";
+import {SESSION_STEERING_METHOD} from "../../AcpExtensions";
 import {ACPSessionConnection} from "../../ACPSessionConnection";
 import {CodexSubagentEventRouter} from "../../subagents/CodexSubagentEventRouter";
 import {ToolCallReports} from "../../ToolCallReports";
 import {
     createCodexMockTestFixture,
     createTestSessionState,
+    deferred,
     setupPromptAndSendNotifications,
     type CodexMockTestFixture,
 } from "../acp-test-utils";
@@ -909,24 +912,27 @@ describe("CodexEventHandler - collab agent tool call events", () => {
         expect(warningUpdates).toHaveLength(1);
     });
 
-    it("waits for a real child terminal state before returning the parent prompt", async () => {
+    async function completeParentTurnWithRunningChild() {
         await initializeNativeSubagents();
         const appServer = mockFixture.getCodexAppServerClient();
-        const turn = {id: "turn-1", items: [], status: "inProgress" as const, error: null};
-        const completedTurn = {...turn, status: "completed" as const};
-        let completeTurn!: () => void;
-        const completed = new Promise<{threadId: string; turn: typeof completedTurn}>(resolve => {
-            completeTurn = () => resolve({threadId: sessionId, turn: completedTurn});
+        const turn = {
+            id: "turn-1", items: [], status: "inProgress" as const, error: null,
+            clientTurnId: null, rootTurnId: null, itemsView: "notLoaded" as const, startedAt: null, completedAt: null, durationMs: null,
+        };
+        const turnStarted = deferred<void>();
+        const turnCompleted = deferred<TurnCompletedNotification>();
+        const turnStart = vi.spyOn(appServer, "turnStart").mockResolvedValueOnce({turn});
+        const awaitTurnCompleted = vi.spyOn(appServer, "awaitTurnCompleted").mockImplementationOnce(() => {
+            turnStarted.resolve();
+            return turnCompleted.promise;
         });
-        appServer.turnStart = vi.fn().mockResolvedValue({turn});
-        appServer.awaitTurnCompleted = vi.fn().mockReturnValue(completed);
         vi.spyOn(mockFixture.getCodexAcpAgent(), "getSessionState").mockReturnValue(sessionState);
 
         const prompt = mockFixture.getCodexAcpAgent().prompt({
             sessionId,
             prompt: [{type: "text", text: "Delegate work"}],
         });
-        await vi.waitFor(() => expect(appServer.turnStart).toHaveBeenCalled());
+        await turnStarted.promise;
         const spawn = (status: "running" | "completed") => mockFixture.sendServerNotification({
             method: status === "running" ? "item/started" : "item/completed",
             params: {
@@ -966,6 +972,164 @@ describe("CodexEventHandler - collab agent tool call events", () => {
             },
         });
         await mockFixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
+        mockFixture.sendServerNotification({
+            method: "turn/completed",
+            params: {
+                threadId: sessionId,
+                turn: {...turn, status: "completed"},
+            },
+        });
+        turnCompleted.resolve({threadId: sessionId, turn: {...turn, status: "completed"}});
+        await mockFixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
+
+        return {prompt, turn, turnStart, awaitTurnCompleted, completeChild: () => spawn("completed")};
+    }
+
+    it("waits for a real child terminal state before returning the parent prompt", async () => {
+        const {prompt, completeChild} = await completeParentTurnWithRunningChild();
+        let promptSettled = false;
+        void prompt.finally(() => { promptSettled = true; });
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(promptSettled).toBe(false);
+
+        completeChild();
+        await expect(prompt).resolves.toMatchObject({stopReason: "end_turn"});
+        const terminal = mockFixture.getAcpConnectionEvents([])
+            .find(event => event.method === "sessionUpdate"
+                && event.args[0].update.sessionUpdate === "subagent_state_update"
+                && event.args[0].update.subagentSessionId === "child-1");
+        expect(terminal?.args[0].update.state).toBe("completed");
+    });
+
+    it.each([
+        {delivery: "steering", followUpStatus: "running"},
+        {delivery: "steering", followUpStatus: "failed"},
+        {delivery: "prompt", followUpStatus: "running"},
+    ] as const)(
+        "starts a $delivery follow-up while a child from the completed parent turn is running (follow-up $followUpStatus)",
+        async ({delivery, followUpStatus}) => {
+            const {prompt, turn, turnStart, awaitTurnCompleted, completeChild} = await completeParentTurnWithRunningChild();
+            const followUpTurn = {...turn, id: "turn-follow-up"};
+            const followUpStarted = deferred<void>();
+            const followUpCompleted = deferred<TurnCompletedNotification>();
+            turnStart.mockResolvedValueOnce({turn: followUpTurn});
+            awaitTurnCompleted.mockImplementationOnce(() => {
+                followUpStarted.resolve();
+                return followUpCompleted.promise;
+            });
+            vi.spyOn(mockFixture.getCodexAppServerClient(), "turnSteer").mockRejectedValue(new Error("no active turn to steer"));
+            const agent = mockFixture.getCodexAcpAgent();
+            const followUpPrompt = vi.spyOn(agent, "prompt");
+
+            const request = {
+                sessionId,
+                prompt: [{type: "text" as const, text: "Keep the child running"}],
+            };
+            // A failed test must release the gates that the parent and follow-up prompts wait on.
+            let followUp: Promise<unknown> | undefined;
+            const finishChild = deferred<void>();
+            const childFinished = finishChild.promise.then(completeChild);
+            onTestFinished(async () => {
+                finishChild.resolve();
+                followUpCompleted.resolve({threadId: sessionId, turn: {...followUpTurn, status: "completed"}});
+                await Promise.allSettled([childFinished, prompt, followUp]);
+            });
+
+            if (delivery === "prompt") {
+                followUp = agent.extMethod(SESSION_STEERING_METHOD, {
+                    ...request,
+                    _meta: {steering: {idleBehavior: "promptRequired"}},
+                });
+                await expect(followUp).resolves.toEqual({outcome: "promptRequired", reason: "noRunningTurn"});
+                expect(turnStart).toHaveBeenCalledTimes(1);
+                followUp = agent.prompt(request);
+            } else {
+                followUp = agent.extMethod(SESSION_STEERING_METHOD, request);
+                await expect(followUp).resolves.toEqual({outcome: "startedNewTurn"});
+            }
+            await followUpStarted.promise;
+            expect(turnStart).toHaveBeenLastCalledWith(expect.objectContaining({
+                threadId: sessionId,
+                input: [{type: "text", text: "Keep the child running", text_elements: []}],
+            }));
+            if (followUpStatus === "failed") {
+                const completion: TurnCompletedNotification = {
+                    threadId: sessionId,
+                    turn: {
+                        ...followUpTurn,
+                        status: "failed",
+                        error: {message: "Follow-up failed", codexErrorInfo: null, additionalDetails: null, misalignment: null},
+                    },
+                };
+                mockFixture.sendServerNotification({method: "turn/completed", params: completion});
+                followUpCompleted.resolve(completion);
+                await expect(followUpPrompt.mock.results[0]?.value).rejects.toMatchObject({data: {message: "Codex turn failed."}});
+                expect(mockFixture.getAcpConnectionEvents([])).not.toContainEqual(expect.objectContaining({
+                    method: "sessionUpdate",
+                    args: [{sessionId, update: expect.objectContaining({
+                        sessionUpdate: "subagent_state_update",
+                        subagentSessionId: "child-1",
+                    })}],
+                }));
+            }
+            mockFixture.sendServerNotification({
+                method: "item/agentMessage/delta",
+                params: {threadId: "child-1", turnId: "child-turn", itemId: "child-message", delta: "Child output"},
+            });
+            finishChild.resolve();
+            await childFinished;
+            await mockFixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
+            await expect(prompt).resolves.toMatchObject({stopReason: "end_turn"});
+
+            const updates = mockFixture.getAcpConnectionEvents([])
+                .filter(event => event.method === "sessionUpdate")
+                .map(event => event.args[0]);
+            expect(updates.filter(update => update.sessionId === "child-1"
+                || update.update.sessionUpdate === "subagent_state_update")).toEqual([
+                {sessionId: "child-1", update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: {type: "text", text: "Child output"},
+                    messageId: "child-message",
+                }},
+                {sessionId, update: {sessionUpdate: "subagent_state_update", subagentSessionId: "child-1", state: "completed"}},
+            ]);
+        },
+    );
+
+    it("returns cancelled when cancellation interrupts the post-turn child wait", async () => {
+        await initializeNativeSubagents();
+        const appServer = mockFixture.getCodexAppServerClient();
+        const runningTurn = {id: "cancel-root-turn", items: [], status: "inProgress" as const, error: null};
+        const completedTurn = {...runningTurn, status: "completed" as const};
+        let completeTurn!: () => void;
+        appServer.turnStart = vi.fn().mockResolvedValue({turn: runningTurn});
+        appServer.awaitTurnCompleted = vi.fn().mockReturnValue(new Promise(resolve => {
+            completeTurn = () => resolve({threadId: sessionId, turn: completedTurn});
+        }));
+        vi.spyOn(mockFixture.getCodexAcpAgent(), "getSessionState").mockReturnValue(sessionState);
+        const controller = new AbortController();
+        const prompt = mockFixture.getCodexAcpAgent().prompt({
+            sessionId,
+            prompt: [{type: "text", text: "Delegate then cancel"}],
+        }, controller.signal);
+        await vi.waitFor(() => expect(appServer.turnStart).toHaveBeenCalled());
+        await mockFixture.sendServerNotification({
+            method: "item/started",
+            params: {
+                threadId: sessionId,
+                turnId: runningTurn.id,
+                startedAtMs: 0,
+                item: {
+                    type: "subAgentActivity",
+                    model: null,
+                    reasoningEffort: null,
+                    id: "cancel-live-activity",
+                    kind: "started",
+                    agentThreadId: "cancel-live-child",
+                    agentPath: "/root/cancel_live",
+                },
+            },
+        });
         await mockFixture.sendServerNotification({
             method: "turn/completed",
             params: {
@@ -983,19 +1147,18 @@ describe("CodexEventHandler - collab agent tool call events", () => {
         });
         completeTurn();
         await mockFixture.getCodexAcpClient().waitForSessionNotifications(sessionId);
-
         let promptSettled = false;
         void prompt.finally(() => { promptSettled = true; });
         await new Promise(resolve => setTimeout(resolve, 0));
         expect(promptSettled).toBe(false);
 
-        spawn("completed");
-        await expect(prompt).resolves.toMatchObject({stopReason: "end_turn"});
+        controller.abort();
+        await expect(prompt).resolves.toMatchObject({stopReason: "cancelled"});
         const terminal = mockFixture.getAcpConnectionEvents([])
             .find(event => event.method === "sessionUpdate"
                 && event.args[0].update.sessionUpdate === "subagent_state_update"
-                && event.args[0].update.subagentSessionId === "child-1");
-        expect(terminal?.args[0].update.state).toBe("completed");
+                && event.args[0].update.subagentSessionId === "cancel-live-child");
+        expect(terminal?.args[0].update.state).toBe("cancelled");
     });
 
     it("waits for a pending spawn without publishing fallback identity and suppresses late activity", async () => {
