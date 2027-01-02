@@ -28,7 +28,8 @@
       "additionalDirectories": {},
       "systemPrompt": {},
       "_meta": {
-        "ephemeral": {}
+        "ephemeral": {},
+        "outputSchema": {}
       }
     },
     "mcpCapabilities": {
